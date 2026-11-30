@@ -33,8 +33,8 @@
 //! `#[ignore]`: construye una base por tamaño de página.
 #![cfg(feature = "std")]
 
-use inro::storage::FileStorage;
-use inro::{Db, Options, Storage, Sync};
+use kioku::storage::FileStorage;
+use kioku::{Db, Options, Storage, Sync};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,24 +85,24 @@ impl<S: Storage> Counting<S> {
 }
 
 impl<S: Storage> Storage for Counting<S> {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> inro::Result<()> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> kioku::Result<()> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.read_at(offset, buf)
     }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> inro::Result<()> {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> kioku::Result<()> {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.written_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
         self.offsets.lock().unwrap().insert(offset);
         self.inner.write_at(offset, buf)
     }
-    fn sync(&self) -> inro::Result<()> {
+    fn sync(&self) -> kioku::Result<()> {
         self.syncs.fetch_add(1, Ordering::Relaxed);
         self.inner.sync()
     }
-    fn len(&self) -> inro::Result<u64> {
+    fn len(&self) -> kioku::Result<u64> {
         self.inner.len()
     }
-    fn truncate(&self, len: u64) -> inro::Result<()> {
+    fn truncate(&self, len: u64) -> kioku::Result<()> {
         self.inner.truncate(len)
     }
 }
@@ -144,14 +144,14 @@ fn synthetic(i: u32) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Entradas por base. 200.000 por defecto —unos 7 MB, segundos por tamaño de
-/// página— y ajustable por entorno (`INRO_PAGE_N`) porque **la escala cambia
+/// página— y ajustable por entorno (`KIOKU_PAGE_N`) porque **la escala cambia
 /// la respuesta**: la altura del árbol crece con el número de entradas, así
 /// que un tamaño de página que a 200.000 empata con otro puede perder a los
 /// 2,5 millones de la ventana caliente de un nodo pro (sección 12.2). Medir
 /// solo a la escala pequeña y extrapolar sería exactamente el error que la
 /// tarea 21 cometió con los bytes por entrada.
 fn entries() -> u32 {
-    std::env::var("INRO_PAGE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000)
+    std::env::var("KIOKU_PAGE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000)
 }
 
 const LOOKUPS: u32 = 1_000;
@@ -167,12 +167,12 @@ fn what_each_page_size_costs() {
     println!("(carga: {n} entradas)");
     for page_size in [512u32, 1024, 2048, 4096, 8192] {
         let path =
-            std::env::temp_dir().join(format!("inro-page-{}-{page_size}.inro", std::process::id()));
+            std::env::temp_dir().join(format!("kioku-page-{}-{page_size}.kioku", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         // Suelo del fichero recién creado, con este tamaño de página.
         let empty_path = std::env::temp_dir()
-            .join(format!("inro-page-empty-{}-{page_size}.inro", std::process::id()));
+            .join(format!("kioku-page-empty-{}-{page_size}.kioku", std::process::id()));
         let _ = std::fs::remove_file(&empty_path);
         {
             let _db = Db::create(
@@ -262,14 +262,14 @@ fn what_each_page_size_costs() {
 #[test]
 #[ignore]
 fn what_each_cache_budget_costs_in_reads() {
-    // Escala ajustable (`INRO_PAGE_N`) por el mismo motivo que en el banco de
+    // Escala ajustable (`KIOKU_PAGE_N`) por el mismo motivo que en el banco de
     // tamaño de página: el árbol crece de altura con las entradas, y lo que
     // esta curva mide es justo cuántos niveles caben en la caché.
     let n = entries();
     const LOOKUPS: u32 = 500;
     const PAGE: u32 = 4096;
 
-    let path = std::env::temp_dir().join(format!("inro-cachecurve-{}.inro", std::process::id()));
+    let path = std::env::temp_dir().join(format!("kioku-cachecurve-{}.kioku", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
         let db = Db::create(
@@ -364,7 +364,7 @@ fn what_each_cache_budget_costs_in_writes() {
     );
     for cache_pages in [0usize, 4, 8, 32, 64] {
         let path = std::env::temp_dir()
-            .join(format!("inro-wcurve-{}-{cache_pages}.inro", std::process::id()));
+            .join(format!("kioku-wcurve-{}-{cache_pages}.kioku", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let counting = Arc::new(Counting::new(FileStorage::open(&path).unwrap()));
         let db = Db::create(
@@ -409,7 +409,7 @@ fn how_many_distinct_pages_a_commit_touches() {
     const PAGE: u32 = 4096;
     const BATCH: u32 = 1_000;
 
-    let path = std::env::temp_dir().join(format!("inro-distinct-{}.inro", std::process::id()));
+    let path = std::env::temp_dir().join(format!("kioku-distinct-{}.kioku", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let counting = Arc::new(Counting::new(FileStorage::open(&path).unwrap()));
     let db = Db::create(
@@ -500,7 +500,7 @@ fn how_much_of_the_file_is_transient_garbage() {
     );
     for batch in [100u32, 1_000, 5_000] {
         let path =
-            std::env::temp_dir().join(format!("inro-garbage-{}-{batch}.inro", std::process::id()));
+            std::env::temp_dir().join(format!("kioku-garbage-{}-{batch}.kioku", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Db::create(
             Box::new(FileStorage::open(&path).unwrap()),
@@ -553,7 +553,7 @@ fn what_each_cache_budget_costs_with_a_hot_working_set() {
     const PAGE: u32 = 4096;
     const LOOKUPS: u32 = 2_000;
 
-    let path = std::env::temp_dir().join(format!("inro-hotset-{}.inro", std::process::id()));
+    let path = std::env::temp_dir().join(format!("kioku-hotset-{}.kioku", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
         let db = Db::create(
@@ -629,7 +629,7 @@ fn what_each_sync_policy_costs() {
     println!("{:>10}  {:>12}  {:>12}  {:>14}  {:>12}", "política", "fichero KB", "escrituras", "sync", "B/entrada");
     for (label, sync) in [("Never", Sync::Never), ("Commit", Sync::Commit)] {
         let path =
-            std::env::temp_dir().join(format!("inro-sync-{}-{label}.inro", std::process::id()));
+            std::env::temp_dir().join(format!("kioku-sync-{}-{label}.kioku", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let counting = Arc::new(Counting::new(FileStorage::open(&path).unwrap()));
         let db = Db::create(

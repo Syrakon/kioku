@@ -30,7 +30,7 @@
 //! ## `push_varint`: reimplementado aquí, no importado
 //!
 //! `crate::varint` es `pub(crate)` (ver `lib.rs`): invisible desde un
-//! binario de integración, que enlaza `libinro` compilada normalmente, sin
+//! binario de integración, que enlaza `libkioku` compilada normalmente, sin
 //! acceso a nada que no sea `pub`. La función de abajo genera la MISMA
 //! forma de bytes que `varint::write` (LEB128 sin signo, grupos de 7 bits,
 //! bit de continuación en la posición 8) porque el objetivo es medir el
@@ -102,8 +102,8 @@
 //!   microsegundos, así que NO va `#[ignore]`.
 #![cfg(feature = "std")]
 
-use inro::storage::FileStorage;
-use inro::{Db, Options, Storage, Sync};
+use kioku::storage::FileStorage;
+use kioku::{Db, Options, Storage, Sync};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -190,7 +190,7 @@ fn write_synthetic_log_in(db: &Db, n: u32, batch: usize, ns: u8) {
 #[ignore]
 fn bytes_per_log_entry_stay_under_the_threshold() {
     const N: u32 = 1_000_000;
-    let path = std::env::temp_dir().join("inro-bench-size.inro");
+    let path = std::env::temp_dir().join("kioku-bench-size.kioku");
     let _ = std::fs::remove_file(&path);
     let db = Db::create(
         Box::new(FileStorage::open(&path).unwrap()),
@@ -203,7 +203,7 @@ fn bytes_per_log_entry_stay_under_the_threshold() {
 
     let size = std::fs::metadata(&path).unwrap().len();
     let per_entry = size as f64 / N as f64;
-    println!("inro: {size} bytes, {per_entry:.2} por entrada");
+    println!("kioku: {size} bytes, {per_entry:.2} por entrada");
     let _ = std::fs::remove_file(&path);
     assert!(per_entry <= 40.0, "{per_entry:.2} bytes por entrada supera el umbral de 40");
 }
@@ -285,12 +285,12 @@ fn bytes_per_entry_reacts_to_shuffled_insertion_order() {
     let sequential: Vec<u32> = (0..N).collect();
     let shuffled: Vec<u32> = (0..N).map(|j| j.wrapping_mul(2_654_435_761) & (N - 1)).collect();
 
-    let seq_path = std::env::temp_dir().join("inro-bench-size-sequential.inro");
-    let shuf_path = std::env::temp_dir().join("inro-bench-size-shuffled.inro");
+    let seq_path = std::env::temp_dir().join("kioku-bench-size-sequential.kioku");
+    let shuf_path = std::env::temp_dir().join("kioku-bench-size-shuffled.kioku");
     let seq_per_entry = size_per_entry_for_order(&seq_path, &sequential);
     let shuf_per_entry = size_per_entry_for_order(&shuf_path, &shuffled);
-    println!("inro (secuencial, N={N}): {seq_per_entry:.2} B/entrada");
-    println!("inro (barajado,   N={N}): {shuf_per_entry:.2} B/entrada");
+    println!("kioku (secuencial, N={N}): {seq_per_entry:.2} B/entrada");
+    println!("kioku (barajado,   N={N}): {shuf_per_entry:.2} B/entrada");
 
     // Cociente, no una constante fija: cualquier lado puede moverse en el
     // futuro, y ya se movió — el `emit` sesgado a anexar (`SplitBias`,
@@ -373,10 +373,10 @@ fn a_row_in_a_higher_namespace_does_not_double_the_file() {
         size as f64 / N as f64
     }
 
-    let solo = per_entry(&std::env::temp_dir().join("inro-ns-solo.inro"), 0x01, false);
-    let con_fila = per_entry(&std::env::temp_dir().join("inro-ns-fila.inro"), 0x01, true);
-    println!("inro (crudo en 0x01, sin nada encima): {solo:.2} B/entrada");
-    println!("inro (crudo en 0x01, UNA fila en 0x02): {con_fila:.2} B/entrada");
+    let solo = per_entry(&std::env::temp_dir().join("kioku-ns-solo.kioku"), 0x01, false);
+    let con_fila = per_entry(&std::env::temp_dir().join("kioku-ns-fila.kioku"), 0x01, true);
+    println!("kioku (crudo en 0x01, sin nada encima): {solo:.2} B/entrada");
+    println!("kioku (crudo en 0x01, UNA fila en 0x02): {con_fila:.2} B/entrada");
 
     // 1,15 y no 1,00: desgajar el bloque que queda por encima de la cota
     // cuesta UNA hoja por frontera (ver `tree::SplitBias`), más el commit
@@ -403,7 +403,7 @@ fn a_row_in_a_higher_namespace_does_not_double_the_file() {
 #[ignore]
 fn pruning_a_days_worth_is_orders_of_magnitude_cheaper_than_a_scan() {
     const N: u32 = 833_000; // un día de retención de un nodo pro
-    let path = std::env::temp_dir().join("inro-bench-prune.inro");
+    let path = std::env::temp_dir().join("kioku-bench-prune.kioku");
     let _ = std::fs::remove_file(&path);
     let db = Db::create(
         Box::new(FileStorage::open(&path).unwrap()),
@@ -463,24 +463,24 @@ impl<S: Storage> CountingStorage<S> {
 }
 
 impl<S: Storage> Storage for CountingStorage<S> {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> inro::Result<()> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> kioku::Result<()> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.read_at(offset, buf)
     }
 
-    fn write_at(&self, offset: u64, buf: &[u8]) -> inro::Result<()> {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> kioku::Result<()> {
         self.inner.write_at(offset, buf)
     }
 
-    fn sync(&self) -> inro::Result<()> {
+    fn sync(&self) -> kioku::Result<()> {
         self.inner.sync()
     }
 
-    fn len(&self) -> inro::Result<u64> {
+    fn len(&self) -> kioku::Result<u64> {
         self.inner.len()
     }
 
-    fn truncate(&self, len: u64) -> inro::Result<()> {
+    fn truncate(&self, len: u64) -> kioku::Result<()> {
         self.inner.truncate(len)
     }
 }
@@ -520,7 +520,7 @@ impl<S: Storage> Storage for CountingStorage<S> {
 #[ignore]
 fn opening_costs_the_same_at_thirty_kilobytes_and_at_two_hundred_thousand_entries() {
     fn reads_to_open(entries: u32) -> u64 {
-        let path = std::env::temp_dir().join(format!("inro-bench-open-{entries}.inro"));
+        let path = std::env::temp_dir().join(format!("kioku-bench-open-{entries}.kioku"));
         let _ = std::fs::remove_file(&path);
         {
             let db = Db::create(
@@ -622,8 +622,8 @@ fn opening_costs_the_same_at_thirty_kilobytes_and_at_two_gigabytes() {
     }
 
     let pid = std::process::id();
-    let small_path = std::env::temp_dir().join(format!("inro-bench-open-small-{pid}.inro"));
-    let big_path = std::env::temp_dir().join(format!("inro-bench-open-2gb-{pid}.inro"));
+    let small_path = std::env::temp_dir().join(format!("kioku-bench-open-small-{pid}.kioku"));
+    let big_path = std::env::temp_dir().join(format!("kioku-bench-open-2gb-{pid}.kioku"));
 
     let _ = std::fs::remove_file(&small_path);
     {
@@ -693,7 +693,7 @@ fn opening_costs_the_same_at_thirty_kilobytes_and_at_two_gigabytes() {
 #[test]
 fn a_freshly_created_database_stays_under_two_kilobytes() {
     let path =
-        std::env::temp_dir().join(format!("inro-bench-fresh-{}.inro", std::process::id()));
+        std::env::temp_dir().join(format!("kioku-bench-fresh-{}.kioku", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
         let _db =
@@ -717,15 +717,15 @@ fn a_freshly_created_database_stays_under_two_kilobytes() {
 #[cfg(feature = "bench-sqlite")]
 mod sqlite_comparison {
     use super::synthetic_log;
-    use inro::storage::FileStorage;
-    use inro::{Db, Options, Sync};
+    use kioku::storage::FileStorage;
+    use kioku::{Db, Options, Sync};
     use rusqlite::Connection;
     use std::time::Instant;
 
     /// Esquema normalizado, con tablas de diccionario, para que SQLite
-    /// almacene la MISMA información que inro y no un texto crudo más caro
+    /// almacene la MISMA información que kioku y no un texto crudo más caro
     /// de guardar por decisión de esquema en vez de por el motor en sí:
-    /// inro también usa identificadores de diccionario para path/user
+    /// kioku también usa identificadores de diccionario para path/user
     /// agent/referer/city (ver `synthetic_log`), así que darle a SQLite una
     /// tabla `logs` con esas mismas columnas enteras small-int es la
     /// comparación justa — una columna `TEXT` de ruta repetida un millón de
@@ -802,20 +802,20 @@ mod sqlite_comparison {
     /// subir, nunca bajar**, incluida memoria que ya se liberó (confirmado
     /// en una ronda de revisión: liberar 64 MB deliberadamente deja el
     /// `VmHWM` exactamente igual). Dentro de este mismo proceso de prueba,
-    /// la fase de inro corre primero y la de SQLite después — así que
-    /// `inro_rss` (leído tras la fase de inro) y `sqlite_rss` (leído tras
-    /// la fase de SQLite, que ya incluye todo lo que dejó la de inro) NO
-    /// son comparables como "RSS de cada motor": `sqlite_rss >= inro_rss`
+    /// la fase de kioku corre primero y la de SQLite después — así que
+    /// `kioku_rss` (leído tras la fase de kioku) y `sqlite_rss` (leído tras
+    /// la fase de SQLite, que ya incluye todo lo que dejó la de kioku) NO
+    /// son comparables como "RSS de cada motor": `sqlite_rss >= kioku_rss`
     /// está GARANTIZADO por construcción, sea SQLite más o menos pesado que
-    /// inro — invertir el orden de las dos fases (confirmado en la misma
+    /// kioku — invertir el orden de las dos fases (confirmado en la misma
     /// ronda) da el mismo número redondo para las dos lecturas, lo que
     /// termina de confirmar que lo que se mide es "el proceso hasta este
     /// punto", no "este motor". Lo único que SÍ es legítimo leer de estos
-    /// dos números es su DIFERENCIA cuando inro corre primero: cuánto pico
-    /// adicional añade la fase de SQLite encima de lo que la fase de inro
+    /// dos números es su DIFERENCIA cuando kioku corre primero: cuánto pico
+    /// adicional añade la fase de SQLite encima de lo que la fase de kioku
     /// ya había establecido — ver `compare_against_sqlite_on_the_same_workload`,
     /// donde se imprime así, marcado como lo que es, no como "RSS de
-    /// SQLite" ni "RSS de inro" aislados.
+    /// SQLite" ni "RSS de kioku" aislados.
     fn max_rss_kb() -> u64 {
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         for line in status.lines() {
@@ -844,50 +844,50 @@ mod sqlite_comparison {
     fn compare_against_sqlite_on_the_same_workload() {
         const N: u32 = 1_000_000;
 
-        // --- inro ---
-        let inro_path = std::env::temp_dir().join("inro-bench-sqlite-cmp.inro");
-        let _ = std::fs::remove_file(&inro_path);
-        let inro_db = Db::create(
-            Box::new(FileStorage::open(&inro_path).unwrap()),
+        // --- kioku ---
+        let kioku_path = std::env::temp_dir().join("kioku-bench-sqlite-cmp.kioku");
+        let _ = std::fs::remove_file(&kioku_path);
+        let kioku_db = Db::create(
+            Box::new(FileStorage::open(&kioku_path).unwrap()),
             Options { page_size: 4096, sync: Sync::Never, ..Options::default() },
         )
         .unwrap();
         for chunk in (0..N).collect::<Vec<_>>().chunks(1000) {
-            let mut tx = inro_db.begin_write().unwrap();
+            let mut tx = kioku_db.begin_write().unwrap();
             for &i in chunk {
                 let (k, v) = synthetic_log(i);
                 tx.put(0x01, &k, &v).unwrap();
             }
             tx.commit().unwrap();
         }
-        let inro_size = std::fs::metadata(&inro_path).unwrap().len();
+        let kioku_size = std::fs::metadata(&kioku_path).unwrap().len();
         let cutoff_ts = 1_760_000_000_000u64 + (N as u64 / 2) * 520;
         let prune_start = Instant::now();
-        let mut tx = inro_db.begin_write().unwrap();
+        let mut tx = kioku_db.begin_write().unwrap();
         let mut cutoff_key = Vec::with_capacity(10);
         cutoff_key.extend_from_slice(&cutoff_ts.to_be_bytes());
         cutoff_key.extend_from_slice(&0u16.to_be_bytes());
         tx.delete_range(0x01, b"", &cutoff_key).unwrap();
         tx.commit().unwrap();
-        let inro_prune = prune_start.elapsed();
-        drop(inro_db);
-        let inro_rss = max_rss_kb();
-        let _ = std::fs::remove_file(&inro_path);
+        let kioku_prune = prune_start.elapsed();
+        drop(kioku_db);
+        let kioku_rss = max_rss_kb();
+        let _ = std::fs::remove_file(&kioku_path);
 
         // --- SQLite ---
-        // page_size=4096, IGUAL que inro arriba — no los 512 que proponía
+        // page_size=4096, IGUAL que kioku arriba — no los 512 que proponía
         // el brief. A esta escala (un millón de registros, del orden de la
         // ventana de un nodo "pro" de cinco días, sección 12.2) la propia
-        // especificación fija inro en páginas de 4 KB, no 512 — comparar a
-        // inro-4096 contra sqlite-512 habría sido darle a inro la
+        // especificación fija kioku en páginas de 4 KB, no 512 — comparar a
+        // kioku-4096 contra sqlite-512 habría sido darle a kioku la
         // configuración que de verdad usaría y a SQLite una más pequeña de
         // la que su propio proyecto recomienda por defecto desde la 3.12
         // precisamente para este tipo de carga. cache_size en el valor por
         // defecto de SQLite (~2 MB, `-2000`) en vez de un mínimo forzado:
         // reducirlo solo podría penalizar la lectura/poda de SQLite, nunca
-        // inro, así que dejarlo en su valor de fábrica no favorece a
+        // kioku, así que dejarlo en su valor de fábrica no favorece a
         // ninguno de los dos motores.
-        let sqlite_path = std::env::temp_dir().join("inro-bench-sqlite-cmp.sqlite");
+        let sqlite_path = std::env::temp_dir().join("kioku-bench-sqlite-cmp.sqlite");
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", sqlite_path.display()));
         }
@@ -942,7 +942,7 @@ mod sqlite_comparison {
         conn.execute_batch("COMMIT").ok(); // no-op si no hay transacción abierta
         let sqlite_prune = prune_start.elapsed();
         // Segundo checkpoint, FUERA del tiempo medido arriba (igual que la
-        // poda de inro no incluye ningún "asentamiento" posterior): el
+        // poda de kioku no incluye ningún "asentamiento" posterior): el
         // `DELETE` mismo escribe al WAL, así que sin este segundo
         // checkpoint el tamaño de fichero que se mide más abajo incluiría
         // ese WAL sin volcar y el fichero de SQLite se vería más grande de
@@ -966,9 +966,9 @@ mod sqlite_comparison {
         }
 
         println!(
-            "inro:   {inro_size} bytes ({:.2} B/entrada), poda {:?}",
-            inro_size as f64 / N as f64,
-            inro_prune
+            "kioku:   {kioku_size} bytes ({:.2} B/entrada), poda {:?}",
+            kioku_size as f64 / N as f64,
+            kioku_prune
         );
         println!(
             "sqlite: {sqlite_total} bytes = {sqlite_main} main + {sqlite_wal} wal + \
@@ -976,24 +976,24 @@ mod sqlite_comparison {
             sqlite_total as f64 / N as f64,
             sqlite_prune
         );
-        // NO se imprime "RSS de inro" ni "RSS de SQLite" como si fueran
+        // NO se imprime "RSS de kioku" ni "RSS de SQLite" como si fueran
         // cifras comparables por separado — ver el comentario de
         // `max_rss_kb`, arriba: `VmHWM` es del proceso completo y monótono,
-        // así que `sqlite_rss >= inro_rss` está garantizado por
+        // así que `sqlite_rss >= kioku_rss` está garantizado por
         // construcción sin importar qué motor pese más. Lo único que se
         // imprime es la DIFERENCIA entre las dos lecturas — cuánto pico
         // adicional añade la fase de SQLite encima de lo que ya había
-        // dejado la fase de inro, que corrió primero — etiquetada como lo
+        // dejado la fase de kioku, que corrió primero — etiquetada como lo
         // que es, no como una comparación de "RSS por motor". La cifra
         // aislada de cada motor (RAM por base abierta, sección 1 y 17.1 de
         // la especificación) sigue sin medirse: haría falta un proceso
         // separado por motor, con su propio `VmHWM`, y esta prueba no lo
         // hace.
-        let sqlite_phase_delta_kb = sqlite_rss.saturating_sub(inro_rss);
+        let sqlite_phase_delta_kb = sqlite_rss.saturating_sub(kioku_rss);
         println!(
-            "RSS de pico del proceso: {inro_rss} KB tras la fase inro, {sqlite_rss} KB tras la \
+            "RSS de pico del proceso: {kioku_rss} KB tras la fase kioku, {sqlite_rss} KB tras la \
              fase SQLite — +{sqlite_phase_delta_kb} KB de pico ATRIBUIBLE A LA FASE SQLITE \
-             (encima de lo que ya había dejado inro; NO es \"RSS de SQLite\" ni \"RSS de inro\" \
+             (encima de lo que ya había dejado kioku; NO es \"RSS de SQLite\" ni \"RSS de kioku\" \
              aislados, ver el comentario de `max_rss_kb`)"
         );
 

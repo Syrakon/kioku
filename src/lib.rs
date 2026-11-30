@@ -1,10 +1,12 @@
-//! # inro
+//! # kioku
 //!
-//! Minimum-footprint embedded key-value database engine, in pure Rust.
+//! Minimum-footprint embedded vector database engine, in pure Rust.
 //!
-//! inro is designed around a single dominant criterion: the smallest possible
-//! consumption of disk, RAM and CPU. It targets resource-constrained edge and
-//! IoT devices, and servers holding thousands of tiny per-tenant databases.
+//! kioku is a fork of the inro key-value engine, turned into a store for
+//! embeddings and the text they were computed from. It keeps inro's single
+//! dominant criterion — the smallest possible consumption of disk, RAM and
+//! CPU — and targets many small databases open at once, one per project or
+//! topic, each holding up to about a hundred thousand vectors.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -57,9 +59,9 @@ pub(crate) mod freelist;
 // solo los tipos que de verdad forman el API público, reexportados sueltos
 // más abajo. La diferencia entre "el tipo es público" y "el módulo que lo
 // define es público" es exactamente lo que cierra este hallazgo: antes,
-// `pub mod tx` hacía navegable `inro::tx::WriteTxn::write_page` aunque nadie
+// `pub mod tx` hacía navegable `kioku::tx::WriteTxn::write_page` aunque nadie
 // lo pensara como parte del API — ahora ese camino no existe, solo
-// `inro::WriteTxn` con los métodos que de verdad pertenecen al contrato.
+// `kioku::WriteTxn` con los métodos que de verdad pertenecen al contrato.
 #[cfg(feature = "std")]
 pub(crate) mod tx;
 // `tree` es el árbol crudo: `put`/`delete`/`delete_range`/`get` aquí no
@@ -87,24 +89,6 @@ pub(crate) mod tx;
 pub(crate) mod tree;
 #[cfg(feature = "std")]
 pub mod index;
-// Capa de agregación temporal (sección 12.3 de la especificación). Tras su
-// propia *feature*, activada por defecto, igual que `audit`: quien construya
-// un binario mínimo puede dejarla fuera con `--no-default-features` y no paga
-// ni un byte de ella.
-//
-// **No lleva `#[cfg(feature = "std")]`**, a diferencia de `index`/`tx`: la
-// codificación de buckets, el histograma y el top-K son `alloc` a secas y
-// compilan bajo `no_std`; solo la parte que toca `WriteTxn`/`ReadTxn` está
-// gateada dentro del propio módulo. Se comprueba de verdad, no se supone, con
-// `cargo test --no-default-features --features rollup`.
-//
-// Es `pub mod` y no `pub(crate)` como `tree`/`tx`: aquí no hay ninguna vía de
-// escritura privilegiada que cerrar. Todo lo que hay dentro pasa por
-// `WriteTxn::put`/`delete`/`delete_range` como cualquier otro llamante, sobre
-// el espacio de claves `0x02`, que este motor documenta como datos de usuario.
-#[cfg(feature = "rollup")]
-pub mod rollup;
-
 pub use error::{CorruptKind, Error, IoError, Result};
 pub use storage::Storage;
 pub use header::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};
@@ -117,7 +101,7 @@ pub use tree::Cursor;
 // Solo bajo `encryption`, a diferencia del resto de reexportaciones de
 // arriba: `Algorithm`/`Encryption` son datos inertes sin esta feature (ver
 // el comentario de `crypto` más arriba), pero dejarlos alcanzables como
-// `inro::Encryption` de todos modos invitaría a construir un
+// `kioku::Encryption` de todos modos invitaría a construir un
 // `Options { encryption: Some(...), .. }` que `Db::create`/`open` van a
 // rechazar en tiempo de ejecución (`Error::BadFormat`, ver `tx.rs`) en vez
 // de en tiempo de compilación. Gatearlo aquí convierte ese error en "no

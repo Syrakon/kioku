@@ -1,11 +1,11 @@
-# Arquitectura de `inro` — mapa
+# Arquitectura de `kioku` — mapa
 
 Corto a propósito: quien lea esto debería poder retenerlo entero en la cabeza.
 Para los bytes, ver `formato-en-disco.md`; para las reglas, `invariantes.md`;
-para qué hacer cuando algo falla, `runbook.md`; para la capa de agregación
-temporal que vive encima del motor, `agregacion.md`.
+para qué hacer cuando algo falla, `runbook.md`; para la capa vectorial que
+vive encima del motor, `diseno-vectorial.md`.
 
-`inro` es un motor de clave-valor empotrado con B+tree de **copia al escribir**,
+`kioku` nace como fork de inro: debajo es su motor de clave-valor empotrado con B+tree de **copia al escribir**,
 **un solo escritor** y **lectores sin bloqueos**. Cero dependencias de ejecución
 (salvo las dos de criptografía, opcionales y tras *feature*), `unsafe`
 prohibido en todo el *crate*, sin hilos de fondo, sin compactación, sin
@@ -18,8 +18,8 @@ mantenimiento periódico.
 ```
         API pública:  Db · WriteTxn · ReadTxn · Cursor · IndexDef
                              │
-   rollup/ ────────  agregación temporal: buckets, histograma, top-K
-                     (encima del API pública, tras la feature `rollup`)
+   vector/ ────────  colecciones, cuantización, índice plano e IVF
+                     (pendiente; ver `diseno-vectorial.md`)
                              │
    tx.rs  ─────────  transacciones, commit, lectores, catálogo, auditoría
       │  │  │
@@ -97,15 +97,15 @@ pasa a `tree::put` la cota `[ns + 1]` —un solo byte, que por construcción de
 `scoped` separa un espacio del siguiente— y el sesgo se dispara cuando la
 clave que entra es la mayor **por debajo de esa cota**, esté donde esté el
 resto del árbol. Cada espacio consigue su propio anexado denso, a la vez, sin
-que el llamante tenga que ordenarlos. Medido con la misma carga: 35,16
-B/entrada con una fila en `0x02`, 35,25 con la capa de agregación corriendo
-de verdad, contra 34,98 del crudo solo — la diferencia es una hoja por
+que el llamante tenga que ordenarlos. Medido en inro con la misma carga:
+35,16 B/entrada con una fila en `0x02`, 35,25 con su capa de agregación
+corriendo de verdad, contra 34,98 del crudo solo — la diferencia es una hoja por
 frontera entre espacios. `tree.rs` sigue sin saber nada de espacios de
 claves: solo recibe una cota superior exclusiva sobre claves opacas.
 
-Ya **no** hace falta poner el log en el espacio más alto de los que se usen
-(lo que recomendaba `rollup::RAW_NS_RECOMMENDED`): con el crudo en `0x01` y
-los agregados en `0x02` el coste es el mismo que con el crudo arriba.
+`WriteTxn::put_bounded` lleva la misma idea un nivel más abajo: quien
+escribe declara una región más fina que el espacio —en kioku, una lista
+invertida de IVF, `[lista][id]`— y el sesgo se dispara dentro de ella.
 
 ---
 

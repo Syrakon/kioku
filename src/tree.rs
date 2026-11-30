@@ -2125,7 +2125,7 @@ const MAX_NEXT_WORK: u32 = 8 * MAX_DEPTH;
 /// `pub`, aunque vive en un módulo `pub(crate)` (ronda 3 de revisión de la
 /// tarea 16): `ReadTxn::scan` lo devuelve, así que tiene que poder nombrarse
 /// desde fuera del crate aunque `tree` no sea navegable — se reexporta suelto
-/// como `inro::Cursor` en `lib.rs`. `#[allow(private_bounds)]`: el aviso del
+/// como `kioku::Cursor` en `lib.rs`. `#[allow(private_bounds)]`: el aviso del
 /// compilador es real (`PageSource` es `pub(crate)`, más privado que este
 /// `struct` `pub`) pero inofensivo aquí — la única forma de conseguir un
 /// `Cursor` es `ReadTxn::scan`, que fija `S = ReadTxn<'_>` en concreto, así

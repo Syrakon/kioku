@@ -4,7 +4,7 @@
 //! el caso de referencia cada inquilino es un fichero en un disco compartido con los otros
 //! 2.699, y los volúmenes de `local-path` no imponen cuota ninguna: son
 //! directorios en el disco del host. El único sitio donde puede existir un
-//! límite por inquilino es dentro de `inro`, y sin él una sola ráfaga larga
+//! límite por inquilino es dentro de `kioku`, y sin él una sola ráfaga larga
 //! llena el disco entero y tira a toda la flota. Ver la sección 12.2 de la
 //! especificación para los topes por tier y de dónde salen.
 //!
@@ -22,8 +22,8 @@
 //! las puede gastar una operación que reduce el árbol.
 #![cfg(feature = "std")]
 
-use inro::storage::MemStorage;
-use inro::{Db, Error, Options, Sync};
+use kioku::storage::MemStorage;
+use kioku::{Db, Error, Options, Sync};
 use std::sync::Arc;
 
 /// Páginas de 512 B y sin caché: lo que se mide aquí son páginas, no
@@ -176,12 +176,12 @@ fn how_much_of_the_reserve_the_commit_path_spends() {
     let storage = Arc::new(MemStorage::new());
     let db = Db::create(Box::new(storage.clone()), opts(Some(CAP))).unwrap();
     let (written, _) = fill_until_full(&db, 0x01, 0);
-    let after_fill = inro::Storage::len(&*storage).unwrap() / 512;
+    let after_fill = kioku::Storage::len(&*storage).unwrap() / 512;
 
     let mut tx = db.begin_write().unwrap();
     tx.delete_range(0x01, &0u32.to_be_bytes(), &(written / 2).to_be_bytes()).unwrap();
     tx.commit().unwrap();
-    let after_prune = inro::Storage::len(&*storage).unwrap() / 512;
+    let after_prune = kioku::Storage::len(&*storage).unwrap() / 512;
 
     let stop = u64::from(CAP - 64);
     println!(

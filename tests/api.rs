@@ -18,8 +18,8 @@
 //! generador — pero un contrato que falla ruidosamente en una de las dos.
 #![cfg(feature = "std")]
 
-use inro::storage::MemStorage;
-use inro::{Db, IndexDef, Options, Sync};
+use kioku::storage::MemStorage;
+use kioku::{Db, IndexDef, Options, Sync};
 
 /// Índice por el primer byte del valor, que en el ejemplo es el código de
 /// estado. `extract` devuelve una clave de índice por cada entrada que la

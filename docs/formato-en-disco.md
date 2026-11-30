@@ -1,9 +1,16 @@
-# Formato en disco de `inro` — referencia
+# Formato en disco de `kioku` — referencia
+
+> **kioku es un fork de inro.** Todo lo que sigue es el formato heredado del
+> motor de clave-valor, con dos cambios: el magic y la etiqueta de dominio de
+> la meta autenticada. Las cifras medidas que aparecen más abajo (bytes por
+> entrada, comparativa con SQLite) son de inro con su carga de registro de
+> peticiones; siguen describiendo el motor, no el uso vectorial. La capa
+> vectorial y lo que añade al formato están en `diseno-vectorial.md`.
 
 **Versión de formato descrita: 3** (`header::FORMAT_MAJOR`).
 **Derivado del código, no de la especificación de diseño.**
 
-Este documento describe byte a byte lo que `inro` escribe en un fichero. Está
+Este documento describe byte a byte lo que `kioku` escribe en un fichero. Está
 pensado para que alguien sin acceso al código de este repositorio pueda
 escribir un lector y un validador independientes: si algún día el motor no
 compila, no arranca o nadie recuerda cómo funcionaba, esto es lo que hace
@@ -63,7 +70,7 @@ en toda la vida del fichero es la reubicación de la meta B (sección 4).
 
 | Offset | Tam. | Tipo | Campo |
 |---|---|---|---|
-| 0..8 | 8 | bytes | Magic: `49 4E 52 4F 00 44 42 01` (`"INRO\0DB\x01"`) |
+| 0..8 | 8 | bytes | Magic: `4B 49 4F 4B 55 44 42 01` (`"KIOKUDB\x01"`; inro usa `"INRO\0DB\x01"`) |
 | 8..10 | 2 | u16 | `format_major` — 3 en el formato actual |
 | 10..12 | 2 | u16 | `format_minor` — se escribe 0; **se lee y no se comprueba** |
 | 12 | 1 | u8 | `log2(page_size)`, válido 9..=15 |
@@ -96,7 +103,7 @@ bases, no que sea impredecible.
 
 Este orden importa y un lector independiente debe respetarlo:
 
-1. Magic. Si no coincide → «no es un fichero inro».
+1. Magic. Si no coincide → «no es un fichero kioku».
 2. **CRC32, antes que cualquier otro campo.** Sin él, una geometría corrupta se
    interpretaría como válida y todo lo demás se leería con el tamaño de página
    equivocado.
@@ -263,7 +270,7 @@ en este orden exacto (161 bytes en total):
 
 | Tam. | Contenido |
 |---|---|
-| 12 | `"inro/meta/v3"` (etiqueta de dominio, ASCII) |
+| 12 | `"kioku/meta/1"` (etiqueta de dominio, ASCII; en inro era `"inro/meta/v3"`) |
 | 16 | `db_id` **de la cabecera**, no de la meta |
 | 1 | Índice de ranura: `0` para A, `1` para B |
 | 24 | El nonce de esta ranura (bytes 108..132) |
@@ -741,7 +748,7 @@ estaba en el código y se añadió.
 | §13: `cargo geiger` en integración continua | Se ejecuta a mano: `--forbid-only` no reconoce una prohibición que vive en `[lints.rust]` |
 | §13/§14: no mencionan `Db::audit_pages` | Documentado, con la *feature* que lo activa **y lo que no ve**: la divergencia semántica de §8, donde devolvió `true` con razón sobre un fichero que era 95,3 % basura |
 | §14: tabla de módulos con un `node.rs` inexistente, «entre 4.000 y 6.000 líneas» | Tabla real contra `src/`, y ~27.000 líneas |
-| §14: `inro-rollup` es «un crate aparte» | Es el módulo `src/rollup/` tras una *feature*. La frontera que importaba se conserva sin publicar y versionar dos crates |
+| §14: `inro-rollup` es «un crate aparte» | En inro fue el módulo `src/rollup/` tras una *feature*. kioku no lo hereda: se quitó en el fork |
 
 Lo que se aprende de estas catorce, distinto de lo de §12.1: **el diseño no se
 equivocó casi nunca en el mecanismo, se equivocó en el reparto de trabajo entre
@@ -819,7 +826,7 @@ acumula:
 |---|---|---|
 | `HEADER_SIZE` | 64 | `header.rs` |
 | `HEADER_MIRROR_OFFSET` | 64 | `header.rs` |
-| `MAGIC` | `"INRO\0DB\x01"` | `header.rs` |
+| `MAGIC` | `"KIOKUDB\x01"` | `header.rs` |
 | `FORMAT_MAJOR` / `FORMAT_MIN_SUPPORTED` | 3 / 3 | `header.rs` |
 | `MIN_PAGE_SIZE` / `MAX_PAGE_SIZE` | 512 / 32768 | `header.rs` |
 | `META_AUTH_END` | 108 | `meta.rs` |

@@ -94,10 +94,10 @@
 //! `measure_relaxed_reference`.
 #![cfg(feature = "std")]
 
-use inro::header::Geometry;
-use inro::meta::Meta;
-use inro::storage::{Fault, FaultStorage, MemStorage};
-use inro::{Db, Options, Storage, Sync};
+use kioku::header::Geometry;
+use kioku::meta::Meta;
+use kioku::storage::{Fault, FaultStorage, MemStorage};
+use kioku::{Db, Options, Storage, Sync};
 use std::sync::{Arc, Mutex};
 
 /// Estado conocido bueno: diez claves confirmadas.
@@ -185,7 +185,7 @@ fn run_put_transaction_under_fault(opts: Options, puts: u32, fault: Fault) -> bo
     seed(&db);
     s.set_fault(Some(fault));
 
-    let _ = (|| -> inro::Result<()> {
+    let _ = (|| -> kioku::Result<()> {
         let mut tx = db.begin_write()?;
         for i in 100..100 + puts {
             tx.put(0x01, &i.to_be_bytes(), b"nuevo")?;
@@ -276,20 +276,20 @@ fn measure_header_primary_rewrite_ordinal(opts: Options, puts: u32) -> Option<u6
         writes: Mutex<Vec<(u64, usize)>>,
     }
     impl Storage for Recording {
-        fn read_at(&self, o: u64, b: &mut [u8]) -> inro::Result<()> {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> kioku::Result<()> {
             self.inner.read_at(o, b)
         }
-        fn write_at(&self, o: u64, b: &[u8]) -> inro::Result<()> {
+        fn write_at(&self, o: u64, b: &[u8]) -> kioku::Result<()> {
             self.writes.lock().unwrap().push((o, b.len()));
             self.inner.write_at(o, b)
         }
-        fn sync(&self) -> inro::Result<()> {
+        fn sync(&self) -> kioku::Result<()> {
             self.inner.sync()
         }
-        fn len(&self) -> inro::Result<u64> {
+        fn len(&self) -> kioku::Result<u64> {
             self.inner.len()
         }
-        fn truncate(&self, len: u64) -> inro::Result<()> {
+        fn truncate(&self, len: u64) -> kioku::Result<()> {
             self.inner.truncate(len)
         }
     }
@@ -306,7 +306,7 @@ fn measure_header_primary_rewrite_ordinal(opts: Options, puts: u32) -> Option<u6
     let writes = s.writes.lock().unwrap();
     writes
         .iter()
-        .position(|&(o, l)| o == 0 && l == inro::header::HEADER_SIZE)
+        .position(|&(o, l)| o == 0 && l == kioku::header::HEADER_SIZE)
         .map(|idx| (idx + 1) as u64)
 }
 
@@ -1039,11 +1039,11 @@ impl PowerCutStorage {
 }
 
 impl Storage for PowerCutStorage {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> inro::Result<()> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> kioku::Result<()> {
         self.inner.read_at(offset, buf)
     }
 
-    fn write_at(&self, offset: u64, buf: &[u8]) -> inro::Result<()> {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> kioku::Result<()> {
         let ordinal = self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         self.pending.lock().unwrap().push(PendingOp::Write {
             ordinal,
@@ -1053,7 +1053,7 @@ impl Storage for PowerCutStorage {
         self.inner.write_at(offset, buf)
     }
 
-    fn sync(&self) -> inro::Result<()> {
+    fn sync(&self) -> kioku::Result<()> {
         self.inner.sync()?;
         // El orden importa: primero se congela la foto, y solo entonces se
         // olvidan las pendientes. Al revés, un corte concurrente vería un
@@ -1064,7 +1064,7 @@ impl Storage for PowerCutStorage {
         Ok(())
     }
 
-    fn len(&self) -> inro::Result<u64> {
+    fn len(&self) -> kioku::Result<u64> {
         self.inner.len()
     }
 
@@ -1072,7 +1072,7 @@ impl Storage for PowerCutStorage {
     /// que `FaultStorage::truncate`, ver su comentario en `storage.rs`): así
     /// una prueba puede decir "pierde la operación número N" sin saber si N
     /// es una página, una meta o el recorte.
-    fn truncate(&self, len: u64) -> inro::Result<()> {
+    fn truncate(&self, len: u64) -> kioku::Result<()> {
         let ordinal = self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         self.truncations.lock().unwrap().push(ordinal);
         self.pending.lock().unwrap().push(PendingOp::Truncate { ordinal, len });
@@ -1677,7 +1677,7 @@ fn a_power_cut_after_a_reclaim_still_leaves_a_whole_snapshot() {
 #[cfg(feature = "encryption")]
 mod encrypted {
     use super::*;
-    use inro::{Algorithm, Encryption, NonceStream, CIPHER_PREFIX, NONCE_PREFIX_LEN};
+    use kioku::{Algorithm, Encryption, NonceStream, CIPHER_PREFIX, NONCE_PREFIX_LEN};
 
     /// Clave maestra de todas las pruebas de esta sección. Fija a propósito:
     /// lo que varía en la matriz es el algoritmo y el punto de corte, no la
@@ -1955,7 +1955,7 @@ mod encrypted {
                 s.read_at(slot_page as u64 * g.page_size as u64, &mut buf).unwrap();
                 if let Err(e) = Meta::decode(&buf) {
                     assert!(
-                        matches!(e, inro::Error::Corrupt { kind: inro::CorruptKind::Checksum, .. }),
+                        matches!(e, kioku::Error::Corrupt { kind: kioku::CorruptKind::Checksum, .. }),
                         "{algorithm:?}: la ranura desgarrada deberia fallar el CRC32, no otra \
                          cosa; se obtuvo {e:?}"
                     );
@@ -2051,7 +2051,7 @@ mod encrypted {
             assert!(
                 matches!(
                     result.as_ref(),
-                    Err(inro::Error::Corrupt { kind: inro::CorruptKind::MetaAuth, .. })
+                    Err(kioku::Error::Corrupt { kind: kioku::CorruptKind::MetaAuth, .. })
                 ),
                 "{algorithm:?}: una ranura completa que no autentica debe parar la apertura, no \
                  caer en silencio a la ranura anterior; se obtuvo {:?}",
@@ -2117,7 +2117,7 @@ mod encrypted {
         page: u32,
         byte: usize,
         keys: u32,
-    ) -> Option<inro::Error> {
+    ) -> Option<kioku::Error> {
         let mut bytes = image.to_vec();
         bytes[page as usize * opts.page_size as usize + byte] ^= 0xFF;
         let s = MemStorage::new();
@@ -2223,7 +2223,7 @@ mod encrypted {
                     // las ranuras redundantes SIEMPRE se recuperen se exige
                     // aparte, más abajo.
                     None => {}
-                    Some(inro::Error::Decrypt { page: named }) => {
+                    Some(kioku::Error::Decrypt { page: named }) => {
                         assert!(
                             !plain_slot,
                             "{algorithm:?}: la pagina {page} es cabecera o ranura de meta —en \
@@ -2269,13 +2269,13 @@ mod encrypted {
         for page in 0..pages {
             match walk_with_one_damaged_byte(&image, opts, page, byte, KEYS) {
                 None => {}
-                Some(inro::Error::Decrypt { .. }) => panic!(
+                Some(kioku::Error::Decrypt { .. }) => panic!(
                     "sin cifrado no puede haber ningun fallo de autenticacion (pagina {page}): si \
                      esto salta, la matriz cifrada de arriba esta corriendo sin cifrar"
                 ),
-                Some(inro::Error::Corrupt { page: named, kind }) => {
+                Some(kioku::Error::Corrupt { page: named, kind }) => {
                     assert_eq!(named, page, "el fallo de CRC nombra otra pagina");
-                    assert_eq!(kind, inro::CorruptKind::Checksum, "pagina {page}");
+                    assert_eq!(kind, kioku::CorruptKind::Checksum, "pagina {page}");
                     checksum_failures += 1;
                 }
                 Some(other) => panic!("pagina {page}: error inesperado {other:?}"),
@@ -2289,7 +2289,7 @@ mod encrypted {
 
     /// Medio que anota, para cada escritura de página, los bytes exactos que
     /// se emitieron — y deja al llamante decidir después cuáles eran páginas
-    /// SELLADAS, preguntándoselo al propio motor (`inro::open_page`) en vez
+    /// SELLADAS, preguntándoselo al propio motor (`kioku::open_page`) en vez
     /// de clasificarlas por offset.
     ///
     /// **Por qué no clasifica por posición.** Distinguir "página sellada" de
@@ -2361,20 +2361,20 @@ mod encrypted {
     }
 
     impl Storage for NonceRecorder {
-        fn read_at(&self, o: u64, b: &mut [u8]) -> inro::Result<()> {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> kioku::Result<()> {
             self.inner.read_at(o, b)
         }
-        fn write_at(&self, o: u64, b: &[u8]) -> inro::Result<()> {
+        fn write_at(&self, o: u64, b: &[u8]) -> kioku::Result<()> {
             self.writes.lock().unwrap().push(((o / self.page_size as u64) as u32, b.to_vec()));
             self.inner.write_at(o, b)
         }
-        fn sync(&self) -> inro::Result<()> {
+        fn sync(&self) -> kioku::Result<()> {
             self.inner.sync()
         }
-        fn len(&self) -> inro::Result<u64> {
+        fn len(&self) -> kioku::Result<u64> {
             self.inner.len()
         }
-        fn truncate(&self, len: u64) -> inro::Result<()> {
+        fn truncate(&self, len: u64) -> kioku::Result<()> {
             self.inner.truncate(len)
         }
     }
@@ -2411,7 +2411,7 @@ mod encrypted {
     ///    emitidas por las dos aperturas —incluidas las de la transacción
     ///    que murió a medias, que también consumieron contador— y el
     ///    conjunto no puede tener duplicados. Qué escritura era una página
-    ///    sellada lo decide `inro::open_page`, no una tabla de offsets (ver
+    ///    sellada lo decide `kioku::open_page`, no una tabla de offsets (ver
     ///    `NonceRecorder`).
     /// 2. **El contador SÍ rebobina, y aun así no colisiona.** El primer
     ///    nonce de cada apertura se compara byte a byte: tienen que diferir

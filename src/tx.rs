@@ -1137,7 +1137,7 @@ impl Db {
     /// DENTRO de este crate (`tree.rs`), compiladas con `--cfg test`, así
     /// que ese atributo sí las oculta correctamente fuera de una
     /// compilación de pruebas. `tests/size.rs`, en cambio, es un binario de
-    /// integración: enlaza `libinro` compilada normalmente, SIN
+    /// integración: enlaza `libkioku` compilada normalmente, SIN
     /// `--cfg test` — así compila cualquier dependencia externa del crate,
     /// también durante `cargo test` — así que un método marcado
     /// `#[cfg(test)]` aquí sería invisible para él aunque la orden que lo
@@ -1835,7 +1835,7 @@ impl<'db> WriteTxn<'db> {
     /// `alloc` nunca extiende el fichero hacia atrás, hasta la `2`.
     ///
     /// **Sin `#[cfg(test)]`** (tarea 21): lo necesita `tests/size.rs`, un
-    /// binario de integración que enlaza `libinro` compilada sin
+    /// binario de integración que enlaza `libkioku` compilada sin
     /// `--cfg test` — ver la nota de `Db::pages_read`, arriba, mismo motivo
     /// exacto.
     /// **`saturating_sub`, no `-`.** `free` cuenta lo que la lista de libres
@@ -2592,9 +2592,9 @@ impl<'db> WriteTxn<'db> {
     ///
     /// Existe para el patrón leer-modificar-escribir sobre un RANGO dentro de
     /// una sola transacción, que `get` (puntual) no cubre cuando no se sabe
-    /// de antemano qué claves hay. Su primer consumidor es la capa de
-    /// agregación (`rollup`), que necesita releer una celda entera antes de
-    /// sobrescribirla; sin este método esa capa tendría que abrir una lectura
+    /// de antemano qué claves hay. Lo necesita cualquier capa que relea un
+    /// bloque entero antes de sobrescribirlo (en inro, la de agregación); sin
+    /// este método esa capa tendría que abrir una lectura
     /// aparte y perdería justo lo que la hace correcta —ver el estado de la
     /// transacción en curso— o tendría que vivir dentro del motor con acceso
     /// privilegiado, que es peor.

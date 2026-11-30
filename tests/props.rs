@@ -18,8 +18,8 @@
 //! sin ella.
 #![cfg(feature = "std")]
 
-use inro::storage::MemStorage;
-use inro::{Db, IndexDef, Options, Storage};
+use kioku::storage::MemStorage;
+use kioku::{Db, IndexDef, Options, Storage};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -457,7 +457,7 @@ proptest! {
 #[cfg(feature = "encryption")]
 mod encrypted {
     use super::*;
-    use inro::{Algorithm, Encryption};
+    use kioku::{Algorithm, Encryption};
 
     /// Los algoritmos que este build compila. `Vec` y no un `const`
     /// array, porque su longitud depende de la feature `aes`.

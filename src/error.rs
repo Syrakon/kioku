@@ -9,7 +9,7 @@ pub enum Error {
     /// Identifica la página concreta para que el llamante pueda decidir entre
     /// reintentar, degradar o recrear la base.
     Corrupt { page: PageNo, kind: CorruptKind },
-    /// El fichero no es una base inro.
+    /// El fichero no es una base kioku.
     BadFormat,
     /// El fichero usa una versión de formato que este binario no entiende.
     VersionTooNew { found: u16, supported: u16 },

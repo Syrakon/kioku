@@ -10,8 +10,8 @@
 //! el árbol inconsistente.
 #![cfg(feature = "std")]
 
-use inro::storage::MemStorage;
-use inro::{Db, Options};
+use kioku::storage::MemStorage;
+use kioku::{Db, Options};
 
 /// Clave de 12 bytes creciente, como las del registro del edge
 /// (`[ts_millis u64 BE][seq u32 BE]`): el caso para el que existe el camino

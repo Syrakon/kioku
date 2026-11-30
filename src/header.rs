@@ -1,7 +1,10 @@
 use crate::{crc32, CorruptKind, Error, Result, Storage};
 
 pub const HEADER_SIZE: usize = 64;
-pub const MAGIC: &[u8; 8] = b"INRO\0DB\x01";
+/// Distinto del de inro (`INRO\0DB\x01`) a propósito: kioku nace de su código, pero
+/// un fichero de uno no es un fichero del otro y abrirlo debe fallar con
+/// `BadFormat` en vez de leerse a medias.
+pub const MAGIC: &[u8; 8] = b"KIOKUDB\x01";
 /// Versión de formato que este binario ESCRIBE.
 ///
 /// **3 desde la meta autenticada.** Una meta-ranura pasa de 112 a 152 bytes
@@ -258,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_file_that_is_not_inro() {
+    fn rejects_a_file_that_is_not_kioku() {
         let mut bytes = sample().encode();
         bytes[0] = b'X';
         assert_eq!(Geometry::decode(&bytes), Err(Error::BadFormat));

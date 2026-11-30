@@ -1,8 +1,8 @@
-# Runbook operativo de `inro`
+# Runbook operativo de `kioku`
 
 Para quien recibe una alerta a las tres de la mañana y no escribió este motor.
 
-**Contexto que hay que tener presente**: `inro` tiene **cero horas de
+**Contexto que hay que tener presente**: `kioku` tiene **cero horas de
 producción**. Todo lo que hay aquí sale de pruebas y de mediciones, no de
 incidentes reales. Hay **un fichero por cliente**, así que un fallo suele
 afectar a **un** cliente, no a la flota: comprobar el alcance es el primer paso
@@ -15,7 +15,7 @@ Ver también: `formato-en-disco.md` (los bytes), `invariantes.md` (las reglas),
 
 ## 0. Lo primero, antes de tocar nada
 
-1. **Copia el fichero.** `cp base.inro base.inro.incidente-YYYYMMDD`. Todo lo
+1. **Copia el fichero.** `cp base.kioku base.kioku.incidente-YYYYMMDD`. Todo lo
    demás es reversible; perder la evidencia no.
 2. **Para los escritores de esa base.** Si un proceso sigue escribiendo, el
    estado cambia bajo tus pies y el diagnóstico no vale.
@@ -51,7 +51,7 @@ devolvió `Err` **puede** haber quedado duradero (§2, última subsección), y
 └── NO
       ├── Io(UnexpectedEof)    → §3.1. ¿Existía el fichero? Abrir una ruta
       │                          inexistente la CREA vacía y falla así.
-      ├── BadFormat            → §3.3. ¿Es un fichero inro? ¿Va con clave?
+      ├── BadFormat            → §3.3. ¿Es un fichero kioku? ¿Va con clave?
       ├── VersionTooNew/TooOld → §3.4/§3.5. Binario equivocado. NO recuperes.
       ├── Corrupt{MetaAuth}    → §4.1. MANIPULACIÓN. Parar, no reintentar.
       ├── Corrupt{Checksum}    → §3.2 + §2. Casi siempre desgarro.
@@ -181,7 +181,7 @@ diagnóstico: ver §4.
 
 | Origen | Significado |
 |---|---|
-| `Db::open` | El magic no coincide: **no es un fichero inro** |
+| `Db::open` | El magic no coincide: **no es un fichero kioku** |
 | `Db::create` | `page_size` fuera de 512..32768, o no es potencia de dos |
 | `Db::open` con clave sobre un fichero **sin cifrar** | Pediste cifrado a una base que no lo tiene |
 | Binario compilado **sin** la *feature* `encryption` | Pediste cifrado, o el fichero dice estar cifrado, y este binario no lleva criptografía compilada |
@@ -190,9 +190,9 @@ diagnóstico: ver §4.
 | `scan_index` | Ese `id` no está registrado en **este** proceso. Llama a `define_index` primero |
 | Lectura de una entrada de índice | Bytes basura en el espacio de claves de un índice |
 
-**Qué hacer:** empieza por descartar el caso trivial — `file base.inro`, y
+**Qué hacer:** empieza por descartar el caso trivial — `file base.kioku`, y
 comprueba los ocho primeros bytes: `49 4E 52 4F 00 44 42 01`. Si están, es un
-fichero inro y el problema es de *features* de compilación o de clave, no de
+fichero kioku y el problema es de *features* de compilación o de clave, no de
 datos. **Recuperable:** sí; ninguno de estos casos toca el fichero.
 
 ### 3.4 `VersionTooNew { found, supported }`

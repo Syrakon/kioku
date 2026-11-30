@@ -466,7 +466,7 @@ mod imp_std {
             // que la ruta exista ya, y `create(true)` de arriba es
             // justamente lo que la crea la primera vez. Resuelve enlaces
             // simbólicos, `.` y `..`, y devuelve una ruta absoluta, así que
-            // `base.inro` y `/tmp/x/base.inro` chocan como deben en vez de
+            // `base.kioku` y `/tmp/x/base.kioku` chocan como deben en vez de
             // pasar por dos ficheros distintos.
             let canonical = path.canonicalize().map_err(map_io)?;
             let registry = PathGuard::acquire(canonical)?;
@@ -597,7 +597,7 @@ mod tests {
     fn temp_path(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::SeqCst);
-        let name = format!("inro-open-{tag}-{}-{n}.inro", std::process::id());
+        let name = format!("kioku-open-{tag}-{}-{n}.kioku", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         path
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn an_open_that_fails_after_registering_the_path_still_releases_it() {
         let path = temp_path("fallida");
-        // Un fichero que no es una base inro: `FileStorage::open` reserva
+        // Un fichero que no es una base kioku: `FileStorage::open` reserva
         // la ruta y `Db::open` falla más tarde, con el `Box<dyn Storage>`
         // que recibió por valor destruyéndose al retornar el `Err`.
         std::fs::write(&path, vec![0xabu8; 4096]).unwrap();
@@ -693,7 +693,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Sin canonicalizar, `dir/base.inro` y `/abs/dir/base.inro` serían dos
+    /// Sin canonicalizar, `dir/base.kioku` y `/abs/dir/base.kioku` serían dos
     /// entradas distintas del registro para un mismo fichero — es decir, el
     /// fallo intacto para quien abra por rutas escritas de dos formas.
     #[test]
@@ -701,9 +701,9 @@ mod tests {
         // Bajo el directorio de trabajo, que es lo único que hace
         // significativa una ruta RELATIVA. `target/` ya lo produce la propia
         // compilación, así que no ensucia el árbol de fuentes.
-        let dir = std::path::Path::new("target").join("inro-open-tests");
+        let dir = std::path::Path::new("target").join("kioku-open-tests");
         std::fs::create_dir_all(&dir).unwrap();
-        let relative = dir.join(format!("relativa-{}.inro", std::process::id()));
+        let relative = dir.join(format!("relativa-{}.kioku", std::process::id()));
         let absolute = std::env::current_dir().unwrap().join(&relative);
         let _ = std::fs::remove_file(&absolute);
         assert!(relative.is_relative() && absolute.is_absolute());

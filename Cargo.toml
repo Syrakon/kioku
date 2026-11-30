@@ -1,12 +1,12 @@
 [package]
-name = "inro"
-version = "0.5.1"
+name = "kioku"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Minimum-footprint embedded key-value database engine, in pure Rust: copy-on-write B+tree, single-writer transactions with lock-free readers, and an optional rollup layer for time series."
-repository = "https://gitlab.com/syrakon/inro"
+description = "Minimum-footprint embedded vector database engine, in pure Rust: quantized vector search over a copy-on-write B+tree, with single-writer transactions and lock-free readers."
+repository = "https://gitlab.com/syrakon/kioku"
 license = "MIT OR Apache-2.0"
-keywords = ["database", "embedded", "key-value", "btree", "iot"]
+keywords = ["database", "embedded", "vector-search", "embeddings", "rag"]
 categories = ["database-implementations", "database", "embedded", "no-std"]
 # Lista blanca, no lista negra: el paquete publicado en crates.io lleva solo el
 # stub, la licencia y el README. El diseño en `docs/` no se publica mientras el
@@ -77,7 +77,7 @@ unsafe_code = "forbid"
 # SÍ las usa `src/`, así que activarlas cambia el binario publicado; a
 # `rusqlite` solo la usa `tests/size.rs`, que el `include` de arriba deja
 # fuera del paquete de crates.io — así que activar `bench-sqlite` en una
-# instalación de `inro` como dependencia de otro proyecto no compila ni
+# instalación de `kioku` como dependencia de otro proyecto no compila ni
 # enlaza nada de más, solo declara una *feature* sin código alcanzable que
 # la use. `cargo tree --edges normal` (sin pasar `--features`, como hacen
 # los cinco comandos de verificación de este proyecto) no la ve: un
@@ -101,7 +101,7 @@ rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 proptest = "1"
 
 [features]
-default = ["std", "audit", "rollup"]
+default = ["std", "audit"]
 std = []
 encryption = ["dep:chacha20poly1305"]
 aes = ["encryption", "dep:aes-gcm-siv"]
@@ -128,22 +128,3 @@ bench-sqlite = ["dep:rusqlite"]
 # `std`, no al revés: pedir `audit` sin más ya activa `std`, porque
 # `audit_pages` vive en `tx.rs`, que no existe sin esa feature.
 audit = ["std"]
-# Capa de agregación temporal (`src/rollup/`, sección 12.3 de la
-# especificación). Va en `default` con el mismo criterio que `audit`: los
-# cinco comandos de verificación de este proyecto la ejercitan sin pedir
-# ninguna feature extra, y quien quiera un binario sin ella la deja fuera
-# explícitamente.
-#
-# **NO depende de `std`, a diferencia de `audit`**, y esa es la diferencia que
-# justifica declararla suelta en vez de colgarla de `std`: la codificación de
-# buckets, el histograma logarítmico y el top-K son `alloc` a secas, así que
-# `--no-default-features --features rollup` compila y pasa sus pruebas — un
-# integrador `no_std` que aporte su propio almacenamiento puede usar el
-# formato de agregados sin `Db`. Solo el puente con `WriteTxn`/`ReadTxn`
-# (observar, volcar, leer rangos, podar) está tras `#[cfg(feature = "std")]`
-# dentro del propio módulo.
-#
-# Cero dependencias nuevas, como el resto del crate: el varint y el B+tree ya
-# estaban, y el histograma, el sketch de top-K y la codificación de agregados
-# se escriben a mano.
-rollup = []

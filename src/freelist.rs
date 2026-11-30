@@ -991,7 +991,7 @@ impl Freelist {
     /// que sigue sin cargar en disco, referenciado por `next_on_disk`).
     /// Único llamador: `WriteTxn::pages_in_use` (`tx.rs`). Ese método dejó
     /// de llevar `#[cfg(test)]` en la tarea 21 — lo necesita `tests/size.rs`,
-    /// un binario de integración que enlaza `libinro` compilada sin
+    /// un binario de integración que enlaza `libkioku` compilada sin
     /// `--cfg test` — y al ser ahora parte incondicional del binario
     /// normal, cualquier función que llama SIN ese `cfg` no puede depender
     /// de una que sí lo lleve: `cargo build` (sin pruebas) dejaría de

@@ -101,14 +101,14 @@
 //! XChaCha20 solo antepone una derivación HChaCha20 de coste constante (un
 //! bloque) por MENSAJE, invisible frente a cifrar una página entera.
 //!
-//! **Esto NO se fuerza en este `Cargo.toml`.** `inro` es una biblioteca:
+//! **Esto NO se fuerza en este `Cargo.toml`.** `kioku` es una biblioteca:
 //! `RUSTFLAGS`/`--cfg` es una decisión de quien construye el binario final
 //! que la enlaza, no algo que el `Cargo.toml` de una dependencia pueda
-//! fijar por sí solo. Forzarlo aquí le quitaría a quien integra `inro` la
+//! fijar por sí solo. Forzarlo aquí le quitaría a quien integra `kioku` la
 //! posibilidad de elegir la vía rápida si ya confía en el backend con
 //! `unsafe` de RustCrypto (ampliamente auditado, no código de este crate) —
 //! coherente con que `forbid(unsafe_code)` en `Cargo.toml` cubre el código
-//! de `inro`, no el de sus dependencias.
+//! de `kioku`, no el de sus dependencias.
 //!
 //! ## Qué autentica el tag, y qué sigue sin autenticar
 //!
@@ -820,7 +820,7 @@ pub fn unwrap_key(master: &[u8; 32], wrapped: &[u8; WRAPPED_KEY_LEN]) -> Result<
 /// aunque el `FORMAT_MAJOR` de la cabecera —que no está autenticado, ver
 /// `verify_meta`— se hubiera manipulado para mentir sobre ello.
 #[cfg(feature = "encryption")]
-const META_DOMAIN: &[u8; 12] = b"inro/meta/v3";
+const META_DOMAIN: &[u8; 12] = b"kioku/meta/1";
 
 /// Bytes de datos asociados de un sellado de meta: dominio, identidad de la
 /// base, identidad de la ranura, nonce y la región autenticada entera.

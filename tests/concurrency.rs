@@ -14,7 +14,7 @@
 //! No hay gancho determinista para ninguna de las dos desde fuera del
 //! crate (las pruebas deterministas de la segunda viven en `pager.rs`): esto
 //! repite la carga hasta un número de vueltas que, sobre el código de la
-//! 0.5.0, fallaba en todas las ejecuciones medidas. `INRO_STRESS_ITERS`
+//! 0.5.0, fallaba en todas las ejecuciones medidas. `KIOKU_STRESS_ITERS`
 //! cambia ese número.
 //!
 //! Cada lector comprueba algo más fuerte que «no hay error»: como cada commit
@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use inro::storage::MemStorage;
-use inro::{Db, Options};
+use kioku::storage::MemStorage;
+use kioku::{Db, Options};
 
 const END: [u8; 8] = [0xFF; 8];
 /// Cuatro, no más: medido en una máquina de cuatro núcleos, con más lectores
@@ -47,13 +47,13 @@ const PUTS_PER_WRITER: usize = 10;
 const ROUNDS: usize = if cfg!(debug_assertions) { 2000 } else { 3000 };
 
 fn iterations(default: usize) -> usize {
-    std::env::var("INRO_STRESS_ITERS")
+    std::env::var("KIOKU_STRESS_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default)
 }
 
-fn count(tx: &inro::ReadTxn<'_>) -> inro::Result<u64> {
+fn count(tx: &kioku::ReadTxn<'_>) -> kioku::Result<u64> {
     let mut c = tx.scan(1, b"w", &END)?;
     let mut n = 0;
     while c.next()?.is_some() {
@@ -107,7 +107,7 @@ fn one_round(cache_pages: usize) -> Vec<String> {
             thread::spawn(move || {
                 for i in 0..PUTS_PER_WRITER {
                     let _m = wmu.lock().unwrap();
-                    let r = (|| -> inro::Result<()> {
+                    let r = (|| -> kioku::Result<()> {
                         let mut tx = db.begin_write()?;
                         tx.put(1, format!("w{w}-{i:04}").as_bytes(), b"x")?;
                         tx.commit()

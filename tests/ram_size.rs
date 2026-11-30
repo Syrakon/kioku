@@ -55,8 +55,8 @@
 //! especificación, no una prueba de regresión de cada `cargo test`.
 #![cfg(feature = "std")]
 
-use inro::storage::FileStorage;
-use inro::{Db, Options, Sync};
+use kioku::storage::FileStorage;
+use kioku::{Db, Options, Sync};
 
 /// Bases abiertas a la vez en el hijo. Con una sola, el ruido del asignador
 /// es del orden del dato buscado; con 128, cada byte de ruido se reparte
@@ -113,11 +113,11 @@ fn synthetic(i: u32) -> (Vec<u8>, Vec<u8>) {
 /// ruta y reconstruye los nombres, sin que padre e hijo tengan que ponerse
 /// de acuerdo en nada más.
 fn dir_for(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("inro-ram-{}-{tag}", std::process::id()))
+    std::env::temp_dir().join(format!("kioku-ram-{}-{tag}", std::process::id()))
 }
 
 fn path_in(dir: &std::path::Path, i: usize) -> std::path::PathBuf {
-    dir.join(format!("{i}.inro"))
+    dir.join(format!("{i}.kioku"))
 }
 
 /// Construye `N` bases con `entries` registros y las cierra. Lo hace el
@@ -165,9 +165,9 @@ fn measure_in_child(dir: &std::path::Path, page_size: u32, cache_pages: usize) -
     let exe = std::env::current_exe().expect("current_exe");
     let out = std::process::Command::new(exe)
         .args(["--ignored", "--exact", "ram_measurement_child", "--nocapture", "--test-threads", "1"])
-        .env("INRO_RAM_DIR", dir)
-        .env("INRO_RAM_PAGE", page_size.to_string())
-        .env("INRO_RAM_CACHE", cache_pages.to_string())
+        .env("KIOKU_RAM_DIR", dir)
+        .env("KIOKU_RAM_PAGE", page_size.to_string())
+        .env("KIOKU_RAM_CACHE", cache_pages.to_string())
         .output()
         .expect("lanzar el hijo");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -177,7 +177,7 @@ fn measure_in_child(dir: &std::path::Path, page_size: u32, cache_pages: usize) -
     // — costó una corrida entera descubrirlo.
     let line = text
         .lines()
-        .find_map(|l| l.split_once("INRO_RAM_RESULT ").map(|(_, rest)| rest))
+        .find_map(|l| l.split_once("KIOKU_RAM_RESULT ").map(|(_, rest)| rest))
         .unwrap_or_else(|| {
             panic!(
                 "el hijo ({}) no publicó resultado.\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -198,16 +198,16 @@ fn measure_in_child(dir: &std::path::Path, page_size: u32, cache_pages: usize) -
     Some((cold? as f64 / N as f64, warm? as f64 / N as f64))
 }
 
-/// El proceso hijo. **No es una prueba**: sin `INRO_RAM_DIR` en el entorno
+/// El proceso hijo. **No es una prueba**: sin `KIOKU_RAM_DIR` en el entorno
 /// termina sin hacer nada. Vive aquí, y no en un binario aparte, porque
 /// `current_exe` es la única forma de relanzarse a sí mismo sin añadir un
 /// target de Cargo ni una dependencia.
 #[test]
 #[ignore]
 fn ram_measurement_child() {
-    let Ok(dir) = std::env::var("INRO_RAM_DIR") else { return };
-    let page_size: u32 = std::env::var("INRO_RAM_PAGE").unwrap().parse().unwrap();
-    let cache_pages: usize = std::env::var("INRO_RAM_CACHE").unwrap().parse().unwrap();
+    let Ok(dir) = std::env::var("KIOKU_RAM_DIR") else { return };
+    let page_size: u32 = std::env::var("KIOKU_RAM_PAGE").unwrap().parse().unwrap();
+    let cache_pages: usize = std::env::var("KIOKU_RAM_CACHE").unwrap().parse().unwrap();
     let dir = std::path::PathBuf::from(dir);
 
     let before = rss_bytes().expect("sin /proc");
@@ -229,7 +229,7 @@ fn ram_measurement_child() {
     // cuando se toman.
     std::hint::black_box(&dbs);
     println!(
-        "INRO_RAM_RESULT cold={} warm={}",
+        "KIOKU_RAM_RESULT cold={} warm={}",
         cold.saturating_sub(before),
         warm.saturating_sub(before)
     );

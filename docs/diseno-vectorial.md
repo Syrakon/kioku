@@ -1,0 +1,381 @@
+# Diseño de la capa vectorial de `kioku`
+
+Estado: **propuesta, sin implementar.** Este documento fija qué se construye
+encima del motor heredado de inro y por qué. Lo que no está aquí no está
+decidido. Las cifras marcadas *estimado* salen de la aritmética del formato.
+Ninguna está medida todavía, y la fase 5 existe para sustituirlas.
+
+---
+
+## 1. Para qué existe
+
+kioku es el almacén de memoria de **griu**, una IA local. griu no usa una base
+enorme: crea **una base por proyecto** y **varias bases añadidas por tema**
+dentro de cada proyecto, y en cada pregunta busca solo en las bases que tocan.
+El objetivo es que el modelo responda con contexto acotado y verificable en
+vez de desvariar.
+
+Eso da cuatro requisitos que mandan sobre todo lo demás:
+
+1. **Muchas bases pequeñas abiertas a la vez.** Hasta ~100.000 vectores por
+   base, y la mayoría (las de tema) con unos pocos miles. Pesa más la RAM por
+   base abierta que el rendimiento de una sola base grande. Es exactamente
+   para lo que inro se diseñó.
+2. **Cualquier dimensión.** El modelo de embedding de griu no está fijado:
+   384, 768, 1024, 1536 o 3072 tienen que funcionar sin tocar código.
+3. **Procedencia.** Cada vector va con el texto del que salió y de dónde
+   salió, para que griu pueda citar y comprobar.
+4. **Decir «no hay nada».** Una búsqueda sin resultados relevantes tiene que
+   devolver vacío, no los k menos malos.
+
+Separar en bases acota el contexto, pero **por sí solo no evita la
+alucinación**. Lo que la frena es el requisito 4 (umbral), el 3 (citas) y la
+§6 (no mezclar modelos de embedding sin que nadie se entere). Las tres cosas
+son responsabilidad de kioku. Que griu las use bien es responsabilidad de griu.
+
+## 2. Qué se hereda y qué no
+
+Se hereda entero: pager, B+tree copy-on-write, transacciones (un escritor,
+lectores sin bloqueo), lista de libres, `delete_range` por desenganche de
+subárbol, `reclaim_tail`, cifrado por página, `audit_pages`, `unsafe`
+prohibido y cero dependencias de ejecución.
+
+Dos piezas de inro se vuelven centrales aquí:
+
+- **Anexado en el sitio y `WriteTxn::put_bounded`.** Las listas invertidas
+  (§5.3) son regiones `[lista][id]` donde cada inserción es la mayor de su
+  región. Es exactamente el caso para el que `put_bounded` declara una cota
+  más fina que el espacio de claves, y con ella las hojas se llenan al ~100 %
+  en vez de partirse por la mitad.
+- **`delete_range`.** Borrar un documento entero, o vaciar una lista para
+  reasignarla, es un rango contiguo de claves.
+
+Sale la capa de agregación temporal (`rollup`), que no tiene uso aquí.
+
+## 3. Modelo: una base = un fichero = una colección
+
+kioku no sabe nada de proyectos ni de temas. Una base es un fichero con **una
+sola colección** de vectores de un único modelo. La jerarquía proyecto → temas
+la organiza griu en el sistema de ficheros, por ejemplo:
+
+```
+griu/
+  proyectos/
+    kioku/base.kioku
+    kioku/temas/formato.kioku
+    kioku/temas/cuantizacion.kioku
+```
+
+Se descarta «varias colecciones en un fichero» por tres razones:
+
+- Borrar un tema es borrar un fichero, sin `reclaim_tail`.
+- Cada base tiene su propio escritor, así que indexar un tema no bloquea al resto.
+- La RAM por base abierta ya está medida en inro (19,3 KB con páginas de 4 KB
+  y `cache_pages: 4`): mil bases abiertas son ~19 MB *estimado*.
+
+Lo que kioku sí ofrece es **buscar en varias a la vez** (§7).
+
+## 4. Cuantización
+
+Cada vector se guarda dos veces, en dos representaciones con usos distintos.
+
+### 4.1 Búsqueda: RaBitQ de 1 bit
+
+- Se rota el vector con una rotación aleatoria y se guarda el signo de cada
+  coordenada (1 bit), más dos `f32` de corrección por vector.
+- El producto escalar con la consulta se estima con popcount y el error de la
+  estimación tiene cota conocida. Por eso el recall es mucho mejor que el del
+  binario ingenuo (signo sin rotar) al mismo tamaño.
+- La cota también dice cuántos candidatos hay que re-rankear para no perder
+  el verdadero top-k.
+
+**La rotación no puede ser una matriz densa.** Para D = 768 son 2,3 MB de
+`f32` en RAM por base abierta, que rompe el requisito 1. Se usa una rotación
+**estructurada**: signos aleatorios más transformada de Hadamard rápida (FWHT)
+por bloques de potencia de dos, con una mezcla entre bloques. Se guarda solo
+la **semilla** (8 bytes), cuesta O(D log D) por vector y no ocupa RAM
+residente.
+
+- D se rellena con ceros hasta un múltiplo de 64. Para 768, 1024, 1536 y 3072
+  no hace falta relleno, y para 384 tampoco.
+- Código: `ceil(D/64) × 8` bytes de bits más 8 de factores. Para D = 768 son
+  **104 B**.
+
+La forma exacta de mezclar bloques (D no potencia de dos, como 768 = 512 +
+256) se decide en la fase 1 midiendo el error de estimación contra la rotación
+densa de referencia. El criterio de aceptación es que el error medio no
+empeore más de un 10 %.
+
+### 4.2 Re-rank: int8 escalar
+
+- `[escala f32][D × i8]`, cuantización simétrica por vector.
+- Para D = 768 son **772 B**.
+- Con los candidatos de la fase RaBitQ se recalcula la distancia en int8.
+  Esa es la puntuación que se devuelve y contra la que se aplica el umbral.
+
+### 4.3 Sin re-rank
+
+Con `rerank: false` en la creación no se guarda el int8:
+
+- Unos **104 B por vector** en vez de ~880, pero con menos recall.
+- La puntuación devuelta es la estimación RaBitQ.
+- **Reentrenar el IVF (§5.4) exige entonces que griu vuelva a calcular los
+  embeddings** desde el texto guardado, porque desde el código de 1 bit no
+  se reconstruye el vector.
+
+La opción queda para bases muy grandes o dispositivos con poco disco, no como
+valor por defecto.
+
+### 4.4 Lo que se descarta y por qué
+
+| Alternativa | Motivo |
+|---|---|
+| f32 sin comprimir | 3.072 B por vector a D = 768: 4× el int8 y sin ganancia de recall que lo justifique |
+| PQ | Necesita entrenar codebooks antes del primer vector, y a esta escala RaBitQ + int8 da igual o mejor recall sin entrenamiento |
+| RaBitQ extendido (4–8 bits, sin re-rank) | Candidato serio para una v2: D/2 bytes y recall alto sin la segunda lectura. Se mide en la fase 5 contra 1 bit + int8 |
+
+## 5. Índice
+
+### 5.1 Plano por defecto
+
+Mientras la base tiene menos de `ivf_threshold` vectores (20.000 por defecto,
+*a ajustar con la fase 5*) no hay índice. Todos los códigos viven en la lista
+0 y la búsqueda los escanea enteros. Para 5.000 vectores a D = 768 son ~520 KB
+de códigos, unos 130 páginas de 4 KB leídas en secuencia.
+
+La mayoría de bases de tema nunca saldrán de aquí. Este modo no necesita
+entrenamiento y la fase RaBitQ es exhaustiva.
+
+### 5.2 Por qué IVF y no grafo
+
+Un grafo (HNSW, Vamana) da algo más de recall a igual latencia, pero cada
+inserción reescribe las páginas de varios vecinos. Con copy-on-write eso es
+amplificación de escritura y desgaste de flash, y la alternativa (el grafo en
+RAM) rompe el requisito 1. IVF escribe **una** clave de código por inserción,
+al final de su lista, que es el camino de anexado en el sitio de inro.
+
+### 5.3 IVF
+
+- `nlist ≈ √N` centroides, con k-means sobre los vectores int8.
+- Cada código vive bajo la clave `[lista u16 BE][id u64 BE]`, así que una
+  lista es un rango contiguo del árbol.
+- Los códigos RaBitQ se calculan sobre el **residuo** respecto al centroide
+  de su lista, que es lo que les da precisión.
+- Búsqueda: (1) distancia de la consulta a todos los centroides, (2) se leen
+  las `nprobe` listas más cercanas, (3) estimación RaBitQ, (4) re-rank int8 de
+  los candidatos.
+
+Los centroides se guardan en int8 (para 100.000 vectores a D = 768, 316 ×
+772 B ≈ 240 KB) y **se leen por consulta, no se mantienen en RAM**. Es una
+lectura secuencial de ~60 páginas de 4 KB que la caché del sistema operativo
+absorbe, a cambio de que una base abierta y ociosa no retenga nada.
+
+### 5.4 Entrenamiento: explícito, nunca automático
+
+Mismo criterio que `reclaim_tail` en inro: no hay trabajo de fondo ni
+mantenimiento escondido dentro de un `insert`.
+
+- `Collection::train(opts)` calcula los centroides y **recodifica todos los
+  códigos** desde el int8, en una sola transacción. Si falla a medias, la
+  base queda exactamente como estaba.
+- Los vectores insertados después se asignan al centroide más cercano. Con
+  el tiempo las listas se desequilibran, pero la búsqueda sigue siendo
+  correcta: solo pierde algo de recall o de velocidad.
+- `Collection::stats()` expone `n`, `n_at_last_train` y la lista más grande
+  frente a la media. griu decide cuándo reentrenar (por ejemplo, cuando N se
+  duplique). kioku no lo decide por él.
+
+**Pregunta abierta para griu**: si preferís que el paso de plano a IVF sea
+automático al cruzar `ivf_threshold` dentro del `commit`, es un cambio de una
+línea. Va en contra del criterio heredado y por eso no es el valor por defecto.
+
+## 6. El modelo de embedding queda fijado
+
+Al crear una base se fija y ya no cambia:
+
+| Campo | Ejemplo |
+|---|---|
+| `model` | `"nomic-embed-text-v1.5"`, texto libre que pone griu |
+| `dim` | `768` |
+| `metric` | `Cosine` \| `Dot` \| `L2` |
+| `rerank` | `true` |
+| `rot_seed` | `u64` aleatoria |
+| `probe` | opcional: el embedding int8 de un texto canónico |
+
+- Insertar o consultar con otra dimensión es `Error::DimensionMismatch`.
+- Buscar en varias bases con modelos distintos es `Error::ModelMismatch`
+  (§7). Sus puntuaciones no son comparables.
+- `probe` detecta lo que el nombre no detecta: el mismo nombre con otros
+  pesos, u otra cuantización GGUF del modelo. griu calcula el embedding del
+  texto canónico al abrir y `Collection::verify_probe(&v)` lo compara con el
+  guardado con tolerancia.
+
+Con `Cosine` el vector se normaliza al insertar, así que el producto escalar
+ya es el coseno.
+
+## 7. Búsqueda
+
+```rust
+let hits = kioku::search(
+    &[&proyecto, &tema_formato, &tema_cuantizacion],
+    &query,              // &[f32], dimensión del modelo
+    SearchOpts {
+        k: 8,
+        min_score: Some(0.55), // por debajo, no se devuelve
+        nprobe: None,          // None = por defecto según nlist
+    },
+)?;
+// hits: Vec<Hit { base: usize, id: u64, score: f32, source, text }>
+```
+
+- Cada base devuelve su top-k ya re-rankeado. Se mezclan por puntuación y se
+  cortan a k.
+- `min_score` se aplica **después** del re-rank, sobre la puntuación final.
+  Si nada lo supera el resultado es un `Vec` vacío. Es la señal para que griu
+  responda «no lo sé».
+- El umbral depende del modelo, así que kioku no lo adivina. Cada base guarda
+  un `min_score` por defecto que griu fija tras calibrar
+  (`Collection::set_default_min_score`). `SearchOpts::min_score` lo
+  sobrescribe para una consulta.
+- Cada base se lee con su propia `ReadTxn`, sin bloqueo y con su propia
+  instantánea. Una búsqueda multi-base **no** es una instantánea atómica del
+  conjunto. Para RAG no importa, y se documenta para que nadie lo suponga.
+
+## 8. Procedencia
+
+Cada vector lleva un registro de payload:
+
+| Campo | Para qué |
+|---|---|
+| `source` | id de la fuente (§9): ruta o URI del documento |
+| `chunk` | número de fragmento dentro de la fuente |
+| `span` | rango de bytes del fragmento en la fuente original |
+| `text` | el texto embebido, tal cual |
+
+Cada fuente guarda además su `content_hash` y su `indexed_at`. Así griu puede
+detectar que un documento cambió desde que se indexó y que la cita está
+obsoleta.
+
+Reindexar una fuente es `Collection::replace_source(uri, hash, chunks)`:
+borra todos sus fragmentos e inserta los nuevos en **una** transacción. Una
+búsqueda concurrente ve o la versión vieja entera o la nueva entera, nunca una
+mezcla.
+
+## 9. Formato: espacios de claves
+
+Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
+`0x80|id` siguen reservados para el catálogo y los índices de inro.
+
+| ns | Clave | Valor |
+|---|---|---|
+| `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema` |
+| `0x02` CENTROIDS | `[lista u16]` | `[escala f32][D × i8]` |
+| `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1) |
+| `0x04` VECS | `[id u64]` | `[lista u16][escala f32][D × i8]` |
+| `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]` |
+| `0x06` SOURCES | `[source u32]` | `[content_hash 32 B][indexed_at u64][uri]` |
+| `0x07` SOURCE_URI | `uri` | `[source u32]` |
+| `0x08` SOURCE_IDS | `[source u32][chunk u32]` | `[id u64]` |
+
+Todos los enteros van en big-endian para que el orden de bytes sea el orden
+numérico. La lista va en VECS porque borrar un vector necesita reconstruir su
+clave de CODES.
+
+**Tamaño de página por dimensión.** El motor saca a overflow todo valor de
+más de `page_size / 4`, y un vector int8 en overflow ocupa una página entera
+para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
+`Collection::create` elige la página como la potencia de dos más pequeña
+**≥ 4 KB** con `D + 6 ≤ page_size / 4`:
+
+| D | página |
+|---|---|
+| 384, 768 | 4 KB |
+| 1024, 1536 | 8 KB |
+| 3072 | 16 KB |
+
+El máximo del motor (32 KB) admite D hasta ~8.180. El texto del payload sí
+puede ir a overflow: es una lectura por resultado devuelto, no por candidato.
+
+**Estimado por vector a D = 768, sin texto**: unos 118 B en CODES y unos
+790 B en VECS, más ~40 B de procedencia. Unos **950 B**, y **~95 MB para
+100.000 vectores**. Con `rerank: false`, unos 160 B (~16 MB).
+
+El magic del fichero ya distingue kioku de inro (`"KIOKUDB\x01"`). La
+versión de esquema de la colección va en META (`schema = 1`), aparte de la
+versión de formato del motor.
+
+## 10. Invariantes nuevos
+
+Se añadirán a `invariantes.md` cuando existan en código.
+`Collection::check()` los recorre todos, igual que `audit_pages` recorre las
+páginas.
+
+1. Cada `id` en VECS tiene exactamente un código en CODES, bajo la lista que
+   dice VECS, y exactamente un PAYLOAD. Con `rerank: false`, la lista va en
+   el PAYLOAD.
+2. `count` en META es igual al número de entradas de VECS.
+3. `model`, `dim`, `metric`, `rerank` y `rot_seed` no cambian tras la creación.
+4. Cada inserción, borrado, `replace_source` y `train` es **una** transacción.
+5. Todo código de la lista `l` está calculado sobre el residuo del centroide
+   `l` vigente. `train` reescribe centroides y códigos en la misma transacción.
+6. SOURCE_URI y SOURCES son inversos exactos. SOURCE_IDS enumera exactamente
+   los ids cuyo PAYLOAD apunta a esa fuente.
+
+## 11. API
+
+```rust
+pub struct CollectionOpts {
+    pub model: String,
+    pub dim: u32,
+    pub metric: Metric,
+    pub rerank: bool,          // true por defecto
+    pub ivf_threshold: u32,    // 20_000 por defecto
+}
+
+impl Collection {
+    pub fn create(storage: Box<dyn Storage>, opts: CollectionOpts) -> Result<Self>;
+    pub fn open(storage: Box<dyn Storage>) -> Result<Self>;
+
+    pub fn insert(&self, source: &SourceRef, chunks: &[Chunk]) -> Result<Vec<u64>>;
+    pub fn replace_source(&self, source: &SourceRef, chunks: &[Chunk]) -> Result<Vec<u64>>;
+    pub fn delete_source(&self, uri: &str) -> Result<bool>;
+    pub fn delete(&self, id: u64) -> Result<bool>;
+
+    pub fn search(&self, query: &[f32], opts: &SearchOpts) -> Result<Vec<Hit>>;
+    pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport>;
+    pub fn stats(&self) -> Result<Stats>;
+    pub fn check(&self) -> Result<bool>;
+    pub fn verify_probe(&self, v: &[f32]) -> Result<bool>;
+    pub fn set_default_min_score(&self, s: Option<f32>) -> Result<()>;
+}
+
+pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result<Vec<Hit>>;
+```
+
+Se sigue exponiendo `Db`. `Collection::db()` devuelve el motor para que griu
+guarde metadatos propios en los espacios `0x40`..`0x7F`, que kioku no toca.
+
+Errores nuevos: `DimensionMismatch { expected, found }`,
+`ModelMismatch { a, b }`, `NotACollection` (el fichero es una base kioku
+válida pero sin META de colección), `SchemaTooNew`.
+
+`no_std`: los cuantizadores (rotación, RaBitQ, int8, distancias) son `alloc`
+a secas y compilan sin `std`, igual que el formato de página. `Collection`
+necesita `Db` y por tanto `std`.
+
+## 12. Fases
+
+| Fase | Entrega | Criterio de salida |
+|---|---|---|
+| 1 | `quant/`: rotación estructurada, RaBitQ 1 bit, int8, distancias | Error de estimación medido contra rotación densa; pruebas de propiedad (proptest) sobre D aleatorias de 1 a 4096 |
+| 2 | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Recall@10 = 1,0 frente a fuerza bruta f32 con re-rank, en 5.000 vectores; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
+| 3 | IVF: `train`, asignación al insertar, `nprobe` | Recall@10 ≥ 0,95 con 100.000 vectores y el `nprobe` por defecto |
+| 4 | Medidas | B/vector real, RAM por base abierta, latencia p50/p99 y lecturas por consulta, en plano y en IVF, para D = 384/768/1024. Sustituyen a todos los *estimado* de este documento |
+| 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4) |
+| 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | Fuera del alcance inicial. Los embeddings fallan con nombres exactos, identificadores y cifras, y es lo siguiente que griu va a echar en falta |
+
+Datos de prueba: la fase 2 usa vectores sintéticos con semilla fija. Las fases
+3 y 4 usan además un volcado real de embeddings (GloVe o un corpus propio
+embebido con el modelo de griu), porque los vectores aleatorios uniformes no
+tienen la estructura de cluster que hace funcionar a IVF, y medir con ellos
+daría un recall engañosamente malo.

@@ -1,54 +1,46 @@
-# inro
+# kioku
 
-> From the Japanese 印籠 (*inrō*): the small, tightly fitted case that held a
-> seal and its ink — carried on the belt, holding everything essential in the
-> least possible space.
+> From the Japanese 記憶 (*kioku*): memory — what is kept so that it can be
+> recalled.
 
-**inro** is an embedded key-value database engine written in pure Rust, designed
-around a single dominant criterion: the smallest possible consumption of **disk,
-RAM and CPU**.
+**kioku** is an embedded vector database engine written in pure Rust, built as
+the memory of **griu**, a local AI. It stores embeddings together with the text
+they were computed from and where that text came from, so that every answer can
+be traced back to a source.
 
-It is deliberately the counterpart to [Arkeion](https://gitlab.com/syrakon/arkeion).
-Arkeion optimises for auditability, versioning and query power. inro optimises for
-footprint, and gives up SQL, time-travel and branching to get there.
+It is a fork of [inro](https://gitlab.com/syrakon/inro), the minimum-footprint
+key-value engine, and keeps its single dominant criterion: the smallest
+possible consumption of **disk, RAM and CPU**.
 
-## Target environments
+## Shape of use
 
-- **Edge and IoT.** Few megabytes of RAM, slow CPUs, flash with limited write
-  endurance, single process.
-- **Multi-tenant servers.** Thousands of tiny databases open at once, one per
-  tenant, where RAM per open database is the dominant cost.
+Many small databases rather than one large one: one per project, plus one per
+topic within it, each holding up to about a hundred thousand vectors. A query
+searches only the databases that matter to it and returns nothing when nothing
+is relevant enough, rather than the least bad matches.
 
-## Design goals
+## Design
 
-- A freshly created database occupies under 2 KB.
-- Constant, configurable RAM per open database.
-- Opening a database costs a constant number of reads, whatever the file size.
-- No background threads, no compaction, no periodic maintenance.
+- **Quantized search.** RaBitQ 1-bit codes over a structured random rotation
+  for the scan, int8 vectors to re-rank the candidates. Any dimension.
+- **Flat until it pays to index.** Small databases are scanned exhaustively;
+  larger ones use IVF, trained explicitly, with each inverted list a
+  contiguous key range in the B+tree.
+- **The embedding model is pinned** in each database: a query or insert of the
+  wrong dimension or from another model is an error, not silent garbage.
+- **Provenance and a relevance threshold** are part of the API, not an
+  afterthought.
+
+The full design is in `docs/diseno-vectorial.md`.
 
 ## Status
 
-**Phase one — the core — is implemented and measured.** Copy-on-write B+tree,
-free list, transactions with a single writer and lock-free readers, secondary
-indexes, range delete by subtree unlink, per-page authenticated encryption, and
-a temporal aggregation layer that lets reports outlive the raw records behind
-them.
-
-Measured, not estimated — a million synthetic rows with the exact shape of a
-real request log, 4 KB pages:
-
-| | |
-|---|---|
-| Bytes per log entry | **34.14** |
-| A freshly created database | **1,536 bytes** |
-| Opening a database | **4 physical reads**, identical at 30 KB, at 14 MB and at 2 GB |
-| Same workload against SQLite | **39% smaller file**, pruning **123× faster** |
-| Runtime dependencies | **zero** by default (`cargo tree --edges normal` is one line) |
-| `unsafe` in inro itself | **zero**, forbidden crate-wide from `Cargo.toml` |
-
-**The surface is published but not frozen.** 0.x means what it says: the API
-may still move between minor versions, and phases two to four — RAM and CPU,
-append-only segments, columnar encoding — are still ahead.
+**Vector layer: designed, not implemented.** What exists today is the engine
+inherited from inro — copy-on-write B+tree, free list, single-writer
+transactions with lock-free readers, range delete by subtree unlink, per-page
+authenticated encryption — renamed, with its temporal aggregation layer
+removed. Zero runtime dependencies by default and zero `unsafe`, forbidden
+crate-wide from `Cargo.toml`.
 
 ## Licence
 

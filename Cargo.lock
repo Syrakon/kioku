@@ -257,8 +257,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "inro"
-version = "0.5.1"
+name = "kioku"
+version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
  "chacha20poly1305",
