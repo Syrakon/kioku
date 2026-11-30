@@ -157,7 +157,7 @@ impl Collection {
                 break;
             }
             let vec = r.get(NS_VECS, &id_key(c.id))?.ok_or(Error::CorruptRecord { ns: NS_VECS })?;
-            let (_, bytes) = decode_vec(&vec, int8_len)?;
+            let bytes = decode_vec(&vec, int8_len)?;
             let v = Int8::parse(bytes, qv.len())?;
             let s = if l2 { -v.l2_sq(qv, q_norm_sq) } else { v.dot(qv) };
             exact.push(s);

@@ -30,7 +30,7 @@ pub use train::{TrainOpts, TrainReport};
 
 /// Versión del esquema de la colección que escribe este binario. Va en META,
 /// aparte de la versión de formato del motor.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// Semilla de rotación por defecto. Fija a propósito: con la misma semilla
 /// y la misma dimensión, una búsqueda sobre varias bases rota la consulta
@@ -152,11 +152,11 @@ pub struct Stats {
 }
 
 /// Tamaño de página mínimo que guarda en línea el int8 de `dim`: la menor
-/// potencia de dos ≥ 4 KB con `n + 6 ≤ (página − holgura) / 4`.
+/// potencia de dos ≥ 4 KB con `n + 4 ≤ (página − holgura) / 4`.
 pub fn required_page_size(dim: u32) -> u32 {
     let n = quant::padded_dim(dim as usize) as u32;
     let mut p = 4096u32;
-    while (p - CIPHER_SLACK) / 4 < n + 6 && p < crate::MAX_PAGE_SIZE {
+    while (p - CIPHER_SLACK) / 4 < quant::int8::encoded_len(n as usize) as u32 && p < crate::MAX_PAGE_SIZE {
         p *= 2;
     }
     p
@@ -267,6 +267,9 @@ impl Collection {
         let schema = decode_u32(&get(M_SCHEMA)?, NS_META)?;
         if schema > SCHEMA {
             return Err(Error::SchemaTooNew { found: schema, supported: SCHEMA });
+        }
+        if schema < SCHEMA {
+            return Err(Error::SchemaTooOld { found: schema, supported: SCHEMA });
         }
         let model = String::from_utf8(get(M_MODEL)?).map_err(|_| Error::CorruptRecord { ns: NS_META })?;
         let dim = decode_u32(&get(M_DIM)?, NS_META)?;
@@ -406,10 +409,10 @@ impl Collection {
     }
 }
 
-/// Longitud del valor de VECS para estas opciones.
+/// Longitud del valor de VECS para estas opciones (0 sin re-rank: no hay
+/// VECS).
 fn vec_value_len(opts: &CollectionOpts) -> usize {
-    let n = quant::padded_dim(opts.dim as usize);
-    2 + if opts.rerank { quant::int8::encoded_len(n) } else { 0 }
+    if opts.rerank { quant::int8::encoded_len(quant::padded_dim(opts.dim as usize)) } else { 0 }
 }
 
 pub(crate) fn meta_u64(v: Option<Vec<u8>>) -> Result<u64> {

@@ -6,7 +6,8 @@
 //! 3. Centroides a int8, y se trabaja con los **decuantizados** desde aquí.
 //! 4. Cada vector se reasigna a su centroide más cercano y su código se
 //!    recalcula sobre el residuo. Los códigos se reescriben ordenados por
-//!    `[lista][id]`, así que el árbol los recibe como anexados.
+//!    `[lista][id]`, así que el árbol los recibe como anexados. La lista de
+//!    cada id va en LISTS (esquema 2), así que VECS no se reescribe.
 //!
 //! El residuo sale del int8 guardado, no del `f32` original, que ya no
 //! existe: el código entrenado codifica la aproximación int8 del vector. El
@@ -73,7 +74,7 @@ impl Collection {
         {
             let mut cur = tx.scan(NS_VECS, &[], &upper(8))?;
             while let Some((_, v)) = cur.next()? {
-                let (_, bytes) = decode_vec(&v, int8_len)?;
+                let bytes = decode_vec(&v, int8_len)?;
                 seen += 1;
                 if sample.len() < want {
                     sample.push(bytes.to_vec());
@@ -102,8 +103,8 @@ impl Collection {
 
         // 4. Reasignación: códigos nuevos y lista de cada id.
         let mut codes: Vec<(u16, u64, Vec<u8>)> = Vec::with_capacity(count as usize);
-        // En orden de id, que es el de VECS: reescribir VECS en este orden
-        // toca cada hoja una vez.
+        // En orden de id, que es el de VECS y el de LISTS: reescribir LISTS
+        // en este orden toca cada hoja una vez.
         let mut assign: Vec<(u64, u16)> = Vec::with_capacity(count as usize);
         {
             let mut buf = vec![0.0f32; n];
@@ -111,7 +112,7 @@ impl Collection {
             let mut cur = tx.scan(NS_VECS, &[], &upper(8))?;
             while let Some((k, v)) = cur.next()? {
                 let id = parse_id_key(&k, NS_VECS)?;
-                let (_, bytes) = decode_vec(&v, int8_len)?;
+                let bytes = decode_vec(&v, int8_len)?;
                 int8::Int8::parse(bytes, n)?.decode(&mut buf)?;
                 let list = centroids.nearest(&buf);
                 for ((r, x), c) in residual.iter_mut().zip(&buf).zip(centroids.get(usize::from(list))) {
@@ -134,14 +135,13 @@ impl Collection {
             tx.put(NS_CODES, &code_key(*l, *id), code)?;
             sizes[usize::from(*l)] += 1;
         }
+        // Vaciar y volver a llenar, no sobrescribir: `delete_range` desengancha
+        // subárboles enteros y los `put` en orden de id entran por el camino de
+        // anexado. Sobrescribir clave a clave un árbol tan denso (cientos de
+        // entradas por hoja) costaba diez veces más.
+        tx.delete_range(NS_LISTS, &[], &upper(8))?;
         for (id, l) in &assign {
-            let key = id_key(*id);
-            let mut v = tx.get(NS_VECS, &key)?.ok_or(Error::CorruptRecord { ns: NS_VECS })?;
-            if v.len() < 2 {
-                return Err(Error::CorruptRecord { ns: NS_VECS });
-            }
-            v[..2].copy_from_slice(&l.to_be_bytes());
-            tx.put(NS_VECS, &key, &v)?;
+            tx.put(NS_LISTS, &id_key(*id), &encode_list(*l))?;
         }
         tx.put(NS_META, M_NLIST, &nlist.to_le_bytes())?;
         tx.put(NS_META, M_N_AT_LAST_TRAIN, &count.to_le_bytes())?;

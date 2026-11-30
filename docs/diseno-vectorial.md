@@ -318,21 +318,25 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 | `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema` |
 | `0x02` CENTROIDS | `[lista u16]` | `[escala f32][n × i8]`, rotado |
 | `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1) |
-| `0x04` VECS | `[id u64]` | `[lista u16][escala f32][n × i8]`, rotado |
+| `0x04` VECS | `[id u64]` | `[escala f32][n × i8]`, rotado; solo con re-rank |
 | `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]` |
 | `0x06` SOURCES | `[source u32]` | `[content_hash 32 B][indexed_at u64][uri]` |
 | `0x07` SOURCE_URI | `uri` | `[source u32]` |
 | `0x08` SOURCE_IDS | `[source u32][chunk u32]` | `[id u64]` |
+| `0x09` LISTS | `[id u64]` | `[lista u16]` |
 
-Todos los enteros van en big-endian para que el orden de bytes sea el orden
-numérico. La lista va en VECS porque borrar un vector necesita reconstruir su
-clave de CODES.
+Los enteros de las claves van en big-endian para que el orden de bytes sea el
+numérico; los de los valores, en little-endian. LISTS existe porque borrar un vector
+necesita reconstruir su clave de CODES. Va aparte de VECS desde el esquema 2:
+así `train` reescribe CODES y LISTS, ~130 B por vector a D = 768, y no los
+int8, que no cambian. Sus claves son el conjunto de ids vivos, también sin
+re-rank, cuando VECS está vacío.
 
 **Tamaño de página por dimensión.** El motor saca a overflow todo valor de
 más de `page_size / 4`, y un vector int8 en overflow ocupa una página entera
 para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
 `Collection::create` elige la página como la potencia de dos más pequeña
-**≥ 4 KB** con `n + 6 ≤ page_size / 4` (`n` = D rellenada a múltiplo de 64):
+**≥ 4 KB** con `n + 4 ≤ page_size / 4` (`n` = D rellenada a múltiplo de 64):
 
 | D | página |
 |---|---|
@@ -343,28 +347,31 @@ para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
 El máximo del motor (32 KB) admite D hasta ~8.180. El texto del payload sí
 puede ir a overflow: es una lectura por resultado devuelto, no por candidato.
 
-**Medido por vector, sin texto** (fase 4, 100.000 vectores, tamaño de
-fichero entre número de vectores):
+**Medido por vector, sin texto** (100.000 vectores, tamaño de fichero entre
+número de vectores). La última columna es la del esquema 1, que guardaba la
+lista dentro de VECS:
 
-| D | con re-rank | sin re-rank | tras `train` |
-|---|---|---|---|
-| 384 | 524 B | 130 B | 1.000 B |
-| 768 | 983 B | 181 B | 1.923 B |
-| 1024 | 1.371 B | 221 B | 2.691 B |
+| D | con re-rank | sin re-rank | tras `train` | tras `train`, esquema 1 |
+|---|---|---|---|---|
+| 384 | 533 B | 131 B | 604 B | 1.000 B |
+| 768 | 995 B | 181 B | 1.118 B | 1.923 B |
+| 1024 | 1.380 B | 224 B | 1.532 B | 2.691 B |
 
 A D = 768 se había estimado ~950 B y ~160 B sin re-rank. Una base de
-100.000 vectores a D = 768 ocupa unos 98 MB.
+100.000 vectores a D = 768 ocupa unos 100 MB, y unos 112 MB tras entrenar.
+LISTS añade ~10 B por vector antes de entrenar.
 
-**`train` casi duplica el fichero**, y `reclaim_tail` no recupera nada. La
-lista va en el valor de VECS, así que entrenar reescribe todos los vectores
-int8 para cambiar 2 bytes de cada uno. Con copy-on-write las páginas viejas
-quedan libres en medio del fichero, no en la cola. Las escrituras
-posteriores las reutilizan, pero el fichero ya no encoge. Ver la pregunta
-abierta de la fase 4 en §12.
+**`train` reescribe CODES y LISTS**, ~120 B por vector a D = 768. Con
+copy-on-write las páginas viejas quedan libres en medio del fichero, no en
+la cola, así que `reclaim_tail` no las recupera. Las escrituras posteriores
+las reutilizan. En el esquema 1 la lista iba en VECS, y entrenar reescribía
+también todos los int8: el fichero casi se duplicaba.
 
 El magic del fichero ya distingue kioku de inro (`"KIOKUDB\x01"`). La
-versión de esquema de la colección va en META (`schema = 1`), aparte de la
-versión de formato del motor.
+versión de esquema de la colección va en META (`schema = 2`), aparte de la
+versión de formato del motor. El esquema 1 guardaba la lista en el valor de
+VECS; no hay migración porque no llegó a haber bases en uso, y `open` lo
+rechaza con `SchemaTooOld`.
 
 ## 10. Invariantes nuevos
 
@@ -377,10 +384,10 @@ su centroide no se puede verificar sin el f32 original.
 `check()` los recorre todos, igual que `audit_pages` recorre las
 páginas.
 
-1. Cada `id` en VECS tiene exactamente un código en CODES, bajo la lista que
-   dice VECS, y exactamente un PAYLOAD. Con `rerank: false`, VECS guarda
-   solo la lista.
-2. `count` en META es igual al número de entradas de VECS.
+1. Cada `id` en LISTS tiene exactamente un código en CODES, bajo la lista
+   que dice LISTS, exactamente un PAYLOAD y, con re-rank, exactamente un
+   int8 en VECS. Con `rerank: false`, VECS está vacío.
+2. `count` en META es igual al número de entradas de LISTS.
 3. `model`, `dim`, `metric`, `rerank` y `seed` no cambian tras la creación.
 4. Cada inserción, borrado, `replace_source` y `train` es **una** transacción.
 5. Todo código de la lista `l` está calculado sobre el residuo del centroide
@@ -437,7 +444,7 @@ Errores nuevos (todos `Copy`, sin cadenas, como el resto de `Error`):
 `InvalidDimension`, `DimensionMismatch { expected, found }`,
 `NonFiniteVector`, `CodeLength`, `ZeroVector` (coseno con vector nulo),
 `ModelMismatch { a, b }` (posiciones de las dos bases), `NotACollection`
-(base kioku válida sin META de colección), `SchemaTooNew`,
+(base kioku válida sin META de colección), `SchemaTooNew`, `SchemaTooOld`,
 `PageTooSmall { need, have }`, `SourceExists` y `CorruptRecord { ns }`.
 
 `no_std`: los cuantizadores (rotación, RaBitQ, int8, distancias) son `alloc`
@@ -468,15 +475,23 @@ con ella fría):
 | 1024 | 20.000 | 6,4 / 7,2 ms | 419 (3,3 MiB) | 1,01 ms, 113 lect., 0,933 | 1,61 ms, 165 lect. | 0,984 |
 | 1024 | 100.000 | 31,1 / 35,7 ms | 1.926 (15,0 MiB) | 2,05 ms, 223 lect., 0,964 | 5,79 ms, 506 lect. | 1,000 |
 
-Entrenar 100.000 vectores lleva 11,5 s a D = 384, 18,6 s a 768 y 25,5 s a
-1024; 20.000 vectores, de 2 a 5 s. Llenar 100.000 vectores lleva de 7 a
-14 s.
+Entrenar 100.000 vectores lleva 9,0 s a D = 384, 15,8 s a 768 y 21,6 s a
+1024; 20.000 vectores, de 1,6 a 4 s (esquema 2; con el 1 eran 11,5, 18,6 y
+25,5 s). Llenar 100.000 vectores lleva de 8 a 17 s.
+
+**Coste del motor al sobrescribir.** Sobrescribir claves existentes una a
+una en un árbol denso es caro: ~150 µs por `put` con valores de 2 B y hojas
+de 8 KB, frente a ~15 µs al anexar en un espacio vacío. Crece con las
+entradas por hoja. Por eso `train` vacía LISTS con `delete_range` y la
+vuelve a llenar en orden, en vez de sobrescribirla: sobrescribiendo, el
+esquema 2 entrenaba un 55 % más lento que el 1. No afecta a la búsqueda,
+pero sí a cualquier actualización masiva. Es candidato a mirar en la fase 5.
 
 Lo que esto dice para la fase 5:
 
 - Con 20.000 vectores el IVF ya es 4–5 veces más rápido que la plana, con
   recall ≥ 0,984. `ivf_threshold` puede bajar; el límite lo marca el coste
-  de entrenar y del fichero duplicado, no la búsqueda.
+  de entrenar, no la búsqueda (el fichero ya no se duplica: esquema 2).
 - La búsqueda plana con 100.000 vectores lee 7–15 MiB por consulta. En flash
   con la caché fría eso pesa más que los 25–31 ms medidos aquí.
 
@@ -490,10 +505,9 @@ exigiría un grafo en RAM, contrario a §1 y a §5.2. Las lecturas sin candado
 dejan escalar con los núcleos. Si hiciera falta más, la vía es una
 búsqueda por lotes, no cambiar el índice.
 
-**Pregunta abierta de la fase 4**: sacar la lista de VECS a un espacio
-propio `[id] → [lista u16]` haría que `train` solo reescribiera CODES y ese
-índice (~130–150 B por vector a D = 768 en vez de ~940 B). Es un cambio de
-formato (esquema 2) y del invariante 1.
+**Pregunta de la fase 4, resuelta con el esquema 2**: la lista salió de VECS
+a su propio espacio, LISTS (§9), y `train` ya solo reescribe CODES y LISTS.
+Ver la tabla de tamaños de §9.
 
 Datos de prueba: la fase 2 usa vectores sintéticos con semilla fija. Las fases
 3 y 4 usan además un volcado real de embeddings (GloVe o un corpus propio

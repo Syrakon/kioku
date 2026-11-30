@@ -117,7 +117,10 @@ impl Collection {
             // hojas de cada lista se llenan en vez de partirse por la mitad.
             let next_list = (u32::from(list) + 1).to_be_bytes();
             tx.put_within(NS_CODES, &code_key(list, id), &code, &next_list[2..])?;
-            tx.put(NS_VECS, &id_key(id), &encode_vec(list, c.int8.as_deref()))?;
+            tx.put(NS_LISTS, &id_key(id), &encode_list(list))?;
+            if let Some(b) = &c.int8 {
+                tx.put(NS_VECS, &id_key(id), b)?;
+            }
             tx.put(NS_PAYLOAD, &id_key(id), &encode_payload(sid, chunk, c.span, c.text))?;
             tx.put(NS_SOURCE_IDS, &source_chunk_key(sid, chunk), &id.to_le_bytes())?;
             ids.push(id);
@@ -157,17 +160,20 @@ impl Collection {
         Ok(true)
     }
 
-    /// Borra CODES, VECS y PAYLOAD de `id` y descuenta `count`. Con
+    /// Borra LISTS, CODES, VECS y PAYLOAD de `id` y descuenta `count`. Con
     /// `unlink`, también su entrada de SOURCE_IDS.
     fn delete_id_in(&self, tx: &mut WriteTxn<'_>, id: u64, unlink: bool) -> Result<bool> {
-        let Some(vec) = tx.get(NS_VECS, &id_key(id))? else {
+        let Some(list) = tx.get(NS_LISTS, &id_key(id))? else {
             return Ok(false);
         };
-        let (list, _) = decode_vec(&vec, self.int8_len())?;
+        let list = decode_list(&list)?;
         let payload = tx.get(NS_PAYLOAD, &id_key(id))?.ok_or(Error::CorruptRecord { ns: NS_PAYLOAD })?;
         let p = decode_payload(&payload)?;
+        tx.delete(NS_LISTS, &id_key(id))?;
         tx.delete(NS_CODES, &code_key(list, id))?;
-        tx.delete(NS_VECS, &id_key(id))?;
+        if self.info.rerank {
+            tx.delete(NS_VECS, &id_key(id))?;
+        }
         tx.delete(NS_PAYLOAD, &id_key(id))?;
         if unlink {
             tx.delete(NS_SOURCE_IDS, &source_chunk_key(p.source, p.chunk))?;

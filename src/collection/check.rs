@@ -14,9 +14,10 @@ use crate::Result;
 impl Collection {
     /// `true` si se cumplen todos los invariantes:
     ///
-    /// 1. cada id de VECS tiene exactamente un código en CODES, bajo la lista
-    ///    que dice VECS, y un PAYLOAD; y no hay códigos ni payloads sueltos;
-    /// 2. `count` es el número de entradas de VECS (y `sources` el de
+    /// 1. cada id de LISTS tiene exactamente un código en CODES, bajo la
+    ///    lista que dice LISTS, un PAYLOAD y, con re-rank, un int8 en VECS;
+    ///    y no hay códigos, payloads ni int8 sueltos;
+    /// 2. `count` es el número de entradas de LISTS (y `sources` el de
     ///    SOURCES);
     /// 3. todo código y todo int8 mide lo que pide la dimensión;
     /// 5. (estructural) centroides presentes y listas en rango con IVF;
@@ -33,12 +34,27 @@ impl Collection {
         let dim = self.info.dim as usize;
         let int8_len = self.int8_len();
 
-        // VECS: id -> lista.
-        let mut vecs: HashMap<u64, u16> = HashMap::new();
+        // LISTS: id -> lista. Sus claves son el conjunto de ids vivos.
+        let mut lists: HashMap<u64, u16> = HashMap::new();
+        let mut cur = r.scan(NS_LISTS, &[], &upper(8))?;
+        while let Some((k, v)) = cur.next()? {
+            lists.insert(parse_id_key(&k, NS_LISTS)?, decode_list(&v)?);
+        }
+
+        // 1 y 3: con re-rank, VECS tiene un int8 de la longitud exacta por
+        // cada id de LISTS y ninguno más; sin re-rank, VECS está vacío.
+        let mut vecs = 0usize;
         let mut cur = r.scan(NS_VECS, &[], &upper(8))?;
         while let Some((k, v)) = cur.next()? {
-            let (list, _) = decode_vec(&v, int8_len)?;
-            vecs.insert(parse_id_key(&k, NS_VECS)?, list);
+            let id = parse_id_key(&k, NS_VECS)?;
+            decode_vec(&v, int8_len)?;
+            if !self.info.rerank || !lists.contains_key(&id) {
+                return Ok(false);
+            }
+            vecs += 1;
+        }
+        if vecs != if self.info.rerank { lists.len() } else { 0 } {
+            return Ok(false);
         }
 
         // 5, parte estructural: con índice plano no hay centroides y todo
@@ -50,44 +66,44 @@ impl Collection {
         let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
         if nlist == 0 {
             let mut cur = r.scan(NS_CENTROIDS, &[], &upper(2))?;
-            if cur.next()?.is_some() || vecs.values().any(|&l| l != 0) {
+            if cur.next()?.is_some() || lists.values().any(|&l| l != 0) {
                 return Ok(false);
             }
         } else {
             Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, self.padded(), nlist)?;
-            if vecs.values().any(|&l| u32::from(l) >= nlist) {
+            if lists.values().any(|&l| u32::from(l) >= nlist) {
                 return Ok(false);
             }
         }
 
-        // 1 y 3: CODES biyectivo con VECS, en la lista correcta.
+        // 1 y 3: CODES biyectivo con LISTS, en la lista correcta.
         let mut codes = 0usize;
         let mut cur = r.scan(NS_CODES, &[], &upper(10))?;
         while let Some((k, v)) = cur.next()? {
             let (list, id) = parse_code_key(&k)?;
             rabitq::Code::parse(&v, dim)?;
-            if vecs.get(&id) != Some(&list) {
+            if lists.get(&id) != Some(&list) {
                 return Ok(false);
             }
             codes += 1;
         }
-        if codes != vecs.len() {
+        if codes != lists.len() {
             return Ok(false);
         }
 
-        // 1 y 6: PAYLOAD biyectivo con VECS; recoge (fuente, fragmento) -> id.
+        // 1 y 6: PAYLOAD biyectivo con LISTS; recoge (fuente, fragmento) -> id.
         let mut by_chunk: HashMap<(u32, u32), u64> = HashMap::new();
         let mut payloads = 0usize;
         let mut cur = r.scan(NS_PAYLOAD, &[], &upper(8))?;
         while let Some((k, v)) = cur.next()? {
             let id = parse_id_key(&k, NS_PAYLOAD)?;
             let p = decode_payload(&v)?;
-            if !vecs.contains_key(&id) || by_chunk.insert((p.source, p.chunk), id).is_some() {
+            if !lists.contains_key(&id) || by_chunk.insert((p.source, p.chunk), id).is_some() {
                 return Ok(false);
             }
             payloads += 1;
         }
-        if payloads != vecs.len() {
+        if payloads != lists.len() {
             return Ok(false);
         }
 
@@ -130,14 +146,14 @@ impl Collection {
         }
 
         // 2 y contadores de asignación.
-        if meta_u64(r.get(NS_META, M_COUNT)?)? != vecs.len() as u64
+        if meta_u64(r.get(NS_META, M_COUNT)?)? != lists.len() as u64
             || meta_u64(r.get(NS_META, M_SOURCES)?)? != sources.len() as u64
         {
             return Ok(false);
         }
         let next_id = meta_u64(r.get(NS_META, M_NEXT_ID)?)?;
         let next_source = meta_u32(r.get(NS_META, M_NEXT_SOURCE)?)?;
-        if vecs.keys().any(|&id| id >= next_id) || sources.keys().any(|&s| s >= next_source) {
+        if lists.keys().any(|&id| id >= next_id) || sources.keys().any(|&s| s >= next_source) {
             return Ok(false);
         }
         Ok(true)

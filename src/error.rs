@@ -184,6 +184,10 @@ pub enum Error {
     /// La colección se escribió con una versión de esquema más nueva que la
     /// que entiende este binario.
     SchemaTooNew { found: u32, supported: u32 },
+    /// La colección es de un esquema anterior que este binario ya no lee.
+    /// No hay migración: el esquema 2 se fijó antes de que hubiera bases en
+    /// uso.
+    SchemaTooOld { found: u32, supported: u32 },
     /// Búsqueda sobre varias bases con modelos, dimensiones o métricas
     /// distintos: sus puntuaciones no son comparables. `a` y `b` son las
     /// posiciones de las dos bases en la lista que se pasó.

@@ -94,7 +94,7 @@ fn page_size_follows_the_dimension() {
     let small = Options { page_size: 4096, ..Options::default() };
     assert_eq!(
         Collection::create_with(mem(), opts.clone(), small).err(),
-        Some(Error::PageTooSmall { need: 4 * (2 + 4 + 1024), have: 4096 })
+        Some(Error::PageTooSmall { need: 4 * (4 + 1024), have: 4096 })
     );
     // Sin re-rank no hay int8 que guardar en línea.
     let no_rerank = CollectionOpts { rerank: false, ..opts };
@@ -102,22 +102,26 @@ fn page_size_follows_the_dimension() {
 }
 
 #[test]
-fn a_bare_database_or_a_newer_schema_is_refused() {
+fn a_bare_database_or_another_schema_is_refused() {
     let s = Arc::new(MemStorage::new());
     drop(kioku::Db::create(Box::new(s.clone()), Options::default()).unwrap());
     assert_eq!(Collection::open(Box::new(s.clone())).err(), Some(Error::NotACollection));
 
-    let s = Arc::new(MemStorage::new());
-    {
-        let c = Collection::create(Box::new(s.clone()), CollectionOpts::new("m", 8, Metric::Dot)).unwrap();
-        let mut tx = c.db().begin_write().unwrap();
-        tx.put(0x01, b"schema", &2u32.to_le_bytes()).unwrap();
-        tx.commit().unwrap();
+    // Esquema 3 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
+    // migración): los dos se rechazan sin leer nada más.
+    for (schema, want) in [
+        (3u32, Error::SchemaTooNew { found: 3, supported: 2 }),
+        (1u32, Error::SchemaTooOld { found: 1, supported: 2 }),
+    ] {
+        let s = Arc::new(MemStorage::new());
+        {
+            let c = Collection::create(Box::new(s.clone()), CollectionOpts::new("m", 8, Metric::Dot)).unwrap();
+            let mut tx = c.db().begin_write().unwrap();
+            tx.put(0x01, b"schema", &schema.to_le_bytes()).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(Collection::open(Box::new(s.clone())).err(), Some(want));
     }
-    assert_eq!(
-        Collection::open(Box::new(s.clone())).err(),
-        Some(Error::SchemaTooNew { found: 2, supported: 1 })
-    );
 }
 
 #[test]

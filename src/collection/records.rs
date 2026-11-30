@@ -15,6 +15,7 @@ pub(crate) const NS_PAYLOAD: u8 = 0x05;
 pub(crate) const NS_SOURCES: u8 = 0x06;
 pub(crate) const NS_SOURCE_URI: u8 = 0x07;
 pub(crate) const NS_SOURCE_IDS: u8 = 0x08;
+pub(crate) const NS_LISTS: u8 = 0x09;
 
 /// Cota superior exclusiva para recorrer un espacio entero cuyas claves
 /// miden como mucho `len` bytes: `[0xff; len + 1]` es mayor que cualquiera.
@@ -85,24 +86,23 @@ fn le64(b: &[u8], ns: u8) -> Result<u64> {
     Ok(u64::from_le_bytes(a))
 }
 
-/// VECS: `[lista u16 BE][int8 rotado]`. Sin re-rank, solo la lista.
-pub(crate) fn encode_vec(list: u16, int8: Option<&[u8]>) -> alloc::vec::Vec<u8> {
-    let mut v = alloc::vec::Vec::with_capacity(2 + int8.map_or(0, <[u8]>::len));
-    v.extend_from_slice(&list.to_be_bytes());
-    if let Some(b) = int8 {
-        v.extend_from_slice(b);
-    }
-    v
-}
-
-/// Devuelve la lista y los bytes int8 (vacío sin re-rank). `int8_len` es la
-/// longitud que exige la colección: `0` sin re-rank.
-pub(crate) fn decode_vec(v: &[u8], int8_len: usize) -> Result<(u16, &[u8])> {
-    if v.len() != 2 + int8_len {
+/// VECS: el int8 rotado, tal cual. Solo existe con re-rank. `int8_len` es
+/// la longitud que exige la colección.
+pub(crate) fn decode_vec(v: &[u8], int8_len: usize) -> Result<&[u8]> {
+    if v.len() != int8_len {
         return Err(Error::CorruptRecord { ns: NS_VECS });
     }
-    let (l, rest) = v.split_at(2);
-    Ok((u16::from_be_bytes([l[0], l[1]]), rest))
+    Ok(v)
+}
+
+/// LISTS: `[lista u16 LE]`, la lista IVF de cada id.
+pub(crate) fn encode_list(list: u16) -> [u8; 2] {
+    list.to_le_bytes()
+}
+
+pub(crate) fn decode_list(v: &[u8]) -> Result<u16> {
+    let a: [u8; 2] = v.try_into().map_err(|_| Error::CorruptRecord { ns: NS_LISTS })?;
+    Ok(u16::from_le_bytes(a))
 }
 
 /// PAYLOAD: `[source u32][chunk u32][span 2 × u64][texto UTF-8]`, LE.
@@ -202,9 +202,10 @@ mod tests {
         let d = decode_source(&s).unwrap();
         assert_eq!((d.content_hash, d.indexed_at, d.uri.as_str()), ([7; 32], 99, "file:///a"));
 
-        let v = encode_vec(5, Some(&[1, 2, 3]));
-        assert_eq!(decode_vec(&v, 3).unwrap(), (5, &[1u8, 2, 3][..]));
-        assert_eq!(decode_vec(&v, 4), Err(Error::CorruptRecord { ns: NS_VECS }));
+        assert_eq!(decode_vec(&[1, 2, 3], 3).unwrap(), &[1u8, 2, 3][..]);
+        assert_eq!(decode_vec(&[1, 2, 3], 4), Err(Error::CorruptRecord { ns: NS_VECS }));
+        assert_eq!(decode_list(&encode_list(513)).unwrap(), 513);
+        assert_eq!(decode_list(&[1, 2, 3]), Err(Error::CorruptRecord { ns: NS_LISTS }));
     }
 
     #[test]
