@@ -452,7 +452,7 @@ necesita `Db` y por tanto `std`.
 | 2 ✅ | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Cumplido: recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la poda por cota no pierde nada). Frente a f32 se pedía ≥ 0,975 y se midió **0,964** (D = 384, 5.000 vectores anisótropos): son casi empates del int8, con peor pérdida de 0,0013 de coseno. Se decidió aceptar el int8 en vez de pasar a f16 (el doble de disco), y el criterio frente a f32 pasó a ser una pérdida ≤ 0,002; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
 | 3 ✅ | IVF: `train`, asignación al insertar, `nprobe` | Cumplido: recall@10 **0,999** frente a la plana con 100.000 vectores (D = 128, nlist 316, nprobe 40); 0,955 con nprobe 8 y 0,986 con 16. Datos de dimensión intrínseca baja (racimos en 16 dimensiones proyectados a 128), con los parámetros fijados antes de medir. Con datos casi isótropos (5.000 racimos solapados) el recall cae a 0,18–0,67: ahí no hay vecinos significativamente más cercanos y ningún índice aproximado lo arregla. En release: entrenar 7,2 s, 4,4 ms por consulta IVF frente a 22 ms plana |
 | 4 ✅ | Medidas | Hecho con `cargo run --release --example medidas`, sobre datos sintéticos con la estructura de los de la fase 3. El recall con embeddings reales queda pendiente de que griu elija modelo. Disco y RAM en §9 y §3. Latencia con el fichero en la caché del sistema operativo y lecturas por consulta en la tabla de abajo |
-| 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4) |
+| 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4). Objetivo de rendimiento: **≥ 1.000 consultas/s en un solo hilo** (p50 ≤ 1 ms) con 100.000 vectores, IVF con el `nprobe` por defecto y recall@10 ≥ 0,99, a D = 384, 768 y 1024. En la fase 4 se midieron 170–240 |
 | 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | Fuera del alcance inicial. Los embeddings fallan con nombres exactos, identificadores y cifras, y es lo siguiente que griu va a echar en falta |
 
 **Fase 4, consultas** (k = 10, 200 consultas; la caché del sistema
@@ -479,6 +479,16 @@ Lo que esto dice para la fase 5:
   de entrenar y del fichero duplicado, no la búsqueda.
 - La búsqueda plana con 100.000 vectores lee 7–15 MiB por consulta. En flash
   con la caché fría eso pesa más que los 25–31 ms medidos aquí.
+
+**Objetivo de QPS** (decidido tras la fase 4): griu es de propósito
+general, pero local, y una IA local hace pocas búsquedas por pregunta frente
+a los segundos que tarda en generar. El caso exigente es la ingesta, si
+cada inserción busca duplicados. Por eso el objetivo es 1.000 consultas/s
+por hilo, no cifras de servidor. Se descartó perseguir ~500.000 QPS: a
+100.000 vectores no lo da ningún índice en una máquina de 8 núcleos, y
+exigiría un grafo en RAM, contrario a §1 y a §5.2. Las lecturas sin candado
+dejan escalar con los núcleos. Si hiciera falta más, la vía es una
+búsqueda por lotes, no cambiar el índice.
 
 **Pregunta abierta de la fase 4**: sacar la lista de VECS a un espacio
 propio `[id] → [lista u16]` haría que `train` solo reescribiera CODES y ese
