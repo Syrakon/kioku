@@ -197,6 +197,9 @@ pub enum Error {
     /// Un registro de la colección no se puede decodificar: corrupción o un
     /// fichero escrito por otra cosa. `ns` es el espacio de claves.
     CorruptRecord { ns: u8 },
+    /// `Collection::train` necesita los vectores int8 guardados: la colección
+    /// está vacía o se creó sin re-rank (`diseno-vectorial.md` §4.3).
+    TrainNeedsVectors,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

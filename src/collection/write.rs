@@ -8,17 +8,18 @@
 use std::vec::Vec;
 
 use super::records::*;
-use super::{meta_u32, meta_u64, Chunk, Collection, SourceRef, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_SOURCES};
+use super::ivf::Centroids;
+use super::{meta_u32, meta_u64, Chunk, Collection, SourceRef, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_NLIST, M_SOURCES};
 use crate::quant::{self, rabitq};
 use crate::tx::WriteTxn;
 use crate::{Error, Result};
 
-/// Lista de los vectores mientras el índice es plano.
-pub(crate) const FLAT_LIST: u16 = 0;
-
-/// Un fragmento ya validado y codificado, listo para escribir.
+/// Un fragmento ya validado, rotado y con su int8, listo para escribir. El
+/// código RaBitQ se calcula dentro de la transacción: depende de los
+/// centroides vigentes, y leerlos fuera dejaría que un `train` concurrente
+/// los cambiara entre medias (invariante 5).
 struct Encoded<'a> {
-    code: Vec<u8>,
+    rotated: Vec<f32>,
     int8: Option<Vec<u8>>,
     text: &'a str,
     span: (u64, u64),
@@ -75,11 +76,8 @@ impl Collection {
             .iter()
             .map(|c| {
                 let v = self.prepare(c.embedding)?;
-                // Índice plano: centroide cero, el residuo es el vector.
-                let rnorm = quant::fmath::sqrt_f64(quant::norm_sq_f64(&v));
-                let code = rabitq::encode_rotated(&v, rnorm);
                 let int8 = if self.info.rerank { Some(quant::int8::encode(&v, v.len())?) } else { None };
-                Ok(Encoded { code, int8, text: c.text, span: c.span })
+                Ok(Encoded { rotated: v, int8, text: c.text, span: c.span })
             })
             .collect()
     }
@@ -89,6 +87,13 @@ impl Collection {
         let mut next_id = meta_u64(tx.get(NS_META, M_NEXT_ID)?)?;
         let count = meta_u64(tx.get(NS_META, M_COUNT)?)?;
         let sources = meta_u64(tx.get(NS_META, M_SOURCES)?)?;
+        let nlist = meta_u32(tx.get(NS_META, M_NLIST)?)?;
+        let n = self.padded();
+        let centroids = if nlist == 0 {
+            None
+        } else {
+            Some(Centroids::from_cursor(tx.scan(NS_CENTROIDS, &[], &upper(2))?, n, nlist)?)
+        };
 
         tx.put(NS_SOURCES, &source_key(sid), &encode_source(&source.content_hash, source.indexed_at, source.uri))?;
         tx.put(NS_SOURCE_URI, source.uri.as_bytes(), &sid.to_le_bytes())?;
@@ -98,8 +103,21 @@ impl Collection {
             let chunk = u32::try_from(i).map_err(|_| Error::Full)?;
             let id = next_id;
             next_id += 1;
-            tx.put(NS_CODES, &code_key(FLAT_LIST, id), &c.code)?;
-            tx.put(NS_VECS, &id_key(id), &encode_vec(FLAT_LIST, c.int8.as_deref()))?;
+            // Plano: lista 0 y centroide cero, el residuo es el vector.
+            let (list, code) = match &centroids {
+                None => (0u16, encode_residual(&c.rotated)),
+                Some(cs) => {
+                    let l = cs.nearest(&c.rotated);
+                    let r: Vec<f32> = c.rotated.iter().zip(cs.get(usize::from(l))).map(|(x, y)| x - y).collect();
+                    (l, encode_residual(&r))
+                }
+            };
+            // Cada id nuevo es el mayor de SU lista, no del espacio entero:
+            // `put_within` acota el anexado a `[lista, lista + 1)` y las
+            // hojas de cada lista se llenan en vez de partirse por la mitad.
+            let next_list = (u32::from(list) + 1).to_be_bytes();
+            tx.put_within(NS_CODES, &code_key(list, id), &code, &next_list[2..])?;
+            tx.put(NS_VECS, &id_key(id), &encode_vec(list, c.int8.as_deref()))?;
             tx.put(NS_PAYLOAD, &id_key(id), &encode_payload(sid, chunk, c.span, c.text))?;
             tx.put(NS_SOURCE_IDS, &source_chunk_key(sid, chunk), &id.to_le_bytes())?;
             ids.push(id);
@@ -158,6 +176,10 @@ impl Collection {
         tx.put(NS_META, M_COUNT, &count.saturating_sub(1).to_le_bytes())?;
         Ok(true)
     }
+}
+
+fn encode_residual(r: &[f32]) -> Vec<u8> {
+    rabitq::encode_rotated(r, quant::fmath::sqrt_f64(quant::norm_sq_f64(r)))
 }
 
 /// La clave inmediatamente posterior a `k` en el orden del árbol: `k ++ 0`.

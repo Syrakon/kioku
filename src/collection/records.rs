@@ -8,6 +8,7 @@
 use crate::{Error, Result};
 
 pub(crate) const NS_META: u8 = 0x01;
+pub(crate) const NS_CENTROIDS: u8 = 0x02;
 pub(crate) const NS_CODES: u8 = 0x03;
 pub(crate) const NS_VECS: u8 = 0x04;
 pub(crate) const NS_PAYLOAD: u8 = 0x05;

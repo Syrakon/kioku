@@ -6,7 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::records::*;
-use super::{meta_u32, meta_u64, Collection, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_SOURCES};
+use super::ivf::Centroids;
+use super::{meta_u32, meta_u64, Collection, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_NLIST, M_SOURCES};
 use crate::quant::rabitq;
 use crate::Result;
 
@@ -18,6 +19,8 @@ impl Collection {
     /// 2. `count` es el número de entradas de VECS (y `sources` el de
     ///    SOURCES);
     /// 3. todo código y todo int8 mide lo que pide la dimensión;
+    /// 5. (estructural) centroides presentes y listas en rango con IVF;
+    ///    ninguno y todo en la lista 0 con índice plano;
     /// 6. SOURCE_URI y SOURCES son inversos exactos, y SOURCE_IDS enumera
     ///    exactamente los ids cuyo PAYLOAD apunta a esa fuente;
     ///
@@ -36,6 +39,25 @@ impl Collection {
         while let Some((k, v)) = cur.next()? {
             let (list, _) = decode_vec(&v, int8_len)?;
             vecs.insert(parse_id_key(&k, NS_VECS)?, list);
+        }
+
+        // 5, parte estructural: con índice plano no hay centroides y todo
+        // está en la lista 0; con IVF hay exactamente `nlist` centroides
+        // (claves 0..nlist, int8 de la longitud correcta) y ninguna lista
+        // fuera de rango. Que cada código esté calculado sobre su centroide
+        // no se puede verificar aquí: el código sale del f32 original, que
+        // no se guarda.
+        let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
+        if nlist == 0 {
+            let mut cur = r.scan(NS_CENTROIDS, &[], &upper(2))?;
+            if cur.next()?.is_some() || vecs.values().any(|&l| l != 0) {
+                return Ok(false);
+            }
+        } else {
+            Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, self.padded(), nlist)?;
+            if vecs.values().any(|&l| u32::from(l) >= nlist) {
+                return Ok(false);
+            }
         }
 
         // 1 y 3: CODES biyectivo con VECS, en la lista correcta.

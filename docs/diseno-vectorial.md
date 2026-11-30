@@ -1,10 +1,7 @@
 # Diseño de la capa vectorial de `kioku`
 
-Estado: **fases 1 (cuantización, `src/quant/`) y 2 (colección plana,
-`src/collection/`) implementadas; el resto, propuesta.** Este documento fija qué se construye
-encima del motor heredado de inro y por qué. Lo que no está aquí no está
-decidido. Las cifras marcadas *estimado* salen de la aritmética del formato.
-Ninguna está medida todavía, y la fase 5 existe para sustituirlas.
+Estado: **fases 1 (cuantización, `src/quant/`), 2 (colección plana) y 3
+(IVF, `src/collection/`) implementadas; el resto, propuesta.**
 
 ---
 
@@ -199,17 +196,35 @@ mantenimiento escondido dentro de un `insert`.
 
 - `Collection::train(opts)` calcula los centroides y **recodifica todos los
   códigos** desde el int8, en una sola transacción. Si falla a medias, la
-  base queda exactamente como estaba.
+  base queda exactamente como estaba: lo comprueba un barrido de fallos
+  inyectados en cada escritura (`tests/ivf.rs`).
+  - Muestra reservoir de `64 × nlist` vectores, k-means de Lloyd (10
+    iteraciones) con distancia int8·f32 para no decodificar la muestra; una
+    lista vacía se resiembra con el punto peor servido.
+  - `nlist = round(√count)` por defecto, como mucho 4.096.
+  - Los centroides se guardan en int8 y **se usan decuantizados**, así que
+    el invariante 5 se cumple bit a bit.
+  - El residuo de cada código sale del int8 guardado (el f32 original ya no
+    existe): añade ~3·10⁻⁴ de error en un coseno, muy por debajo del de
+    RaBitQ.
+  - Los códigos se reescriben ordenados por `[lista][id]`. Las inserciones
+    posteriores usan `WriteTxn::put_within` acotado a su lista, para que el
+    anexado llene las hojas de cada lista.
 - Los vectores insertados después se asignan al centroide más cercano. Con
   el tiempo las listas se desequilibran, pero la búsqueda sigue siendo
   correcta: solo pierde algo de recall o de velocidad.
-- `Collection::stats()` expone `n`, `n_at_last_train` y la lista más grande
-  frente a la media. griu decide cuándo reentrenar (por ejemplo, cuando N se
-  duplique). kioku no lo decide por él.
+- `Collection::stats()` expone `count`, `nlist` y `n_at_last_train`, y
+  `list_sizes()` el tamaño de cada lista. `train_advised()` dice sí cuando el
+  índice es plano y `count ≥ ivf_threshold`, o cuando `count` se ha
+  duplicado desde el último entrenamiento. griu decide; kioku no entrena por
+  su cuenta.
+- `nprobe` por defecto: `max(8, nlist / 8)`, recortado a `nlist` (40 de 316
+  listas con 100.000 vectores). Conservador a propósito hasta medir con
+  embeddings reales (fase 5): con los datos de la fase 3, 8 ya daba 0,955.
 
 **Pregunta abierta para griu**: si preferís que el paso de plano a IVF sea
-automático al cruzar `ivf_threshold` dentro del `commit`, es un cambio de una
-línea. Va en contra del criterio heredado y por eso no es el valor por defecto.
+automático al cruzar `ivf_threshold` dentro del `commit`, es poco código.
+Va en contra del criterio heredado y por eso no es el valor por defecto.
 
 ## 6. El modelo de embedding queda fijado
 
@@ -244,6 +259,7 @@ let hits = kioku::search(
     SearchOpts {
         k: 8,
         min_score: Some(0.55), // por debajo, no se devuelve
+        nprobe: None,          // None = max(8, nlist / 8); sin efecto en plano
     },
 )?;
 // hits: Vec<Hit { base, id, score, uri, chunk, span, text, content_hash, indexed_at }>
@@ -336,7 +352,10 @@ versión de formato del motor.
 
 `Collection::check()` comprueba 1, 2, 3 (longitudes de código e int8) y 6,
 más `next_id`/`next_source` por encima de todo id usado; el 4 lo cubre la
-prueba de fallos inyectados de `tests/collection.rs`, y el 5 llega con IVF.
+prueba de fallos inyectados de `tests/collection.rs` y `tests/ivf.rs`. Del 5
+se comprueba la parte estructural (centroides `0..nlist`, listas en rango,
+todo en la lista 0 con índice plano): que cada código esté calculado sobre
+su centroide no se puede verificar sin el f32 original.
 `check()` los recorre todos, igual que `audit_pages` recorre las
 páginas.
 
@@ -377,7 +396,9 @@ impl Collection {
     pub fn delete(&self, id: u64) -> Result<bool>;
 
     pub fn search(&self, query: &[f32], opts: &SearchOpts) -> Result<Vec<Hit>>;
-    pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport>;
+    pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport>;  // TrainNeedsVectors sin int8
+    pub fn train_advised(&self) -> Result<bool>;
+    pub fn list_sizes(&self) -> Result<Vec<u64>>;
     pub fn stats(&self) -> Result<Stats>;
     pub fn check(&self) -> Result<bool>;
     pub fn set_probe(&self, v: &[f32]) -> Result<()>;
@@ -411,7 +432,7 @@ necesita `Db` y por tanto `std`.
 |---|---|---|
 | 1 ✅ | `quant/`: rotación estructurada, RaBitQ 1 bit, int8, distancias | Cumplido: error medio de la estructurada 0,0094 frente a 0,0099 de la densa a D = 768 (0,0172 / 0,0177 a 384; 0,023 / 0,026 a 256), y 7× mayor sin rotar; proptest sobre D de 1 a 4096; bytes dorados fijados |
 | 2 ✅ | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Cumplido: recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la poda por cota no pierde nada). Frente a f32 se pedía ≥ 0,975 y se midió **0,964** (D = 384, 5.000 vectores anisótropos): son casi empates del int8, con peor pérdida de 0,0013 de coseno. Se decidió aceptar el int8 en vez de pasar a f16 (el doble de disco), y el criterio frente a f32 pasó a ser una pérdida ≤ 0,002; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
-| 3 | IVF: `train`, asignación al insertar, `nprobe` | Recall@10 ≥ 0,95 con 100.000 vectores y el `nprobe` por defecto |
+| 3 ✅ | IVF: `train`, asignación al insertar, `nprobe` | Cumplido: recall@10 **0,999** frente a la plana con 100.000 vectores (D = 128, nlist 316, nprobe 40); 0,955 con nprobe 8 y 0,986 con 16. Datos de dimensión intrínseca baja (racimos en 16 dimensiones proyectados a 128), con los parámetros fijados antes de medir. Con datos casi isótropos (5.000 racimos solapados) el recall cae a 0,18–0,67: ahí no hay vecinos significativamente más cercanos y ningún índice aproximado lo arregla. En release: entrenar 7,2 s, 4,4 ms por consulta IVF frente a 22 ms plana |
 | 4 | Medidas | B/vector real, RAM por base abierta, latencia p50/p99 y lecturas por consulta, en plano y en IVF, para D = 384/768/1024. Sustituyen a todos los *estimado* de este documento |
 | 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4) |
 | 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | Fuera del alcance inicial. Los embeddings fallan con nombres exactos, identificadores y cifras, y es lo siguiente que griu va a echar en falta |

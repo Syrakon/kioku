@@ -102,7 +102,7 @@ pub mod collection;
 
 pub use error::{CorruptKind, Error, IoError, Result};
 #[cfg(feature = "std")]
-pub use collection::{search, Chunk, Collection, CollectionOpts, Hit, SearchOpts, SourceRef};
+pub use collection::{search, Chunk, Collection, CollectionOpts, Hit, SearchOpts, SourceRef, TrainOpts, TrainReport};
 pub use quant::Metric;
 pub use storage::Storage;
 pub use header::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};

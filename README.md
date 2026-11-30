@@ -35,11 +35,12 @@ The full design is in `docs/diseno-vectorial.md`.
 
 ## Status
 
-**Vector layer: flat index implemented, IVF next.** Quantization (phase 1)
-and the flat collection (phase 2) are in: insert, replace and delete by
-source, multi-database search with a relevance threshold, provenance on every
-hit, and an invariant checker. Recall@10 is 1.0 against the stored int8
-vectors; IVF and real-embedding measurements are phases 3 and 4.
+**Vector layer: flat and IVF indexes implemented.** Quantization (phase 1),
+the flat collection (phase 2) and IVF (phase 3) are in: insert, replace and
+delete by source, explicit training, multi-database search with a relevance
+threshold, provenance on every hit, and an invariant checker. Recall@10 is
+1.0 flat against the stored int8 vectors and 0.999 with IVF at 100,000
+vectors; measurements on real embeddings are phase 4.
 
 Underneath is the engine inherited from inro — copy-on-write B+tree, free list, single-writer
 transactions with lock-free readers, range delete by subtree unlink, per-page

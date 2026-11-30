@@ -11,8 +11,10 @@
 //! los recorre enteros; la fase 3 añade IVF sin cambiar este formato.
 
 mod check;
+pub mod ivf;
 pub(crate) mod records;
 mod search;
+mod train;
 mod write;
 
 use std::string::String;
@@ -24,6 +26,7 @@ use crate::{Error, Result, Storage};
 use records::*;
 
 pub use search::search;
+pub use train::{TrainOpts, TrainReport};
 
 /// Versión del esquema de la colección que escribe este binario. Va en META,
 /// aparte de la versión de formato del motor.
@@ -109,11 +112,14 @@ pub struct SearchOpts {
     /// (`set_default_min_score`); para no aplicar ninguna aunque la base
     /// tenga una, `Some(f32::NEG_INFINITY)`.
     pub min_score: Option<f32>,
+    /// Listas IVF a recorrer. `None`: [`ivf::default_nprobe`]. Sin efecto
+    /// mientras el índice es plano.
+    pub nprobe: Option<u32>,
 }
 
 impl Default for SearchOpts {
     fn default() -> Self {
-        Self { k: 8, min_score: None }
+        Self { k: 8, min_score: None, nprobe: None }
     }
 }
 
@@ -141,6 +147,8 @@ pub struct Stats {
     pub sources: u64,
     /// 0 mientras el índice es plano.
     pub nlist: u32,
+    /// `count` en el último `train`; 0 si nunca se entrenó.
+    pub n_at_last_train: u64,
 }
 
 /// Tamaño de página mínimo que guarda en línea el int8 de `dim`: la menor
@@ -172,6 +180,8 @@ pub(crate) const M_NEXT_ID: &[u8] = b"next_id";
 pub(crate) const M_NEXT_SOURCE: &[u8] = b"next_source";
 pub(crate) const M_COUNT: &[u8] = b"count";
 pub(crate) const M_SOURCES: &[u8] = b"sources";
+pub(crate) const M_NLIST: &[u8] = b"nlist";
+pub(crate) const M_N_AT_LAST_TRAIN: &[u8] = b"n_at_last_train";
 const M_MIN_SCORE: &[u8] = b"min_score";
 const M_PROBE: &[u8] = b"probe";
 
@@ -232,6 +242,8 @@ impl Collection {
         tx.put(NS_META, M_NEXT_SOURCE, &0u32.to_le_bytes())?;
         tx.put(NS_META, M_COUNT, &0u64.to_le_bytes())?;
         tx.put(NS_META, M_SOURCES, &0u64.to_le_bytes())?;
+        tx.put(NS_META, M_NLIST, &0u32.to_le_bytes())?;
+        tx.put(NS_META, M_N_AT_LAST_TRAIN, &0u64.to_le_bytes())?;
         tx.commit()?;
         let info = Info {
             model: opts.model,
@@ -286,7 +298,37 @@ impl Collection {
         let r = self.db.begin_read();
         let count = meta_u64(r.get(NS_META, M_COUNT)?)?;
         let sources = meta_u64(r.get(NS_META, M_SOURCES)?)?;
-        Ok(Stats { count, sources, nlist: 0 })
+        let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
+        let n_at_last_train = meta_u64(r.get(NS_META, M_N_AT_LAST_TRAIN)?)?;
+        Ok(Stats { count, sources, nlist, n_at_last_train })
+    }
+
+    /// ¿Conviene llamar a [`train`](Self::train)? Sí cuando el índice es
+    /// plano y `count` alcanzó `ivf_threshold`, o cuando ya hay IVF y
+    /// `count` se ha duplicado desde el último entrenamiento. Es un
+    /// consejo: kioku no entrena por su cuenta (§5.4).
+    pub fn train_advised(&self) -> Result<bool> {
+        let s = self.stats()?;
+        Ok(self.info.rerank
+            && if s.nlist == 0 {
+                s.count >= u64::from(self.info.ivf_threshold)
+            } else {
+                s.count >= 2 * s.n_at_last_train.max(1)
+            })
+    }
+
+    /// Número de vectores en cada lista IVF (una sola, la 0, si el índice es
+    /// plano). Recorre las claves de CODES: O(n).
+    pub fn list_sizes(&self) -> Result<Vec<u64>> {
+        let r = self.db.begin_read();
+        let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?.max(1);
+        let mut sizes = vec![0u64; nlist as usize];
+        let mut cur = r.scan(NS_CODES, &[], &upper(10))?;
+        while let Some((k, _)) = cur.next()? {
+            let (l, _) = parse_code_key(&k)?;
+            *sizes.get_mut(usize::from(l)).ok_or(Error::CorruptRecord { ns: NS_CODES })? += 1;
+        }
+        Ok(sizes)
     }
 
     /// Puntuación mínima por defecto de esta base, la que aplica una

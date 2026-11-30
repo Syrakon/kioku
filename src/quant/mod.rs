@@ -20,7 +20,7 @@
 pub(crate) mod fmath;
 pub mod int8;
 pub mod rabitq;
-mod rng;
+pub(crate) mod rng;
 mod rotation;
 
 pub use rotation::Rotation;

@@ -20,8 +20,9 @@
 
 use std::vec::Vec;
 
+use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
-use super::{Collection, Hit, SearchOpts};
+use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
 use crate::quant::rabitq::{Code, Query};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
@@ -58,6 +59,16 @@ impl TopK {
     }
 }
 
+/// Un tramo de CODES a recorrer: una lista IVF, o todo el espacio con
+/// índice plano. `query` es la consulta propia del tramo (L2 sobre `q − c`);
+/// `None` usa la general y suma `add` (`⟨c, q⟩` en producto escalar).
+struct Segment {
+    from: Vec<u8>,
+    to: Vec<u8>,
+    query: Option<Query>,
+    add: f32,
+}
+
 struct Candidate {
     id: u64,
     est: f32,
@@ -72,29 +83,58 @@ impl Collection {
 
     /// Top-k `(id, puntuación)` de esta base para una consulta ya
     /// preparada (rotada y, con coseno, normalizada), sin umbral.
-    fn top_ids(&self, r: &ReadTxn<'_>, qv: &[f32], q: &Query, k: usize) -> Result<Vec<(u64, f32)>> {
+    ///
+    /// Con IVF se recorren solo las `nprobe` listas más prometedoras. Cada
+    /// código guarda su residuo respecto al centroide `c` de su lista, así
+    /// que la estimación se corrige por lista: en producto escalar y coseno
+    /// se suma `⟨c, q⟩`; en L2 se prepara la consulta sobre `q − c`.
+    fn top_ids(&self, r: &ReadTxn<'_>, qv: &[f32], q: &Query, k: usize, nprobe: Option<u32>) -> Result<Vec<(u64, f32)>> {
         let dim = self.info.dim as usize;
         let l2 = self.info.metric == Metric::L2;
         // Para L2 la puntuación es −‖v−q‖² = 2⟨r,q⟩ − ‖r‖² − ‖q‖²: la cota
         // del producto escalar se dobla.
         let bound_scale = if l2 { 2.0 } else { 1.0 };
-        let score_of = |c: &Code<'_>| if l2 { -q.estimate_l2(c) } else { q.estimate(c) };
+
+        let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
+        let mut segments: Vec<Segment> = Vec::new();
+        if nlist == 0 {
+            segments.push(Segment { from: Vec::new(), to: upper(10), query: None, add: 0.0 });
+        } else {
+            let cs = Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)?;
+            let nprobe = nprobe.unwrap_or_else(|| default_nprobe(nlist)).clamp(1, nlist);
+            for l in cs.probe(qv, self.info.metric, nprobe as usize) {
+                let c = cs.get(usize::from(l));
+                let from = l.to_be_bytes().to_vec();
+                let to = (l + 1).to_be_bytes().to_vec();
+                if l2 {
+                    let shifted: Vec<f32> = qv.iter().zip(c).map(|(x, y)| x - y).collect();
+                    let norm = crate::quant::norm_sq_f64(&shifted);
+                    segments.push(Segment { from, to, query: Some(Query::from_rotated(shifted, norm)), add: 0.0 });
+                } else {
+                    segments.push(Segment { from, to, query: None, add: crate::quant::dot(c, qv) });
+                }
+            }
+        }
 
         let mut lower = TopK::new(k);
         let mut cands: Vec<Candidate> = Vec::new();
-        let mut cur = r.scan(NS_CODES, &[], &upper(10))?;
-        while let Some((key, val)) = cur.next()? {
-            let (_, id) = parse_code_key(&key)?;
-            let code = Code::parse(&val, dim)?;
-            let est = score_of(&code);
-            if !self.info.rerank {
-                cands.push(Candidate { id, est, bound: 0.0 });
-                continue;
-            }
-            let bound = bound_scale * q.error_bound_eps(&code, RERANK_EPS);
-            lower.push(est - bound);
-            if est + bound >= lower.kth() {
-                cands.push(Candidate { id, est, bound });
+        for seg in &segments {
+            let q = seg.query.as_ref().unwrap_or(q);
+            let add = seg.add;
+            let mut cur = r.scan(NS_CODES, &seg.from, &seg.to)?;
+            while let Some((key, val)) = cur.next()? {
+                let (_, id) = parse_code_key(&key)?;
+                let code = Code::parse(&val, dim)?;
+                let est = if l2 { -q.estimate_l2(&code) } else { q.estimate(&code) + add };
+                if !self.info.rerank {
+                    cands.push(Candidate { id, est, bound: 0.0 });
+                    continue;
+                }
+                let bound = bound_scale * q.error_bound_eps(&code, RERANK_EPS);
+                lower.push(est - bound);
+                if est + bound >= lower.kth() {
+                    cands.push(Candidate { id, est, bound });
+                }
             }
         }
 
@@ -186,7 +226,7 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
             None => base.default_min_score()?,
         };
         let r = base.db.begin_read();
-        for (id, score) in base.top_ids(&r, qv, q, opts.k)? {
+        for (id, score) in base.top_ids(&r, qv, q, opts.k, opts.nprobe)? {
             if min.is_some_and(|m| score < m) {
                 continue;
             }
