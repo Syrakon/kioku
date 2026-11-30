@@ -40,7 +40,10 @@ the flat collection (phase 2) and IVF (phase 3) are in: insert, replace and
 delete by source, explicit training, multi-database search with a relevance
 threshold, provenance on every hit, and an invariant checker. Recall@10 is
 1.0 flat against the stored int8 vectors and 0.999 with IVF at 100,000
-vectors; measurements on real embeddings are phase 4.
+vectors. Phase 4 measured cost on synthetic data (`cargo run --release
+--example medidas`): about 1 KB per vector at D = 768, about 32 KiB of RAM
+per open database, and 5 ms per query with IVF at 100,000 vectors against
+28 ms flat.
 
 Underneath is the engine inherited from inro — copy-on-write B+tree, free list, single-writer
 transactions with lock-free readers, range delete by subtree unlink, per-page

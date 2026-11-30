@@ -68,8 +68,11 @@ Se descarta «varias colecciones en un fichero» por tres razones:
 
 - Borrar un tema es borrar un fichero, sin `reclaim_tail`.
 - Cada base tiene su propio escritor, así que indexar un tema no bloquea al resto.
-- La RAM por base abierta ya está medida en inro (19,3 KB con páginas de 4 KB
-  y `cache_pages: 4`): mil bases abiertas son ~19 MB *estimado*.
+- La RAM por base abierta es pequeña. Medida en la fase 4 con
+  `cache_pages: 4` y 64 bases abiertas a la vez: ~21 KiB recién abierta y
+  ~32 KiB tras una búsqueda con páginas de 4 KB (D = 384 y 768), y ~50 KiB
+  con las de 8 KB (D = 1024). Mil bases abiertas y ya consultadas son unos
+  32 MB, igual en plano que en IVF.
 
 Lo que kioku sí ofrece es **buscar en varias a la vez** (§7).
 
@@ -340,9 +343,24 @@ para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
 El máximo del motor (32 KB) admite D hasta ~8.180. El texto del payload sí
 puede ir a overflow: es una lectura por resultado devuelto, no por candidato.
 
-**Estimado por vector a D = 768, sin texto**: unos 118 B en CODES y unos
-790 B en VECS, más ~40 B de procedencia. Unos **950 B**, y **~95 MB para
-100.000 vectores**. Con `rerank: false`, unos 160 B (~16 MB).
+**Medido por vector, sin texto** (fase 4, 100.000 vectores, tamaño de
+fichero entre número de vectores):
+
+| D | con re-rank | sin re-rank | tras `train` |
+|---|---|---|---|
+| 384 | 524 B | 130 B | 1.000 B |
+| 768 | 983 B | 181 B | 1.923 B |
+| 1024 | 1.371 B | 221 B | 2.691 B |
+
+A D = 768 se había estimado ~950 B y ~160 B sin re-rank. Una base de
+100.000 vectores a D = 768 ocupa unos 98 MB.
+
+**`train` casi duplica el fichero**, y `reclaim_tail` no recupera nada. La
+lista va en el valor de VECS, así que entrenar reescribe todos los vectores
+int8 para cambiar 2 bytes de cada uno. Con copy-on-write las páginas viejas
+quedan libres en medio del fichero, no en la cola. Las escrituras
+posteriores las reutilizan, pero el fichero ya no encoge. Ver la pregunta
+abierta de la fase 4 en §12.
 
 El magic del fichero ya distingue kioku de inro (`"KIOKUDB\x01"`). La
 versión de esquema de la colección va en META (`schema = 1`), aparte de la
@@ -433,9 +451,39 @@ necesita `Db` y por tanto `std`.
 | 1 ✅ | `quant/`: rotación estructurada, RaBitQ 1 bit, int8, distancias | Cumplido: error medio de la estructurada 0,0094 frente a 0,0099 de la densa a D = 768 (0,0172 / 0,0177 a 384; 0,023 / 0,026 a 256), y 7× mayor sin rotar; proptest sobre D de 1 a 4096; bytes dorados fijados |
 | 2 ✅ | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Cumplido: recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la poda por cota no pierde nada). Frente a f32 se pedía ≥ 0,975 y se midió **0,964** (D = 384, 5.000 vectores anisótropos): son casi empates del int8, con peor pérdida de 0,0013 de coseno. Se decidió aceptar el int8 en vez de pasar a f16 (el doble de disco), y el criterio frente a f32 pasó a ser una pérdida ≤ 0,002; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
 | 3 ✅ | IVF: `train`, asignación al insertar, `nprobe` | Cumplido: recall@10 **0,999** frente a la plana con 100.000 vectores (D = 128, nlist 316, nprobe 40); 0,955 con nprobe 8 y 0,986 con 16. Datos de dimensión intrínseca baja (racimos en 16 dimensiones proyectados a 128), con los parámetros fijados antes de medir. Con datos casi isótropos (5.000 racimos solapados) el recall cae a 0,18–0,67: ahí no hay vecinos significativamente más cercanos y ningún índice aproximado lo arregla. En release: entrenar 7,2 s, 4,4 ms por consulta IVF frente a 22 ms plana |
-| 4 | Medidas | B/vector real, RAM por base abierta, latencia p50/p99 y lecturas por consulta, en plano y en IVF, para D = 384/768/1024. Sustituyen a todos los *estimado* de este documento |
+| 4 ✅ | Medidas | Hecho con `cargo run --release --example medidas`, sobre datos sintéticos con la estructura de los de la fase 3. El recall con embeddings reales queda pendiente de que griu elija modelo. Disco y RAM en §9 y §3. Latencia con el fichero en la caché del sistema operativo y lecturas por consulta en la tabla de abajo |
 | 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4) |
 | 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | Fuera del alcance inicial. Los embeddings fallan con nombres exactos, identificadores y cifras, y es lo siguiente que griu va a echar en falta |
+
+**Fase 4, consultas** (k = 10, 200 consultas; la caché del sistema
+operativo está caliente, así que las lecturas son las que irían a disco
+con ella fría):
+
+| D | N | plana p50 / p99 | lecturas plana | IVF nprobe 8 | IVF por defecto | recall IVF por defecto |
+|---|---|---|---|---|---|---|
+| 384 | 20.000 | 5,0 / 5,8 ms | 419 (1,6 MiB) | 0,70 ms, 125 lect., 0,936 | 1,20 ms (nprobe 18), 180 lect. | 0,991 |
+| 384 | 100.000 | 24,7 / 31,7 ms | 1.809 (7,1 MiB) | 1,41 ms, 250 lect., 0,970 | 4,21 ms (nprobe 40), 519 lect. | 0,998 |
+| 768 | 20.000 | 5,8 / 6,5 ms | 628 (2,5 MiB) | 0,76 ms, 141 lect., 0,930 | 1,27 ms, 212 lect. | 0,990 |
+| 768 | 100.000 | 28,0 / 29,4 ms | 2.938 (11,5 MiB) | 1,61 ms, 279 lect., 0,962 | 4,90 ms, 674 lect. | 0,999 |
+| 1024 | 20.000 | 6,4 / 7,2 ms | 419 (3,3 MiB) | 1,01 ms, 113 lect., 0,933 | 1,61 ms, 165 lect. | 0,984 |
+| 1024 | 100.000 | 31,1 / 35,7 ms | 1.926 (15,0 MiB) | 2,05 ms, 223 lect., 0,964 | 5,79 ms, 506 lect. | 1,000 |
+
+Entrenar 100.000 vectores lleva 11,5 s a D = 384, 18,6 s a 768 y 25,5 s a
+1024; 20.000 vectores, de 2 a 5 s. Llenar 100.000 vectores lleva de 7 a
+14 s.
+
+Lo que esto dice para la fase 5:
+
+- Con 20.000 vectores el IVF ya es 4–5 veces más rápido que la plana, con
+  recall ≥ 0,984. `ivf_threshold` puede bajar; el límite lo marca el coste
+  de entrenar y del fichero duplicado, no la búsqueda.
+- La búsqueda plana con 100.000 vectores lee 7–15 MiB por consulta. En flash
+  con la caché fría eso pesa más que los 25–31 ms medidos aquí.
+
+**Pregunta abierta de la fase 4**: sacar la lista de VECS a un espacio
+propio `[id] → [lista u16]` haría que `train` solo reescribiera CODES y ese
+índice (~130–150 B por vector a D = 768 en vez de ~940 B). Es un cambio de
+formato (esquema 2) y del invariante 1.
 
 Datos de prueba: la fase 2 usa vectores sintéticos con semilla fija. Las fases
 3 y 4 usan además un volcado real de embeddings (GloVe o un corpus propio
