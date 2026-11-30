@@ -1,0 +1,176 @@
+//! Cuantización escalar int8 simétrica por vector (`diseno-vectorial.md`
+//! §4.2): lo que se lee para re-rankear los candidatos de RaBitQ.
+//!
+//! Formato: `[escala f32 LE][dim × i8]`, con `x_i ≈ escala · q_i` y
+//! `q_i ∈ [−127, 127]`. Se usa −127 y no −128 para que la cuantización sea
+//! simétrica: `q(−x) = −q(x)`. El error por coordenada es como mucho
+//! `escala / 2`.
+
+use alloc::vec::Vec;
+
+use super::{check_vector, fmath};
+use crate::{Error, Result};
+
+const QMAX: f32 = 127.0;
+
+/// Longitud codificada para una dimensión.
+pub const fn encoded_len(dim: usize) -> usize {
+    4 + dim
+}
+
+/// Codifica `v` (longitud `dim`).
+pub fn encode(v: &[f32], dim: usize) -> Result<Vec<u8>> {
+    check_vector(v, dim)?;
+    let max = v.iter().fold(0.0f32, |m, &x| m.max(fmath::abs(x)));
+    let scale = if max > 0.0 { max / QMAX } else { 0.0 };
+    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let mut out = Vec::with_capacity(encoded_len(dim));
+    out.extend_from_slice(&scale.to_le_bytes());
+    for &x in v {
+        let q = fmath::round_i32(x * inv).clamp(-127, 127) as i8;
+        out.push(q as u8);
+    }
+    Ok(out)
+}
+
+/// Vista de un vector int8 guardado.
+#[derive(Debug, Clone, Copy)]
+pub struct Int8<'a> {
+    pub scale: f32,
+    data: &'a [u8],
+}
+
+impl<'a> Int8<'a> {
+    pub fn parse(bytes: &'a [u8], dim: usize) -> Result<Self> {
+        let expected = encoded_len(dim);
+        if bytes.len() != expected {
+            return Err(Error::CodeLength { expected: expected as u32, found: bytes.len() as u32 });
+        }
+        let (head, data) = bytes.split_at(4);
+        let (head, _) = head.as_chunks::<4>();
+        let scale = match head {
+            [s] => f32::from_le_bytes(*s),
+            _ => return Err(Error::CodeLength { expected: expected as u32, found: bytes.len() as u32 }),
+        };
+        Ok(Self { scale, data })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Escribe el vector decuantizado en `out` (longitud `dim`).
+    pub fn decode(&self, out: &mut [f32]) -> Result<()> {
+        if out.len() != self.data.len() {
+            return Err(Error::DimensionMismatch {
+                expected: self.data.len() as u32,
+                found: out.len() as u32,
+            });
+        }
+        for (o, &b) in out.iter_mut().zip(self.data) {
+            *o = f32::from(b as i8) * self.scale;
+        }
+        Ok(())
+    }
+
+    /// `⟨v, q⟩` con `q` en `f32`. Ocho acumuladores, como `quant::dot`.
+    pub fn dot(&self, q: &[f32]) -> f32 {
+        let n = self.data.len().min(q.len());
+        let (dc, dr) = self.data[..n].as_chunks::<8>();
+        let (qc, qr) = q[..n].as_chunks::<8>();
+        let mut acc = [0.0f32; 8];
+        for (d, x) in dc.iter().zip(qc) {
+            for l in 0..8 {
+                acc[l] += f32::from(d[l] as i8) * x[l];
+            }
+        }
+        let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+        for (&d, &x) in dr.iter().zip(qr) {
+            s += f32::from(d as i8) * x;
+        }
+        s * self.scale
+    }
+
+    /// `‖v‖²` del vector decuantizado. Exacto: suma de enteros.
+    pub fn norm_sq(&self) -> f32 {
+        let s: i64 = self.data.iter().map(|&b| i64::from(b as i8) * i64::from(b as i8)).sum();
+        s as f32 * self.scale * self.scale
+    }
+
+    /// `‖v − q‖²`, con `q_norm_sq = ‖q‖²` calculado una vez por consulta.
+    pub fn l2_sq(&self, q: &[f32], q_norm_sq: f32) -> f32 {
+        (self.norm_sq() + q_norm_sq - 2.0 * self.dot(q)).max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::dot;
+    use alloc::vec;
+
+    fn sample(dim: usize) -> Vec<f32> {
+        (0..dim).map(|i| (((i * 7919) % 1009) as f32 - 504.0) / 311.0).collect()
+    }
+
+    #[test]
+    fn roundtrip_error_is_at_most_half_a_step() {
+        for dim in [1, 7, 384, 768, 1536] {
+            let v = sample(dim);
+            let bytes = encode(&v, dim).unwrap();
+            assert_eq!(bytes.len(), encoded_len(dim));
+            let q = Int8::parse(&bytes, dim).unwrap();
+            let mut out = vec![0.0f32; dim];
+            q.decode(&mut out).unwrap();
+            for (a, b) in v.iter().zip(&out) {
+                assert!((a - b).abs() <= q.scale * 0.5 + 1e-6, "dim={dim}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_and_extremes_saturate_exactly() {
+        let v = [-2.0f32, 2.0, 1.0, -1.0, 0.0];
+        let bytes = encode(&v, 5).unwrap();
+        let data: Vec<i8> = bytes[4..].iter().map(|&b| b as i8).collect();
+        assert_eq!(data, vec![-127, 127, 64, -64, 0]);
+    }
+
+    #[test]
+    fn zero_vector_is_all_zeros() {
+        let bytes = encode(&[0.0; 10], 10).unwrap();
+        let q = Int8::parse(&bytes, 10).unwrap();
+        assert_eq!(q.scale, 0.0);
+        assert_eq!(q.dot(&[1.0; 10]), 0.0);
+        assert_eq!(q.norm_sq(), 0.0);
+    }
+
+    #[test]
+    fn dot_and_l2_match_the_decoded_vector() {
+        let dim = 768;
+        let v = sample(dim);
+        let q: Vec<f32> = sample(dim).iter().rev().map(|x| x * 0.5 + 0.1).collect();
+        let bytes = encode(&v, dim).unwrap();
+        let iv = Int8::parse(&bytes, dim).unwrap();
+        let mut dec = vec![0.0f32; dim];
+        iv.decode(&mut dec).unwrap();
+        let d_ref = dot(&dec, &q);
+        assert!((iv.dot(&q) - d_ref).abs() <= 1e-3 * d_ref.abs().max(1.0));
+        let l2_ref: f32 = dec.iter().zip(&q).map(|(a, b)| (a - b) * (a - b)).sum();
+        let l2 = iv.l2_sq(&q, dot(&q, &q));
+        assert!((l2 - l2_ref).abs() <= 1e-3 * l2_ref.max(1.0), "{l2} vs {l2_ref}");
+        // Y contra el original sin cuantizar, con la cota de medio paso.
+        let bound: f32 = q.iter().map(|x| x.abs()).sum::<f32>() * iv.scale * 0.5;
+        assert!((iv.dot(&q) - dot(&v, &q)).abs() <= bound);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert_eq!(encode(&[1.0; 3], 4).unwrap_err(), Error::DimensionMismatch { expected: 4, found: 3 });
+        assert_eq!(encode(&[f32::INFINITY], 1).unwrap_err(), Error::NonFiniteVector);
+        assert_eq!(
+            Int8::parse(&[0u8; 5], 2).unwrap_err(),
+            Error::CodeLength { expected: 6, found: 5 }
+        );
+    }
+}

@@ -89,6 +89,13 @@ pub(crate) mod tx;
 pub(crate) mod tree;
 #[cfg(feature = "std")]
 pub mod index;
+// Cuantización de vectores (fase 1 de `docs/diseno-vectorial.md`):
+// rotación estructurada, RaBitQ de 1 bit e int8. Sin `#[cfg(feature =
+// "std")]`, como el formato de página: es `alloc` a secas, sin estado
+// residente más allá de una semilla, y un integrador `no_std` la puede usar
+// sin `Db`.
+pub mod quant;
+
 pub use error::{CorruptKind, Error, IoError, Result};
 pub use storage::Storage;
 pub use header::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};

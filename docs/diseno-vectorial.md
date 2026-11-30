@@ -1,6 +1,7 @@
 # Diseño de la capa vectorial de `kioku`
 
-Estado: **propuesta, sin implementar.** Este documento fija qué se construye
+Estado: **fase 1 (cuantización) implementada en `src/quant/`; el resto,
+propuesta.** Este documento fija qué se construye
 encima del motor heredado de inro y por qué. Lo que no está aquí no está
 decidido. Las cifras marcadas *estimado* salen de la aritmética del formato.
 Ninguna está medida todavía, y la fase 5 existe para sustituirlas.
@@ -101,15 +102,36 @@ residente.
 - Código: `ceil(D/64) × 8` bytes de bits más 8 de factores. Para D = 768 son
   **104 B**.
 
-La forma exacta de mezclar bloques (D no potencia de dos, como 768 = 512 +
-256) se decide en la fase 1 midiendo el error de estimación contra la rotación
-densa de referencia. El criterio de aceptación es que el error medio no
-empeore más de un 10 %.
+Mezcla de bloques (fase 1, `src/quant/rotation.rs`): con `m` la mayor
+potencia de dos ≤ n, se aplican cuatro rondas de signos aleatorios, luego
+Hadamard sobre los primeros `m` (rondas pares) o los últimos `m` (impares),
+y luego, si `n ≠ m`, un paso de Kac que gira 45° cada par
+`(x_i, x_{i+n/2})`. Con datos anisótropos el error medio de RaBitQ queda
+**igual o por debajo** del de una rotación densa de Gram-Schmidt, por
+debajo del límite de +10 % que se fijó como criterio.
 
-### 4.2 Re-rank: int8 escalar
+**Cota de error.** La del artículo con ε₀ = 1,9 equivale a ~1,9
+desviaciones típicas del error: se cumple en **~94 %** de los pares
+vector-consulta, no en casi todos. Con ε₀ = 3 se cumple en > 99,5 %.
+`Query::error_bound_eps` deja elegir ε₀ al escoger cuántos candidatos
+re-rankear.
 
-- `[escala f32][D × i8]`, cuantización simétrica por vector.
+### 4.2 Re-rank: int8 escalar, en espacio rotado
+
+- `[escala f32][n × i8]` del vector **ya rotado** (`n = padded_dim(D)`),
+  con cuantización simétrica por vector.
 - Para D = 768 son **772 B**.
+- La rotación reparte las coordenadas extremas, así que la escala deja de
+  depender de unas pocas. Medido en la fase 1 (`tests/quant.rs`, 2.000
+  vectores anisótropos, 200 consultas): recall@10 frente a f32 de **0,966**
+  sin rotar y **0,981** rotando. Lo que se pierde son casi empates: el peor
+  resultado devuelto queda un 7,3 % del rango top-1..top-10 por debajo del
+  verdadero décimo.
+- **Todo vive en espacio rotado**: int8, centroides y consultas. Cada vector
+  se rota una sola vez al insertar. El residuo del código RaBitQ es
+  `R·o − R·c`, sin otra rotación, y la consulta se rota una vez por
+  búsqueda, también para L2 en IVF. Como la rotación es ortogonal, los
+  productos escalares y las distancias son los del espacio original.
 - Con los candidatos de la fase RaBitQ se recalcula la distancia en int8.
   Esa es la puntuación que se devuelve y contra la que se aplica el umbral.
 
@@ -269,9 +291,9 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 | ns | Clave | Valor |
 |---|---|---|
 | `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema` |
-| `0x02` CENTROIDS | `[lista u16]` | `[escala f32][D × i8]` |
+| `0x02` CENTROIDS | `[lista u16]` | `[escala f32][n × i8]`, rotado |
 | `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1) |
-| `0x04` VECS | `[id u64]` | `[lista u16][escala f32][D × i8]` |
+| `0x04` VECS | `[id u64]` | `[lista u16][escala f32][n × i8]`, rotado |
 | `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]` |
 | `0x06` SOURCES | `[source u32]` | `[content_hash 32 B][indexed_at u64][uri]` |
 | `0x07` SOURCE_URI | `uri` | `[source u32]` |
@@ -285,7 +307,7 @@ clave de CODES.
 más de `page_size / 4`, y un vector int8 en overflow ocupa una página entera
 para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
 `Collection::create` elige la página como la potencia de dos más pequeña
-**≥ 4 KB** con `D + 6 ≤ page_size / 4`:
+**≥ 4 KB** con `n + 6 ≤ page_size / 4` (`n` = D rellenada a múltiplo de 64):
 
 | D | página |
 |---|---|
@@ -367,8 +389,8 @@ necesita `Db` y por tanto `std`.
 
 | Fase | Entrega | Criterio de salida |
 |---|---|---|
-| 1 | `quant/`: rotación estructurada, RaBitQ 1 bit, int8, distancias | Error de estimación medido contra rotación densa; pruebas de propiedad (proptest) sobre D aleatorias de 1 a 4096 |
-| 2 | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Recall@10 = 1,0 frente a fuerza bruta f32 con re-rank, en 5.000 vectores; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
+| 1 ✅ | `quant/`: rotación estructurada, RaBitQ 1 bit, int8, distancias | Cumplido: error medio de la estructurada 0,0094 frente a 0,0099 de la densa a D = 768 (0,0172 / 0,0177 a 384; 0,023 / 0,026 a 256), y 7× mayor sin rotar; proptest sobre D de 1 a 4096; bytes dorados fijados |
+| 2 | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la fase RaBitQ no pierde nada) y ≥ 0,975 frente a f32, en 5.000 vectores; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
 | 3 | IVF: `train`, asignación al insertar, `nprobe` | Recall@10 ≥ 0,95 con 100.000 vectores y el `nprobe` por defecto |
 | 4 | Medidas | B/vector real, RAM por base abierta, latencia p50/p99 y lecturas por consulta, en plano y en IVF, para D = 384/768/1024. Sustituyen a todos los *estimado* de este documento |
 | 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4) |

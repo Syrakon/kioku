@@ -163,6 +163,19 @@ pub enum Error {
     /// correcto: la alternativa sería repetir un nonce en silencio. Ver
     /// `crypto::NonceStream::next`.
     NonceExhausted,
+    /// Dimensión fuera del rango que admite la cuantización: cero, o más de
+    /// `quant::MAX_DIM`.
+    InvalidDimension { dim: u32 },
+    /// Un vector o un búfer de salida no tiene la longitud que pide la
+    /// dimensión con la que se construyó el cuantizador.
+    DimensionMismatch { expected: u32, found: u32 },
+    /// El vector trae `NaN` o un infinito. Se rechaza en la entrada: un solo
+    /// `NaN` envenena la norma, los factores del código y cualquier
+    /// distancia que se calcule después contra él.
+    NonFiniteVector,
+    /// Un código guardado no mide lo que su dimensión exige. Es corrupción o
+    /// un código de otra colección, nunca algo que se pueda leer a medias.
+    CodeLength { expected: u32, found: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
