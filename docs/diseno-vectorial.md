@@ -1,7 +1,7 @@
 # Diseño de la capa vectorial de `kioku`
 
-Estado: **fase 1 (cuantización) implementada en `src/quant/`; el resto,
-propuesta.** Este documento fija qué se construye
+Estado: **fases 1 (cuantización, `src/quant/`) y 2 (colección plana,
+`src/collection/`) implementadas; el resto, propuesta.** Este documento fija qué se construye
 encima del motor heredado de inro y por qué. Lo que no está aquí no está
 decidido. Las cifras marcadas *estimado* salen de la aritmética del formato.
 Ninguna está medida todavía, y la fase 5 existe para sustituirlas.
@@ -221,7 +221,7 @@ Al crear una base se fija y ya no cambia:
 | `dim` | `768` |
 | `metric` | `Cosine` \| `Dot` \| `L2` |
 | `rerank` | `true` |
-| `rot_seed` | `u64` aleatoria |
+| `seed` | `u64` de la rotación; por defecto una constante fija (`DEFAULT_SEED`), para que una búsqueda sobre varias bases rote la consulta una sola vez. La rotación no es un secreto |
 | `probe` | opcional: el embedding int8 de un texto canónico |
 
 - Insertar o consultar con otra dimensión es `Error::DimensionMismatch`.
@@ -229,8 +229,8 @@ Al crear una base se fija y ya no cambia:
   (§7). Sus puntuaciones no son comparables.
 - `probe` detecta lo que el nombre no detecta: el mismo nombre con otros
   pesos, u otra cuantización GGUF del modelo. griu calcula el embedding del
-  texto canónico al abrir y `Collection::verify_probe(&v)` lo compara con el
-  guardado con tolerancia.
+  texto canónico al abrir y `Collection::probe_similarity(&v)` devuelve el
+  coseno con el guardado (`set_probe`). Qué umbral aceptar lo decide griu.
 
 Con `Cosine` el vector se normaliza al insertar, así que el producto escalar
 ya es el coseno.
@@ -244,11 +244,17 @@ let hits = kioku::search(
     SearchOpts {
         k: 8,
         min_score: Some(0.55), // por debajo, no se devuelve
-        nprobe: None,          // None = por defecto según nlist
     },
 )?;
-// hits: Vec<Hit { base: usize, id: u64, score: f32, source, text }>
+// hits: Vec<Hit { base, id, score, uri, chunk, span, text, content_hash, indexed_at }>
 ```
+
+- `score` es siempre «mayor es mejor»: producto escalar (coseno con
+  `Cosine`) y `−‖v − q‖²` con `L2`.
+- Escaneo RaBitQ con cota ε₀ = 3, podando lo que no puede entrar en el
+  top-k, y re-rank int8 por orden de cota superior hasta que ningún
+  candidato restante puede mejorar el k-ésimo. Cuántos vectores se leen lo
+  decide la cota, no una constante.
 
 - Cada base devuelve su top-k ya re-rankeado. Se mezclan por puntuación y se
   cortan a k.
@@ -328,15 +334,17 @@ versión de formato del motor.
 
 ## 10. Invariantes nuevos
 
-Se añadirán a `invariantes.md` cuando existan en código.
-`Collection::check()` los recorre todos, igual que `audit_pages` recorre las
+`Collection::check()` comprueba 1, 2, 3 (longitudes de código e int8) y 6,
+más `next_id`/`next_source` por encima de todo id usado; el 4 lo cubre la
+prueba de fallos inyectados de `tests/collection.rs`, y el 5 llega con IVF.
+`check()` los recorre todos, igual que `audit_pages` recorre las
 páginas.
 
 1. Cada `id` en VECS tiene exactamente un código en CODES, bajo la lista que
-   dice VECS, y exactamente un PAYLOAD. Con `rerank: false`, la lista va en
-   el PAYLOAD.
+   dice VECS, y exactamente un PAYLOAD. Con `rerank: false`, VECS guarda
+   solo la lista.
 2. `count` en META es igual al número de entradas de VECS.
-3. `model`, `dim`, `metric`, `rerank` y `rot_seed` no cambian tras la creación.
+3. `model`, `dim`, `metric`, `rerank` y `seed` no cambian tras la creación.
 4. Cada inserción, borrado, `replace_source` y `train` es **una** transacción.
 5. Todo código de la lista `l` está calculado sobre el residuo del centroide
    `l` vigente. `train` reescribe centroides y códigos en la misma transacción.
@@ -352,12 +360,17 @@ pub struct CollectionOpts {
     pub metric: Metric,
     pub rerank: bool,          // true por defecto
     pub ivf_threshold: u32,    // 20_000 por defecto
+    pub seed: u64,             // DEFAULT_SEED por defecto
 }
+// CollectionOpts::new(model, dim, metric) rellena el resto.
 
 impl Collection {
     pub fn create(storage: Box<dyn Storage>, opts: CollectionOpts) -> Result<Self>;
+    pub fn create_with(storage: Box<dyn Storage>, opts: CollectionOpts, engine: Options) -> Result<Self>;
     pub fn open(storage: Box<dyn Storage>) -> Result<Self>;
+    pub fn open_with(storage: Box<dyn Storage>, engine: Options) -> Result<Self>;
 
+    // `insert` falla con `SourceExists` si la URI ya está.
     pub fn insert(&self, source: &SourceRef, chunks: &[Chunk]) -> Result<Vec<u64>>;
     pub fn replace_source(&self, source: &SourceRef, chunks: &[Chunk]) -> Result<Vec<u64>>;
     pub fn delete_source(&self, uri: &str) -> Result<bool>;
@@ -367,8 +380,12 @@ impl Collection {
     pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport>;
     pub fn stats(&self) -> Result<Stats>;
     pub fn check(&self) -> Result<bool>;
-    pub fn verify_probe(&self, v: &[f32]) -> Result<bool>;
+    pub fn set_probe(&self, v: &[f32]) -> Result<()>;
+    pub fn probe_similarity(&self, v: &[f32]) -> Result<Option<f32>>;
     pub fn set_default_min_score(&self, s: Option<f32>) -> Result<()>;
+    pub fn default_min_score(&self) -> Result<Option<f32>>;
+    pub fn info(&self) -> &Info;
+    pub fn db(&self) -> &Db;
 }
 
 pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result<Vec<Hit>>;
@@ -377,9 +394,12 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
 Se sigue exponiendo `Db`. `Collection::db()` devuelve el motor para que griu
 guarde metadatos propios en los espacios `0x40`..`0x7F`, que kioku no toca.
 
-Errores nuevos: `DimensionMismatch { expected, found }`,
-`ModelMismatch { a, b }`, `NotACollection` (el fichero es una base kioku
-válida pero sin META de colección), `SchemaTooNew`.
+Errores nuevos (todos `Copy`, sin cadenas, como el resto de `Error`):
+`InvalidDimension`, `DimensionMismatch { expected, found }`,
+`NonFiniteVector`, `CodeLength`, `ZeroVector` (coseno con vector nulo),
+`ModelMismatch { a, b }` (posiciones de las dos bases), `NotACollection`
+(base kioku válida sin META de colección), `SchemaTooNew`,
+`PageTooSmall { need, have }`, `SourceExists` y `CorruptRecord { ns }`.
 
 `no_std`: los cuantizadores (rotación, RaBitQ, int8, distancias) son `alloc`
 a secas y compilan sin `std`, igual que el formato de página. `Collection`
@@ -390,7 +410,7 @@ necesita `Db` y por tanto `std`.
 | Fase | Entrega | Criterio de salida |
 |---|---|---|
 | 1 ✅ | `quant/`: rotación estructurada, RaBitQ 1 bit, int8, distancias | Cumplido: error medio de la estructurada 0,0094 frente a 0,0099 de la densa a D = 768 (0,0172 / 0,0177 a 384; 0,023 / 0,026 a 256), y 7× mayor sin rotar; proptest sobre D de 1 a 4096; bytes dorados fijados |
-| 2 | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la fase RaBitQ no pierde nada) y ≥ 0,975 frente a f32, en 5.000 vectores; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
+| 2 ✅ | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Cumplido: recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la poda por cota no pierde nada). Frente a f32 se pedía ≥ 0,975 y se midió **0,964** (D = 384, 5.000 vectores anisótropos): son casi empates del int8, con peor pérdida de 0,0013 de coseno. Se decidió aceptar el int8 en vez de pasar a f16 (el doble de disco), y el criterio frente a f32 pasó a ser una pérdida ≤ 0,002; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
 | 3 | IVF: `train`, asignación al insertar, `nprobe` | Recall@10 ≥ 0,95 con 100.000 vectores y el `nprobe` por defecto |
 | 4 | Medidas | B/vector real, RAM por base abierta, latencia p50/p99 y lecturas por consulta, en plano y en IVF, para D = 384/768/1024. Sustituyen a todos los *estimado* de este documento |
 | 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4) |

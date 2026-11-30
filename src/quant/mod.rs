@@ -17,7 +17,7 @@
 //! `sqrt` viene de `std` (ver `fmath`), para que el mismo vector dé los mismos
 //! bytes en un binario `no_std` que en uno con `std`.
 
-mod fmath;
+pub(crate) mod fmath;
 pub mod int8;
 pub mod rabitq;
 mod rng;

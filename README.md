@@ -35,8 +35,13 @@ The full design is in `docs/diseno-vectorial.md`.
 
 ## Status
 
-**Vector layer: designed, not implemented.** What exists today is the engine
-inherited from inro — copy-on-write B+tree, free list, single-writer
+**Vector layer: flat index implemented, IVF next.** Quantization (phase 1)
+and the flat collection (phase 2) are in: insert, replace and delete by
+source, multi-database search with a relevance threshold, provenance on every
+hit, and an invariant checker. Recall@10 is 1.0 against the stored int8
+vectors; IVF and real-embedding measurements are phases 3 and 4.
+
+Underneath is the engine inherited from inro — copy-on-write B+tree, free list, single-writer
 transactions with lock-free readers, range delete by subtree unlink, per-page
 authenticated encryption — renamed, with its temporal aggregation layer
 removed. Zero runtime dependencies by default and zero `unsafe`, forbidden

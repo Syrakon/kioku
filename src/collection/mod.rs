@@ -1,0 +1,379 @@
+//! Colección vectorial: una base kioku = un fichero = una colección de
+//! vectores de un único modelo de embedding (`diseno-vectorial.md` §3).
+//!
+//! Encima de [`Db`] y sin acceso privilegiado: todo pasa por
+//! `WriteTxn::put`/`delete`/`delete_range` y `ReadTxn::get`/`scan`, sobre los
+//! espacios de claves de `records`. Cada operación que cambia la colección es
+//! **una** transacción (invariante 4), así que un lector ve siempre una
+//! colección entera, antes o después, nunca a medias.
+//!
+//! Fase 2: índice plano. Todos los códigos viven en la lista 0 y la búsqueda
+//! los recorre enteros; la fase 3 añade IVF sin cambiar este formato.
+
+mod check;
+pub(crate) mod records;
+mod search;
+mod write;
+
+use std::string::String;
+use std::vec::Vec;
+
+use crate::quant::{self, Metric, Rotation};
+use crate::tx::{Db, Options};
+use crate::{Error, Result, Storage};
+use records::*;
+
+pub use search::search;
+
+/// Versión del esquema de la colección que escribe este binario. Va en META,
+/// aparte de la versión de formato del motor.
+pub const SCHEMA: u32 = 1;
+
+/// Semilla de rotación por defecto. Fija a propósito: con la misma semilla
+/// y la misma dimensión, una búsqueda sobre varias bases rota la consulta
+/// una sola vez. La rotación no es un secreto y no gana nada con ser
+/// distinta por base.
+pub const DEFAULT_SEED: u64 = 0x6B69_6F6B_7531_0001;
+
+/// Umbral por defecto para pasar de índice plano a IVF (fase 3).
+pub const DEFAULT_IVF_THRESHOLD: u32 = 20_000;
+
+/// Holgura para el prefijo de cifrado al elegir el tamaño de página: el
+/// motor descuenta del tamaño físico unos 40 bytes por página cifrada.
+const CIPHER_SLACK: u32 = 64;
+
+/// Opciones fijadas al crear una colección. Ninguna cambia después
+/// (invariante 3), salvo `ivf_threshold`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionOpts {
+    /// Nombre del modelo de embedding, texto libre que pone griu.
+    pub model: String,
+    pub dim: u32,
+    pub metric: Metric,
+    /// Guardar el int8 para re-rankear (§4.2). `false` ocupa ~6× menos y
+    /// pierde recall (§4.3).
+    pub rerank: bool,
+    pub ivf_threshold: u32,
+    pub seed: u64,
+}
+
+impl CollectionOpts {
+    pub fn new(model: impl Into<String>, dim: u32, metric: Metric) -> Self {
+        Self {
+            model: model.into(),
+            dim,
+            metric,
+            rerank: true,
+            ivf_threshold: DEFAULT_IVF_THRESHOLD,
+            seed: DEFAULT_SEED,
+        }
+    }
+}
+
+/// Lo que la colección sabe de sí misma, leído de META al abrir.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Info {
+    pub model: String,
+    pub dim: u32,
+    pub metric: Metric,
+    pub rerank: bool,
+    pub ivf_threshold: u32,
+    pub seed: u64,
+}
+
+/// Fuente de la que salen los fragmentos de una inserción.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceRef<'a> {
+    /// Ruta o URI del documento. Identifica la fuente dentro de la base.
+    pub uri: &'a str,
+    /// Hash del contenido indexado, para detectar después que cambió.
+    pub content_hash: [u8; 32],
+    /// Momento de la indexación, en la unidad que elija quien llama.
+    pub indexed_at: u64,
+}
+
+/// Un fragmento: su embedding, el texto embebido y su rango de bytes en la
+/// fuente.
+#[derive(Debug, Clone, Copy)]
+pub struct Chunk<'a> {
+    pub embedding: &'a [f32],
+    pub text: &'a str,
+    pub span: (u64, u64),
+}
+
+/// Opciones de búsqueda.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchOpts {
+    pub k: usize,
+    /// Puntuación mínima. `None` usa la de cada base
+    /// (`set_default_min_score`); para no aplicar ninguna aunque la base
+    /// tenga una, `Some(f32::NEG_INFINITY)`.
+    pub min_score: Option<f32>,
+}
+
+impl Default for SearchOpts {
+    fn default() -> Self {
+        Self { k: 8, min_score: None }
+    }
+}
+
+/// Un resultado. `score` es siempre «mayor es mejor»: el producto escalar
+/// (o coseno) para `Dot`/`Cosine`, y `−‖v − q‖²` para `L2`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    /// Posición de la base en la lista de [`search`]; 0 en
+    /// [`Collection::search`].
+    pub base: usize,
+    pub id: u64,
+    pub score: f32,
+    pub uri: String,
+    pub chunk: u32,
+    pub span: (u64, u64),
+    pub text: String,
+    pub content_hash: [u8; 32],
+    pub indexed_at: u64,
+}
+
+/// Contadores de la colección.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    pub count: u64,
+    pub sources: u64,
+    /// 0 mientras el índice es plano.
+    pub nlist: u32,
+}
+
+/// Tamaño de página mínimo que guarda en línea el int8 de `dim`: la menor
+/// potencia de dos ≥ 4 KB con `n + 6 ≤ (página − holgura) / 4`.
+pub fn required_page_size(dim: u32) -> u32 {
+    let n = quant::padded_dim(dim as usize) as u32;
+    let mut p = 4096u32;
+    while (p - CIPHER_SLACK) / 4 < n + 6 && p < crate::MAX_PAGE_SIZE {
+        p *= 2;
+    }
+    p
+}
+
+pub struct Collection {
+    db: Db,
+    info: Info,
+    rot: Rotation,
+}
+
+// Claves de META.
+const M_SCHEMA: &[u8] = b"schema";
+const M_MODEL: &[u8] = b"model";
+const M_DIM: &[u8] = b"dim";
+const M_METRIC: &[u8] = b"metric";
+const M_RERANK: &[u8] = b"rerank";
+const M_SEED: &[u8] = b"seed";
+const M_IVF_THRESHOLD: &[u8] = b"ivf_threshold";
+pub(crate) const M_NEXT_ID: &[u8] = b"next_id";
+pub(crate) const M_NEXT_SOURCE: &[u8] = b"next_source";
+pub(crate) const M_COUNT: &[u8] = b"count";
+pub(crate) const M_SOURCES: &[u8] = b"sources";
+const M_MIN_SCORE: &[u8] = b"min_score";
+const M_PROBE: &[u8] = b"probe";
+
+fn metric_byte(m: Metric) -> u8 {
+    match m {
+        Metric::Cosine => 0,
+        Metric::Dot => 1,
+        Metric::L2 => 2,
+    }
+}
+
+fn metric_from(b: u8) -> Result<Metric> {
+    match b {
+        0 => Ok(Metric::Cosine),
+        1 => Ok(Metric::Dot),
+        2 => Ok(Metric::L2),
+        _ => Err(Error::CorruptRecord { ns: NS_META }),
+    }
+}
+
+impl Collection {
+    /// Crea una colección con las opciones de motor por defecto y el tamaño
+    /// de página que pide la dimensión ([`required_page_size`]).
+    pub fn create(storage: Box<dyn Storage>, opts: CollectionOpts) -> Result<Self> {
+        let engine = Options { page_size: required_page_size(opts.dim), ..Options::default() };
+        Self::create_with(storage, opts, engine)
+    }
+
+    /// Crea una colección con opciones de motor explícitas (sincronización,
+    /// caché, cifrado). Falla con `PageTooSmall` si la página no guarda en
+    /// línea un vector int8 de esta dimensión.
+    pub fn create_with(storage: Box<dyn Storage>, opts: CollectionOpts, engine: Options) -> Result<Self> {
+        quant::check_dim(opts.dim as usize)?;
+        let rot = Rotation::new(opts.dim as usize, opts.seed)?;
+        // Comprobación previa, antes de tocar el almacenamiento: con cifrado
+        // se descuenta la holgura del prefijo. La de después, con el tamaño
+        // lógico real, es la que manda; esta solo evita dejar un fichero
+        // creado sin META en el caso evidente.
+        let need = 4 * (vec_value_len(&opts) as u32);
+        let usable = engine.page_size.saturating_sub(if engine.encryption.is_some() { CIPHER_SLACK } else { 0 });
+        if opts.rerank && usable < need {
+            return Err(Error::PageTooSmall { need, have: usable });
+        }
+        let db = Db::create(storage, engine)?;
+        let mut tx = db.begin_write()?;
+        let have = tx.logical_page_size();
+        if opts.rerank && have < need {
+            return Err(Error::PageTooSmall { need, have });
+        }
+        tx.put(NS_META, M_SCHEMA, &SCHEMA.to_le_bytes())?;
+        tx.put(NS_META, M_MODEL, opts.model.as_bytes())?;
+        tx.put(NS_META, M_DIM, &opts.dim.to_le_bytes())?;
+        tx.put(NS_META, M_METRIC, &[metric_byte(opts.metric)])?;
+        tx.put(NS_META, M_RERANK, &[u8::from(opts.rerank)])?;
+        tx.put(NS_META, M_SEED, &opts.seed.to_le_bytes())?;
+        tx.put(NS_META, M_IVF_THRESHOLD, &opts.ivf_threshold.to_le_bytes())?;
+        tx.put(NS_META, M_NEXT_ID, &0u64.to_le_bytes())?;
+        tx.put(NS_META, M_NEXT_SOURCE, &0u32.to_le_bytes())?;
+        tx.put(NS_META, M_COUNT, &0u64.to_le_bytes())?;
+        tx.put(NS_META, M_SOURCES, &0u64.to_le_bytes())?;
+        tx.commit()?;
+        let info = Info {
+            model: opts.model,
+            dim: opts.dim,
+            metric: opts.metric,
+            rerank: opts.rerank,
+            ivf_threshold: opts.ivf_threshold,
+            seed: opts.seed,
+        };
+        Ok(Self { db, info, rot })
+    }
+
+    pub fn open(storage: Box<dyn Storage>) -> Result<Self> {
+        Self::open_with(storage, Options::default())
+    }
+
+    pub fn open_with(storage: Box<dyn Storage>, engine: Options) -> Result<Self> {
+        let db = Db::open(storage, engine)?;
+        let r = db.begin_read();
+        let get = |k: &[u8]| r.get(NS_META, k)?.ok_or(Error::NotACollection);
+        let schema = decode_u32(&get(M_SCHEMA)?, NS_META)?;
+        if schema > SCHEMA {
+            return Err(Error::SchemaTooNew { found: schema, supported: SCHEMA });
+        }
+        let model = String::from_utf8(get(M_MODEL)?).map_err(|_| Error::CorruptRecord { ns: NS_META })?;
+        let dim = decode_u32(&get(M_DIM)?, NS_META)?;
+        let metric = metric_from(*get(M_METRIC)?.first().ok_or(Error::CorruptRecord { ns: NS_META })?)?;
+        let rerank = match get(M_RERANK)?.as_slice() {
+            [0] => false,
+            [1] => true,
+            _ => return Err(Error::CorruptRecord { ns: NS_META }),
+        };
+        let seed = decode_u64(&get(M_SEED)?, NS_META)?;
+        let ivf_threshold = decode_u32(&get(M_IVF_THRESHOLD)?, NS_META)?;
+        drop(r);
+        let rot = Rotation::new(dim as usize, seed)?;
+        let info = Info { model, dim, metric, rerank, ivf_threshold, seed };
+        Ok(Self { db, info, rot })
+    }
+
+    pub fn info(&self) -> &Info {
+        &self.info
+    }
+
+    /// El motor de debajo, para que quien integra guarde sus propios datos
+    /// en los espacios `0x40..=0x7F`, que la colección no toca.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let r = self.db.begin_read();
+        let count = meta_u64(r.get(NS_META, M_COUNT)?)?;
+        let sources = meta_u64(r.get(NS_META, M_SOURCES)?)?;
+        Ok(Stats { count, sources, nlist: 0 })
+    }
+
+    /// Puntuación mínima por defecto de esta base, la que aplica una
+    /// búsqueda con `SearchOpts::min_score = None`. Depende del modelo: la
+    /// fija griu tras calibrar, kioku no la adivina.
+    pub fn set_default_min_score(&self, score: Option<f32>) -> Result<()> {
+        let mut tx = self.db.begin_write()?;
+        match score {
+            Some(s) => tx.put(NS_META, M_MIN_SCORE, &s.to_le_bytes())?,
+            None => {
+                tx.delete(NS_META, M_MIN_SCORE)?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn default_min_score(&self) -> Result<Option<f32>> {
+        let r = self.db.begin_read();
+        match r.get(NS_META, M_MIN_SCORE)? {
+            None => Ok(None),
+            Some(v) => {
+                let a: [u8; 4] = v.as_slice().try_into().map_err(|_| Error::CorruptRecord { ns: NS_META })?;
+                Ok(Some(f32::from_le_bytes(a)))
+            }
+        }
+    }
+
+    /// Guarda el embedding de un texto canónico (§6), para detectar después
+    /// que el modelo con el mismo nombre ya no produce los mismos vectores.
+    pub fn set_probe(&self, embedding: &[f32]) -> Result<()> {
+        let v = self.prepare(embedding)?;
+        let bytes = quant::int8::encode(&v, v.len())?;
+        let mut tx = self.db.begin_write()?;
+        tx.put(NS_META, M_PROBE, &bytes)?;
+        tx.commit()
+    }
+
+    /// Coseno entre el probe guardado y `embedding` (el mismo texto
+    /// canónico, embebido ahora). `None` si no hay probe. Cerca de 1, el
+    /// modelo es el mismo; qué umbral aceptar lo decide quien llama.
+    pub fn probe_similarity(&self, embedding: &[f32]) -> Result<Option<f32>> {
+        let r = self.db.begin_read();
+        let Some(bytes) = r.get(NS_META, M_PROBE)? else {
+            return Ok(None);
+        };
+        let q = self.prepare(embedding)?;
+        let stored = quant::int8::Int8::parse(&bytes, q.len())?;
+        let num = stored.dot(&q);
+        let den = quant::fmath::sqrt(stored.norm_sq()) * quant::fmath::sqrt(quant::dot(&q, &q));
+        Ok(Some(if den > 0.0 { num / den } else { 0.0 }))
+    }
+
+    /// Valida, normaliza si la métrica es coseno y rota: el vector tal como
+    /// vive en la colección (longitud `padded_dim`).
+    pub(crate) fn prepare(&self, v: &[f32]) -> Result<Vec<f32>> {
+        quant::check_vector(v, self.info.dim as usize)?;
+        if self.info.metric == Metric::Cosine {
+            let mut n = v.to_vec();
+            if !quant::normalize(&mut n) {
+                return Err(Error::ZeroVector);
+            }
+            self.rot.apply_vec(&n)
+        } else {
+            self.rot.apply_vec(v)
+        }
+    }
+
+    pub(crate) fn padded(&self) -> usize {
+        self.rot.padded_dim()
+    }
+
+    /// Bytes int8 por vector en VECS: 0 sin re-rank.
+    pub(crate) fn int8_len(&self) -> usize {
+        if self.info.rerank { quant::int8::encoded_len(self.padded()) } else { 0 }
+    }
+}
+
+/// Longitud del valor de VECS para estas opciones.
+fn vec_value_len(opts: &CollectionOpts) -> usize {
+    let n = quant::padded_dim(opts.dim as usize);
+    2 + if opts.rerank { quant::int8::encoded_len(n) } else { 0 }
+}
+
+pub(crate) fn meta_u64(v: Option<Vec<u8>>) -> Result<u64> {
+    decode_u64(&v.ok_or(Error::NotACollection)?, NS_META)
+}
+
+pub(crate) fn meta_u32(v: Option<Vec<u8>>) -> Result<u32> {
+    decode_u32(&v.ok_or(Error::NotACollection)?, NS_META)
+}

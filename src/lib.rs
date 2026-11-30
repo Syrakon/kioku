@@ -95,8 +95,15 @@ pub mod index;
 // residente más allá de una semilla, y un integrador `no_std` la puede usar
 // sin `Db`.
 pub mod quant;
+// Colección vectorial sobre `Db` (fase 2 de `docs/diseno-vectorial.md`).
+// Necesita `Db`, y por tanto `std`.
+#[cfg(feature = "std")]
+pub mod collection;
 
 pub use error::{CorruptKind, Error, IoError, Result};
+#[cfg(feature = "std")]
+pub use collection::{search, Chunk, Collection, CollectionOpts, Hit, SearchOpts, SourceRef};
+pub use quant::Metric;
 pub use storage::Storage;
 pub use header::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};
 #[cfg(feature = "std")]

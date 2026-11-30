@@ -176,6 +176,27 @@ pub enum Error {
     /// Un código guardado no mide lo que su dimensión exige. Es corrupción o
     /// un código de otra colección, nunca algo que se pueda leer a medias.
     CodeLength { expected: u32, found: u32 },
+    /// Vector nulo con métrica coseno: su dirección no está definida.
+    ZeroVector,
+    /// La base es un fichero kioku válido pero no tiene la META de una
+    /// colección (o le falta un campo obligatorio).
+    NotACollection,
+    /// La colección se escribió con una versión de esquema más nueva que la
+    /// que entiende este binario.
+    SchemaTooNew { found: u32, supported: u32 },
+    /// Búsqueda sobre varias bases con modelos, dimensiones o métricas
+    /// distintos: sus puntuaciones no son comparables. `a` y `b` son las
+    /// posiciones de las dos bases en la lista que se pasó.
+    ModelMismatch { a: u32, b: u32 },
+    /// El tamaño de página no deja guardar en línea un vector int8 de esta
+    /// dimensión (iría a overflow, una página entera por vector).
+    PageTooSmall { need: u32, have: u32 },
+    /// Ya existe una fuente con esa URI. Para sustituirla está
+    /// `Collection::replace_source`.
+    SourceExists,
+    /// Un registro de la colección no se puede decodificar: corrupción o un
+    /// fichero escrito por otra cosa. `ns` es el espacio de claves.
+    CorruptRecord { ns: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
