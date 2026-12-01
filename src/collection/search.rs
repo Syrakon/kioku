@@ -24,6 +24,7 @@ use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
 use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
 use crate::quant::rabitq::{Code, Query};
+use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
 use crate::{Error, Result};
@@ -88,7 +89,15 @@ impl Collection {
     /// código guarda su residuo respecto al centroide `c` de su lista, así
     /// que la estimación se corrige por lista: en producto escalar y coseno
     /// se suma `⟨c, q⟩`; en L2 se prepara la consulta sobre `q − c`.
-    fn top_ids(&self, r: &ReadTxn<'_>, qv: &[f32], q: &Query, k: usize, nprobe: Option<u32>) -> Result<Vec<(u64, f32)>> {
+    fn top_ids(
+        &self,
+        r: &ReadTxn<'_>,
+        qv: &[f32],
+        q: &Query,
+        k: usize,
+        nprobe: Option<u32>,
+        clk: &mut Clock,
+    ) -> Result<Vec<(u64, f32)>> {
         let dim = self.info.dim as usize;
         let l2 = self.info.metric == Metric::L2;
         // Para L2 la puntuación es −‖v−q‖² = 2⟨r,q⟩ − ‖r‖² − ‖q‖²: la cota
@@ -116,8 +125,11 @@ impl Collection {
             }
         }
 
+        clk.lap(Phase::Probe);
+
         let mut lower = TopK::new(k);
         let mut cands: Vec<Candidate> = Vec::new();
+        let mut codes = 0u64;
         for seg in &segments {
             let q = seg.query.as_ref().unwrap_or(q);
             let add = seg.add;
@@ -125,28 +137,37 @@ impl Collection {
             while let Some((key, val)) = cur.next()? {
                 let (_, id) = parse_code_key(&key)?;
                 let code = Code::parse(&val, dim)?;
+                clk.lap(Phase::Cursor);
+                codes += 1;
                 let est = if l2 { -q.estimate_l2(&code) } else { q.estimate(&code) + add };
-                if !self.info.rerank {
+                if self.info.rerank {
+                    let bound = bound_scale * q.error_bound_eps(&code, RERANK_EPS);
+                    lower.push(est - bound);
+                    if est + bound >= lower.kth() {
+                        cands.push(Candidate { id, est, bound });
+                    }
+                } else {
                     cands.push(Candidate { id, est, bound: 0.0 });
-                    continue;
                 }
-                let bound = bound_scale * q.error_bound_eps(&code, RERANK_EPS);
-                lower.push(est - bound);
-                if est + bound >= lower.kth() {
-                    cands.push(Candidate { id, est, bound });
-                }
+                clk.lap(Phase::Estimate);
             }
+            // El último `next`, el que devuelve `None`.
+            clk.lap(Phase::Cursor);
         }
+        profile::count(Count::Codes, codes);
 
         if !self.info.rerank {
             cands.sort_by(|a, b| b.est.total_cmp(&a.est));
             cands.truncate(k);
+            clk.lap(Phase::Select);
             return Ok(cands.into_iter().map(|c| (c.id, c.est)).collect());
         }
 
         let tau = lower.kth();
         cands.retain(|c| c.est + c.bound >= tau);
         cands.sort_by(|a, b| (b.est + b.bound).total_cmp(&(a.est + a.bound)));
+        profile::count(Count::Candidates, cands.len() as u64);
+        clk.lap(Phase::Select);
 
         let q_norm_sq = crate::quant::dot(qv, qv);
         let int8_len = self.int8_len();
@@ -159,12 +180,16 @@ impl Collection {
             let vec = r.get(NS_VECS, &id_key(c.id))?.ok_or(Error::CorruptRecord { ns: NS_VECS })?;
             let bytes = decode_vec(&vec, int8_len)?;
             let v = Int8::parse(bytes, qv.len())?;
+            clk.lap(Phase::RerankRead);
             let s = if l2 { -v.l2_sq(qv, q_norm_sq) } else { v.dot(qv) };
             exact.push(s);
             scored.push((c.id, s));
+            clk.lap(Phase::RerankScore);
         }
+        profile::count(Count::Reranked, scored.len() as u64);
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(k);
+        clk.lap(Phase::Select);
         Ok(scored)
     }
 
@@ -206,6 +231,8 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
     if opts.k == 0 {
         return Ok(Vec::new());
     }
+    profile::count(Count::Searches, 1);
+    let mut clk = Clock::start();
 
     // Con la misma semilla (la de por defecto), la consulta se prepara una
     // sola vez para todas las bases.
@@ -226,16 +253,20 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
             None => base.default_min_score()?,
         };
         let r = base.db.begin_read();
-        for (id, score) in base.top_ids(&r, qv, q, opts.k, opts.nprobe)? {
+        clk.lap(Phase::Prepare);
+        for (id, score) in base.top_ids(&r, qv, q, opts.k, opts.nprobe, &mut clk)? {
             if min.is_some_and(|m| score < m) {
                 continue;
             }
             hits.push(base.hit(&r, i, id, score)?);
+            profile::count(Count::Hits, 1);
         }
+        clk.lap(Phase::Hits);
     }
     // Orden estable: a igual puntuación, gana la base que va antes en la
     // lista, y dentro de una base, el orden de `top_ids`.
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(opts.k);
+    clk.lap(Phase::Merge);
     Ok(hits)
 }

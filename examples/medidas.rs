@@ -5,7 +5,20 @@
 //! cargo run --release --example medidas            # D = 384, 768, 1024
 //! cargo run --release --example medidas -- 768     # solo una dimensión
 //! KIOKU_N=20000 cargo run --release --example medidas
+//!
+//! # Banco de la búsqueda (fase 5): base guardada y desglose por fases
+//! cargo run --release --features profile --example medidas -- search [D...] [--rebuild]
 //! ```
+//!
+//! El modo `search` (D = 768 por defecto) construye una sola vez la base de
+//! `KIOKU_N` vectores ya entrenada, con su verdad exacta, en
+//! `target/kioku-fixtures` (o `KIOKU_FIXTURES`), y en las siguientes corridas
+//! solo mide la búsqueda: p50, p99, consultas/s por hilo, recall frente al
+//! top-k exacto y frente a la búsqueda plana, y lecturas por consulta. Con
+//! la feature `profile` añade el desglose por fase de `kioku::profile`, sin
+//! el coste de las marcas. Cada cifra se compara con la corrida anterior
+//! de la misma configuración. `KIOKU_NPROBE` y `KIOKU_PASSES` (5 pasadas por
+//! defecto sobre las 200 consultas) cambian la medida.
 //!
 //! Para cada dimensión mide:
 //!
@@ -386,6 +399,320 @@ fn measure_ram(work: &Path, dim: usize) -> R<()> {
     Ok(())
 }
 
+// --- Modo `search`: banco de la búsqueda para la fase 5 --------------------
+//
+// La base de `n` vectores, ya entrenada, se guarda en `fixtures_dir()` y se
+// reutiliza entre corridas: construirla y entrenarla es casi todo el tiempo
+// del banco completo, y para iterar sobre la búsqueda solo hace falta medir
+// la búsqueda. Junto a la base va `.truth` con, por consulta, los `K` ids
+// exactos (coseno en f32 sobre los vectores originales) y los que devolvió
+// la búsqueda plana antes de entrenar. `.truth` se escribe al final: si
+// falta, la base está a medias y se reconstruye.
+//
+// Si cambia el formato en disco o `train`, la base guardada ya no vale:
+// `--rebuild` la rehace. Si no se puede abrir, se rehace sola.
+
+const FIXTURE_VERSION: &str = "kioku-fixture v1";
+/// Pasadas sobre las `QUERIES` consultas en el modo `search`.
+const DEFAULT_PASSES: usize = 5;
+
+fn fixtures_dir() -> PathBuf {
+    match std::env::var_os("KIOKU_FIXTURES") {
+        Some(d) => PathBuf::from(d),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("kioku-fixtures"),
+    }
+}
+
+fn env_usize(name: &str) -> R<Option<usize>> {
+    match std::env::var(name) {
+        Ok(v) => v.parse().map(Some).map_err(|_| Fail::Msg(format!("{name} no es un número: {v}"))),
+        Err(_) => Ok(None),
+    }
+}
+
+fn queries_for(dim: usize) -> Vec<Vec<f32>> {
+    let mut qgen = LowRank::other_stream(dim, 7, 0x5EED);
+    (0..QUERIES).map(|_| qgen.point()).collect()
+}
+
+fn unit(v: &[f32]) -> Vec<f32> {
+    let n = v.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>().sqrt() as f32;
+    v.iter().map(|x| x / n).collect()
+}
+
+struct Truth {
+    exact: Vec<Vec<u64>>,
+    flat: Vec<Vec<u64>>,
+}
+
+impl Truth {
+    fn header(dim: usize, n: usize) -> String {
+        format!("{FIXTURE_VERSION} dim={dim} n={n} k={K} queries={QUERIES}")
+    }
+
+    fn save(&self, path: &Path, dim: usize, n: usize) -> R<()> {
+        let ids = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(" ");
+        let mut out = Self::header(dim, n);
+        out.push('\n');
+        for (e, f) in self.exact.iter().zip(&self.flat) {
+            out.push_str(&format!("{}|{}\n", ids(e), ids(f)));
+        }
+        Ok(std::fs::write(path, out)?)
+    }
+
+    /// `None` si falta o es de otra versión o de otros parámetros.
+    fn load(path: &Path, dim: usize, n: usize) -> R<Option<Truth>> {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Ok(None);
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(Self::header(dim, n).as_str()) {
+            return Ok(None);
+        }
+        let parse = |s: &str| -> R<Vec<u64>> {
+            s.split_whitespace().map(|x| x.parse().map_err(|_| Fail::Msg(format!("id no válido en {path:?}: {x}")))).collect()
+        };
+        let mut t = Truth { exact: Vec::new(), flat: Vec::new() };
+        for l in lines {
+            let (e, f) = l.split_once('|').ok_or_else(|| Fail::Msg(format!("línea sin '|' en {path:?}")))?;
+            t.exact.push(parse(e)?);
+            t.flat.push(parse(f)?);
+        }
+        if t.exact.len() != QUERIES {
+            return Ok(None);
+        }
+        Ok(Some(t))
+    }
+}
+
+/// Los `K` mayores `(puntuación, id)`, de mayor a menor.
+fn push_top(top: &mut Vec<(f32, u64)>, s: f32, id: u64) {
+    if top.len() == K && top.last().is_some_and(|&(m, _)| s <= m) {
+        return;
+    }
+    let pos = top.partition_point(|&(y, _)| y >= s);
+    top.insert(pos, (s, id));
+    top.truncate(K);
+}
+
+/// Construye la base de `n` vectores con los mismos datos que `build`,
+/// calcula a la vez el top-k exacto de cada consulta, mide la búsqueda
+/// plana y entrena.
+fn build_fixture(path: &Path, dim: usize, n: usize, queries: &[Vec<f32>]) -> R<Truth> {
+    let t0 = Instant::now();
+    let mut data = LowRank::new(dim, 7);
+    let opts = CollectionOpts { rerank: true, ..CollectionOpts::new("sintetico", dim as u32, Metric::Cosine) };
+    let c = Collection::create_with(Box::new(fresh_file(path)?), opts, engine(dim))?;
+    let unit_q: Vec<Vec<f32>> = queries.iter().map(|q| unit(q)).collect();
+    let mut tops: Vec<Vec<(f32, u64)>> = vec![Vec::with_capacity(K + 1); queries.len()];
+    let mut done = 0;
+    while done < n {
+        let batch: Vec<Vec<f32>> = (0..(n - done).min(1000)).map(|_| data.point()).collect();
+        let chunks: Vec<Chunk<'_>> = batch.iter().map(|v| Chunk { embedding: v, text: "", span: (0, 0) }).collect();
+        let uri = format!("doc{done}");
+        let ids = c.insert(&SourceRef { uri: &uri, content_hash: [0; 32], indexed_at: 0 }, &chunks)?;
+        for (v, &id) in batch.iter().zip(&ids) {
+            let u = unit(v);
+            for (q, top) in unit_q.iter().zip(tops.iter_mut()) {
+                let s: f32 = q.iter().zip(&u).map(|(a, b)| a * b).sum();
+                push_top(top, s, id);
+            }
+        }
+        done += batch.len();
+    }
+    let opts = SearchOpts { k: K, min_score: None, nprobe: None };
+    let mut flat = Vec::with_capacity(queries.len());
+    for q in queries {
+        flat.push(c.search(q, &opts)?.iter().map(|h| h.id).collect());
+    }
+    let report = c.train(&TrainOpts::default())?;
+    println!(
+        "  base nueva en {path:?}: {:.1} s (nlist {}, mayor lista {})",
+        t0.elapsed().as_secs_f64(),
+        report.nlist,
+        report.largest_list
+    );
+    let exact = tops.into_iter().map(|t| t.into_iter().map(|(_, id)| id).collect()).collect();
+    Ok(Truth { exact, flat })
+}
+
+/// Abre la base guardada para `(dim, n)`, o la construye si falta, está a
+/// medias, no se puede abrir o se pidió `--rebuild`.
+fn fixture(dim: usize, n: usize, queries: &[Vec<f32>], rebuild: bool) -> R<(Arc<Counting>, Collection, Truth)> {
+    let dir = fixtures_dir();
+    std::fs::create_dir_all(&dir)?;
+    let base = dir.join(format!("{dim}-{n}.kioku"));
+    let truth_path = dir.join(format!("{dim}-{n}.truth"));
+    if !rebuild && let Some(truth) = Truth::load(&truth_path, dim, n)? {
+        let counter = Arc::new(Counting::new(FileStorage::open(&base)?));
+        match Collection::open_with(Box::new(counter.clone()), engine(dim)) {
+            Ok(c) if c.list_sizes()?.len() > 1 => return Ok((counter, c, truth)),
+            Ok(_) => println!("  {base:?} no está entrenada: se rehace"),
+            Err(e) => println!("  {base:?} no se abre ({e:?}): se rehace"),
+        }
+    }
+    if truth_path.exists() {
+        std::fs::remove_file(&truth_path)?;
+    }
+    let truth = build_fixture(&base, dim, n, queries)?;
+    truth.save(&truth_path, dim, n)?;
+    let counter = Arc::new(Counting::new(FileStorage::open(&base)?));
+    let c = Collection::open_with(Box::new(counter.clone()), engine(dim))?;
+    Ok((counter, c, truth))
+}
+
+/// Resultado de una corrida, para comparar con la siguiente. Se guarda como
+/// líneas `clave=valor`.
+type Run = Vec<(String, f64)>;
+
+fn load_run(path: &Path) -> Option<Run> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .map(|l| {
+            let (k, v) = l.split_once('=')?;
+            Some((k.to_string(), v.parse().ok()?))
+        })
+        .collect()
+}
+
+fn save_run(path: &Path, run: &Run) -> R<()> {
+    let text: String = run.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    Ok(std::fs::write(path, text)?)
+}
+
+/// `(antes)` y el cambio relativo, o nada si no hay corrida anterior.
+fn delta(prev: Option<&Run>, key: &str, now: f64) -> String {
+    let Some(before) = prev.and_then(|r| r.iter().find(|(k, _)| k == key)).map(|(_, v)| *v) else {
+        return String::new();
+    };
+    if before == 0.0 {
+        return format!("  (antes {before:.3})");
+    }
+    format!("  (antes {before:.3}, {:+.1} %)", (now / before - 1.0) * 100.0)
+}
+
+fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
+    let queries = queries_for(dim);
+    let (counter, c, truth) = fixture(dim, n, &queries, rebuild)?;
+    let nlist = c.list_sizes()?.len() as u32;
+    let nprobe = match env_usize("KIOKU_NPROBE")? {
+        Some(p) => u32::try_from(p).map_err(|_| Fail::Msg(format!("KIOKU_NPROBE fuera de rango: {p}")))?,
+        None => default_nprobe(nlist),
+    };
+    let passes = env_usize("KIOKU_PASSES")?.unwrap_or(DEFAULT_PASSES).max(1);
+    let opts = SearchOpts { k: K, min_score: None, nprobe: Some(nprobe) };
+
+    for q in queries.iter().take(10) {
+        c.search(q, &opts)?;
+    }
+    #[cfg(feature = "profile")]
+    kioku::profile::reset();
+    let (r0, b0) = counter.snapshot();
+    let mut times = Vec::with_capacity(queries.len() * passes);
+    let mut ids: Vec<Vec<u64>> = Vec::with_capacity(queries.len());
+    for pass in 0..passes {
+        for q in &queries {
+            let t = Instant::now();
+            let hits = c.search(q, &opts)?;
+            times.push(t.elapsed());
+            if pass == 0 {
+                ids.push(hits.iter().map(|h| h.id).collect());
+            }
+        }
+    }
+    #[cfg(feature = "profile")]
+    let prof = kioku::profile::take();
+    let (r1, b1) = counter.snapshot();
+
+    let total = times.len() as f64;
+    let mean_ms = times.iter().map(Duration::as_secs_f64).sum::<f64>() / total * 1000.0;
+    times.sort();
+    let pct = |p: f64| times[((total * p) as usize).min(times.len() - 1)].as_secs_f64() * 1000.0;
+    let (p50, p99) = (pct(0.50), pct(0.99));
+    let qps = 1000.0 / mean_ms;
+    let rec_exact = recall(&ids, &truth.exact);
+    let rec_flat = recall(&ids, &truth.flat);
+    let flat_exact = recall(&truth.flat, &truth.exact);
+
+    let base_run: Run = vec![
+        ("p50_ms".into(), p50),
+        ("p99_ms".into(), p99),
+        ("mean_ms".into(), mean_ms),
+        ("qps".into(), qps),
+        ("recall_exact".into(), rec_exact),
+        ("recall_flat".into(), rec_flat),
+        ("reads".into(), (r1 - r0) as f64 / total),
+        ("kib".into(), (b1 - b0) as f64 / total / 1024.0),
+    ];
+    // Con y sin `profile` por separado: las marcas cambian las latencias y
+    // la comparación entre una y otra no diría nada del código.
+    let suffix = if cfg!(feature = "profile") { "-profile" } else { "" };
+    let last_path = fixtures_dir().join(format!("{dim}-{n}-np{nprobe}{suffix}.last"));
+    let prev = load_run(&last_path);
+    let d = |key: &str, v: f64| delta(prev.as_ref(), key, v);
+
+    println!(
+        "D={dim} N={n} nlist {nlist} nprobe {nprobe}: {} consultas ({passes} pasadas × {QUERIES})",
+        times.len()
+    );
+    println!("  p50 {p50:.3} ms{}", d("p50_ms", p50));
+    println!("  p99 {p99:.3} ms{}", d("p99_ms", p99));
+    println!("  media {mean_ms:.3} ms → {qps:.0} consultas/s por hilo{}", d("qps", qps));
+    println!("  recall@{K} exacto {rec_exact:.4}{}", d("recall_exact", rec_exact));
+    println!("  recall@{K} frente a plana {rec_flat:.4}{}  (plana frente a exacto {flat_exact:.4})", d("recall_flat", rec_flat));
+    println!(
+        "  lecturas al almacenamiento: {:.1} por consulta ({:.0} KiB){}",
+        (r1 - r0) as f64 / total,
+        (b1 - b0) as f64 / total / 1024.0,
+        d("reads", (r1 - r0) as f64 / total)
+    );
+
+    #[cfg(feature = "profile")]
+    let phases: Run = {
+        use kioku::profile::{lap_cost_nanos, Count, Phase};
+        let searches = prof.count(Count::Searches) as f64;
+        let per = |x: u64| x as f64 / searches.max(1.0);
+        let counts: Vec<String> = [Count::Codes, Count::Candidates, Count::Reranked, Count::Hits]
+            .iter()
+            .map(|&k| format!("{:.0} {}", per(prof.count(k)), k.name()))
+            .collect();
+        println!("  por consulta: {}", counts.join(", "));
+        let cost = lap_cost_nanos(1_000_000);
+        let mut sum_us = 0.0;
+        let mut phases = Run::new();
+        println!("  fase           µs/consulta      %");
+        let rows: Vec<(Phase, f64)> = Phase::ALL
+            .iter()
+            .map(|&p| {
+                let ns = (prof.nanos(p) as f64 - prof.laps(p) as f64 * cost).max(0.0);
+                (p, ns / searches.max(1.0) / 1000.0)
+            })
+            .collect();
+        let mean_us = mean_ms * 1000.0;
+        for (p, us) in &rows {
+            sum_us += us;
+            let key = format!("us_{}", p.name());
+            println!("  {:<13} {us:>12.1} {:>6.1}{}", p.name(), us / mean_us * 100.0, d(&key, *us));
+            phases.push((key, *us));
+        }
+        let overhead = prof.timer_calls() as f64 * cost / searches.max(1.0) / 1000.0;
+        println!(
+            "  suma de fases {sum_us:.1} µs; medido fuera {mean_us:.1} µs, de los que {overhead:.1} son las {:.0} marcas a {cost:.1} ns",
+            per(prof.timer_calls())
+        );
+        println!("  (con profile las marcas inflan p50, p99 y consultas/s: para esas cifras, corre sin la feature)");
+        phases
+    };
+    #[cfg(not(feature = "profile"))]
+    let phases: Run = {
+        println!("  (sin desglose por fase: añade --features profile)");
+        Run::new()
+    };
+
+    let run: Run = base_run.into_iter().chain(phases).collect();
+    save_run(&last_path, &run)
+}
+
 // --- Principal -------------------------------------------------------------
 
 fn measure_dim(work: &Path, dim: usize, n: usize) -> R<()> {
@@ -437,15 +764,23 @@ fn run() -> R<()> {
         return ram_child(Path::new(dir), dim);
     }
 
-    let n = match std::env::var("KIOKU_N") {
-        Ok(v) => v.parse().map_err(|_| Fail::Msg(format!("KIOKU_N no es un número: {v}")))?,
-        Err(_) => DEFAULT_N,
-    };
-    let dims: Vec<usize> = if args.len() > 1 {
-        args[1..].iter().map(|a| a.parse().map_err(|_| Fail::Msg(format!("D no válida: {a}")))).collect::<R<_>>()?
-    } else {
-        vec![384, 768, 1024]
-    };
+    let n = env_usize("KIOKU_N")?.unwrap_or(DEFAULT_N);
+    let search_mode = args.get(1).map(String::as_str) == Some("search");
+    let rest: Vec<&String> = args.iter().skip(if search_mode { 2 } else { 1 }).collect();
+    let rebuild = rest.iter().any(|a| *a == "--rebuild");
+    let dims: Vec<usize> = rest
+        .iter()
+        .filter(|a| **a != "--rebuild")
+        .map(|a| a.parse().map_err(|_| Fail::Msg(format!("D no válida: {a}"))))
+        .collect::<R<_>>()?;
+    if search_mode {
+        let dims = if dims.is_empty() { vec![768] } else { dims };
+        return dims.iter().try_for_each(|&dim| measure_search(dim, n, rebuild));
+    }
+    if rebuild {
+        return Err(Fail::Msg("--rebuild solo vale con el modo search".into()));
+    }
+    let dims = if dims.is_empty() { vec![384, 768, 1024] } else { dims };
 
     let work = std::env::temp_dir().join(format!("kioku-medidas-{}", std::process::id()));
     std::fs::create_dir_all(&work)?;

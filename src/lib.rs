@@ -99,6 +99,12 @@ pub mod quant;
 // Necesita `Db`, y por tanto `std`.
 #[cfg(feature = "std")]
 pub mod collection;
+// Desglose de la búsqueda por fases (fase 5). Público solo con la feature
+// `profile`; sin ella, la búsqueda usa sus versiones vacías.
+#[cfg(feature = "profile")]
+pub mod profile;
+#[cfg(all(feature = "std", not(feature = "profile")))]
+pub(crate) mod profile;
 
 pub use error::{CorruptKind, Error, IoError, Result};
 #[cfg(feature = "std")]

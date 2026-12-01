@@ -110,6 +110,10 @@ aes = ["encryption", "dep:aes-gcm-siv"]
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en
 # `[dev-dependencies]` como pedía el brief literalmente.
 bench-sqlite = ["dep:rusqlite"]
+# Desglose de la búsqueda por fases (`src/profile.rs`), para el modo
+# `search` de `examples/medidas.rs`. Mide con `Instant`, así que necesita
+# `std`; apagada, las marcas se compilan a nada.
+profile = ["std"]
 # `Db::audit_pages` (tarea 19): recorre TODO el fichero — árbol, cadenas de
 # overflow y lista de libres — para comprobar que cada página tiene
 # exactamente un dueño. Coste O(n_pages), nada que ver con el camino
