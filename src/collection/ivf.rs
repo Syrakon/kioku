@@ -59,6 +59,11 @@ impl Centroids {
         self.norm_sq.len()
     }
 
+    /// RAM que ocupan, para `Collection::hot_bytes`.
+    pub(crate) fn bytes(&self) -> usize {
+        (self.data.len() + self.norm_sq.len()) * core::mem::size_of::<f32>()
+    }
+
     pub(crate) fn get(&self, l: usize) -> &[f32] {
         &self.data[l * self.n..(l + 1) * self.n]
     }

@@ -73,6 +73,13 @@ Se descarta «varias colecciones en un fichero» por tres razones:
   ~32 KiB tras una búsqueda con páginas de 4 KB (D = 384 y 768), y ~50 KiB
   con las de 8 KB (D = 1024). Mil bases abiertas y ya consultadas son unos
   32 MB, igual en plano que en IVF.
+- **Desde la fase 5, a eso se suma el índice en RAM** (§5.3): los códigos
+  y centroides que han recorrido las búsquedas, hasta ~120 B por vector a
+  D = 768 (11,6 MiB con 100.000 vectores y todas las listas tocadas). Una
+  base de tema con 3.000 vectores retiene ~0,4 MB tras buscar en ella.
+  `Collection::hot_bytes` lo mide y `Collection::drop_hot` lo suelta. Choca
+  con el requisito 1 si se dejan abiertas muchas bases ya consultadas: falta
+  un presupuesto global de RAM entre bases.
 
 Lo que kioku sí ofrece es **buscar en varias a la vez** (§7).
 
@@ -188,9 +195,19 @@ al final de su lista, que es el camino de anexado en el sitio de inro.
   los candidatos.
 
 Los centroides se guardan en int8 (para 100.000 vectores a D = 768, 316 ×
-772 B ≈ 240 KB) y **se leen por consulta, no se mantienen en RAM**. Es una
-lectura secuencial de ~60 páginas de 4 KB que la caché del sistema operativo
-absorbe, a cambio de que una base abierta y ociosa no retenga nada.
+772 B ≈ 240 KB). Hasta la fase 4 se leían por consulta, igual que las listas,
+para que una base abierta y ociosa no retuviera nada.
+
+**Índice en RAM (fase 5, `collection/hot.rs`).** Leer del árbol las ~300
+hojas de CODES y los centroides de cada consulta costaba ~2,3 ms de los ~4
+que tardaba la búsqueda a D = 768 con 100.000 vectores: cada hoja es un
+`pread`, un CRC y la validación de la página. Ahora cada base abierta guarda
+los centroides decodificados y los códigos de cada lista recorrida, en
+memoria contigua, la primera vez que una búsqueda los lee. Lo guardado
+pertenece a una sola transacción confirmada y solo lo usan lecturas de esa
+misma transacción: un commit lo invalida entero, se escriba por
+`Collection` o por `Db`, y cada lista se vuelve a leer del árbol una vez.
+Coste en RAM: ver §3.
 
 ### 5.4 Entrenamiento: explícito, nunca automático
 
@@ -486,6 +503,20 @@ entradas por hoja. Por eso `train` vacía LISTS con `delete_range` y la
 vuelve a llenar en orden, en vez de sobrescribirla: sobrescribiendo, el
 esquema 2 entrenaba un 55 % más lento que el 1. No afecta a la búsqueda,
 pero sí a cualquier actualización masiva. Es candidato a mirar en la fase 5.
+
+**Fase 5, búsqueda** (D = 768, N = 100.000, nprobe 40, 1.000 consultas,
+`cargo run --release --features profile --example medidas -- search`):
+
+| Paso | p50 | consultas/s por hilo | Lo que cambió |
+|---|---|---|---|
+| Punto de partida | 5,15 ms | 191 | — |
+| `Cursor::for_each` | 3,96 ms | 250 | una lectura de página por hoja y no por entrada, sin asignar por entrada |
+| Índice en RAM | 1,62 ms | 614 | centroides y listas en memoria; 122 lecturas por consulta en vez de 675 |
+
+Recall@10 frente al top-k exacto en f32: 0,992 en los tres. Tras el índice
+en RAM, el desglose por consulta es: estimación RaBitQ 1.111 µs (68 %),
+lectura del int8 para re-rank 308 µs, lectura de PAYLOAD y SOURCES 140 µs,
+centroides 42 µs. Lo siguiente es la estimación: ~86 ns por código.
 
 Lo que esto dice para la fase 5:
 

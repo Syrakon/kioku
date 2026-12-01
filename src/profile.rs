@@ -10,8 +10,7 @@
 //! Cada `lap` hace una llamada a `Instant::now`, y su coste cae dentro de la
 //! fase que cierra. [`Profile::laps`] dice cuántas hubo por fase para que
 //! quien mide lo reste (`examples/medidas.rs` calibra el coste de una
-//! llamada). En el bucle de códigos hay dos por código, así que en `Cursor`
-//! y `Estimate` la corrección importa.
+//! llamada). En el re-rank hay dos por candidato.
 //!
 //! ```text
 //! kioku::profile::reset();
@@ -28,8 +27,8 @@ pub enum Phase {
     /// Leer los centroides, elegir las `nprobe` listas y preparar la
     /// consulta de cada una.
     Probe,
-    /// Abrir el cursor de cada lista y avanzarlo: recorrido del B+tree,
-    /// copia de clave y valor, y `Code::parse`.
+    /// Obtener los códigos de cada lista: del índice en RAM, o del B+tree
+    /// si no están (primera consulta tras abrir o tras un commit).
     Cursor,
     /// Estimación RaBitQ, cota y poda de cada código.
     Estimate,

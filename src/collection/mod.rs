@@ -11,6 +11,7 @@
 //! los recorre enteros; la fase 3 añade IVF sin cambiar este formato.
 
 mod check;
+mod hot;
 pub mod ivf;
 pub(crate) mod records;
 mod search;
@@ -166,6 +167,8 @@ pub struct Collection {
     db: Db,
     info: Info,
     rot: Rotation,
+    /// Centroides y códigos ya leídos, por instantánea. Ver `hot.rs`.
+    hot: hot::Hot,
 }
 
 // Claves de META.
@@ -253,7 +256,7 @@ impl Collection {
             ivf_threshold: opts.ivf_threshold,
             seed: opts.seed,
         };
-        Ok(Self { db, info, rot })
+        Ok(Self { db, info, rot, hot: hot::Hot::default() })
     }
 
     pub fn open(storage: Box<dyn Storage>) -> Result<Self> {
@@ -284,7 +287,21 @@ impl Collection {
         drop(r);
         let rot = Rotation::new(dim as usize, seed)?;
         let info = Info { model, dim, metric, rerank, ivf_threshold, seed };
-        Ok(Self { db, info, rot })
+        Ok(Self { db, info, rot, hot: hot::Hot::default() })
+    }
+
+    /// RAM que ocupa ahora el índice en memoria de esta base: los
+    /// centroides y los códigos de las listas que han recorrido las
+    /// búsquedas desde el último commit (`hot.rs`). Crece hasta el tamaño
+    /// de todos los códigos, ~120 B por vector a D = 768.
+    pub fn hot_bytes(&self) -> usize {
+        self.hot.bytes()
+    }
+
+    /// Suelta el índice en memoria. La siguiente búsqueda lo vuelve a
+    /// llenar desde el árbol, lista a lista.
+    pub fn drop_hot(&self) {
+        self.hot.clear();
     }
 
     pub fn info(&self) -> &Info {

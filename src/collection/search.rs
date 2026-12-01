@@ -20,10 +20,11 @@
 
 use std::vec::Vec;
 
+use super::hot::{self, List};
 use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
 use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
-use crate::quant::rabitq::{Code, Query};
+use crate::quant::rabitq::{code_len, Code, Query};
 use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
@@ -64,6 +65,8 @@ impl TopK {
 /// índice plano. `query` es la consulta propia del tramo (L2 sobre `q − c`);
 /// `None` usa la general y suma `add` (`⟨c, q⟩` en producto escalar).
 struct Segment {
+    /// Lista IVF, o [`hot::FLAT`]: la clave del tramo en el índice en RAM.
+    key: u32,
     from: Vec<u8>,
     to: Vec<u8>,
     query: Option<Query>,
@@ -74,6 +77,20 @@ struct Candidate {
     id: u64,
     est: f32,
     bound: f32,
+}
+
+/// Lee del árbol los códigos de un tramo, para el índice en RAM. Valida
+/// cada clave y la longitud de cada código aquí, una vez, al cargar.
+fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize) -> Result<List> {
+    let mut list = List { ids: Vec::new(), codes: Vec::new() };
+    r.scan(NS_CODES, &seg.from, &seg.to)?.for_each(|key, val| {
+        let (_, id) = parse_code_key(key)?;
+        Code::parse(val, dim)?;
+        list.ids.push(id);
+        list.codes.extend_from_slice(val);
+        Ok(())
+    })?;
+    Ok(list)
 }
 
 impl Collection {
@@ -107,20 +124,23 @@ impl Collection {
         let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
         let mut segments: Vec<Segment> = Vec::new();
         if nlist == 0 {
-            segments.push(Segment { from: Vec::new(), to: upper(10), query: None, add: 0.0 });
+            segments.push(Segment { key: hot::FLAT, from: Vec::new(), to: upper(10), query: None, add: 0.0 });
         } else {
-            let cs = Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)?;
+            let cs = self.hot.centroids(r.txn_id(), || {
+                Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)
+            })?;
             let nprobe = nprobe.unwrap_or_else(|| default_nprobe(nlist)).clamp(1, nlist);
             for l in cs.probe(qv, self.info.metric, nprobe as usize) {
                 let c = cs.get(usize::from(l));
+                let key = u32::from(l);
                 let from = l.to_be_bytes().to_vec();
                 let to = (l + 1).to_be_bytes().to_vec();
                 if l2 {
                     let shifted: Vec<f32> = qv.iter().zip(c).map(|(x, y)| x - y).collect();
                     let norm = crate::quant::norm_sq_f64(&shifted);
-                    segments.push(Segment { from, to, query: Some(Query::from_rotated(shifted, norm)), add: 0.0 });
+                    segments.push(Segment { key, from, to, query: Some(Query::from_rotated(shifted, norm)), add: 0.0 });
                 } else {
-                    segments.push(Segment { from, to, query: None, add: crate::quant::dot(c, qv) });
+                    segments.push(Segment { key, from, to, query: None, add: crate::quant::dot(c, qv) });
                 }
             }
         }
@@ -133,11 +153,11 @@ impl Collection {
         for seg in &segments {
             let q = seg.query.as_ref().unwrap_or(q);
             let add = seg.add;
-            r.scan(NS_CODES, &seg.from, &seg.to)?.for_each(|key, val| {
-                let (_, id) = parse_code_key(key)?;
-                let code = Code::parse(val, dim)?;
-                clk.lap(Phase::Cursor);
-                codes += 1;
+            let list = self.hot.list(r.txn_id(), seg.key, || load_list(r, seg, dim))?;
+            clk.lap(Phase::Cursor);
+            codes += list.ids.len() as u64;
+            for (&id, bytes) in list.ids.iter().zip(list.codes.chunks_exact(code_len(dim))) {
+                let code = Code::parse(bytes, dim)?;
                 let est = if l2 { -q.estimate_l2(&code) } else { q.estimate(&code) + add };
                 if self.info.rerank {
                     let bound = bound_scale * q.error_bound_eps(&code, RERANK_EPS);
@@ -148,11 +168,8 @@ impl Collection {
                 } else {
                     cands.push(Candidate { id, est, bound: 0.0 });
                 }
-                clk.lap(Phase::Estimate);
-                Ok(())
-            })?;
-            // El paso a la hoja siguiente y el final del rango.
-            clk.lap(Phase::Cursor);
+            }
+            clk.lap(Phase::Estimate);
         }
         profile::count(Count::Codes, codes);
 

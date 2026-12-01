@@ -606,9 +606,15 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
     let passes = env_usize("KIOKU_PASSES")?.unwrap_or(DEFAULT_PASSES).max(1);
     let opts = SearchOpts { k: K, min_score: None, nprobe: Some(nprobe) };
 
-    for q in queries.iter().take(10) {
+    // Pasada de calentamiento, medida aparte: llena el índice en RAM de la
+    // base (`Collection::hot_bytes`) con las listas que tocan estas
+    // consultas, y su media es el coste en frío, el de la primera consulta
+    // tras abrir o tras un commit.
+    let t = Instant::now();
+    for q in &queries {
         c.search(q, &opts)?;
     }
+    let cold_ms = t.elapsed().as_secs_f64() * 1000.0 / queries.len() as f64;
     #[cfg(feature = "profile")]
     kioku::profile::reset();
     let (r0, b0) = counter.snapshot();
@@ -645,6 +651,8 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
         ("qps".into(), qps),
         ("recall_exact".into(), rec_exact),
         ("recall_flat".into(), rec_flat),
+        ("cold_ms".into(), cold_ms),
+        ("hot_mib".into(), c.hot_bytes() as f64 / (1024.0 * 1024.0)),
         ("reads".into(), (r1 - r0) as f64 / total),
         ("kib".into(), (b1 - b0) as f64 / total / 1024.0),
     ];
@@ -663,6 +671,9 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
     println!("  p50 {p50:.3} ms{}", d("p50_ms", p50));
     println!("  p99 {p99:.3} ms{}", d("p99_ms", p99));
     println!("  media {mean_ms:.3} ms → {qps:.0} consultas/s por hilo{}", d("qps", qps));
+    println!("  primera pasada, en frío: media {cold_ms:.3} ms{}", d("cold_ms", cold_ms));
+    let hot_mib = c.hot_bytes() as f64 / (1024.0 * 1024.0);
+    println!("  índice en RAM tras las consultas: {hot_mib:.1} MiB{}", d("hot_mib", hot_mib));
     println!("  recall@{K} exacto {rec_exact:.4}{}", d("recall_exact", rec_exact));
     println!("  recall@{K} frente a plana {rec_flat:.4}{}  (plana frente a exacto {flat_exact:.4})", d("recall_flat", rec_flat));
     println!(

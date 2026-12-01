@@ -337,3 +337,59 @@ fn train_is_atomic_under_injected_faults() {
     }
     assert!(saw_flat && saw_ivf);
 }
+
+/// Resultados con el índice en RAM ya lleno y recién vaciado: tienen que
+/// coincidir siempre, porque lo vaciado se recarga del árbol.
+fn warm_equals_cold(c: &Collection, qs: &[Vec<f32>], nprobe: Option<u32>) {
+    let warm: Vec<Vec<u64>> = qs.iter().map(|q| ids(c, q, &opts(10, nprobe))).collect();
+    c.drop_hot();
+    assert_eq!(c.hot_bytes(), 0);
+    let cold: Vec<Vec<u64>> = qs.iter().map(|q| ids(c, q, &opts(10, nprobe))).collect();
+    assert_eq!(warm, cold, "nprobe {nprobe:?}");
+}
+
+/// El índice en RAM (`collection/hot.rs`) sigue a cada commit: lo que se
+/// inserta aparece, lo que se borra desaparece y reentrenar no deja listas
+/// ni centroides viejos, tanto plano como con IVF.
+#[test]
+fn the_ram_index_follows_every_commit() {
+    let dim = 64;
+    let mut cl = lowrank(dim);
+    let data: Vec<Vec<f32>> = (0..3000).map(|_| cl.point()).collect();
+    let qs: Vec<Vec<f32>> = (0..20).map(|_| cl.point()).collect();
+    let c = collection(dim, Metric::Cosine);
+    fill(&c, &data[..1000], 250);
+
+    // Plano: la búsqueda llena el tramo entero.
+    assert_eq!(c.hot_bytes(), 0);
+    warm_equals_cold(&c, &qs, None);
+    assert!(c.hot_bytes() > 0);
+    let chunk = [Chunk { embedding: &data[2000], text: "", span: (0, 0) }];
+    let id = c.insert(&src("plano"), &chunk).unwrap()[0];
+    assert_eq!(ids(&c, &data[2000], &opts(1, None)), vec![id], "insertado tras llenar, plano");
+    assert!(c.delete(id).unwrap());
+    assert!(!ids(&c, &data[2000], &opts(10, None)).contains(&id), "borrado, plano");
+
+    // IVF: centroides y listas.
+    let nlist = c.train(&TrainOpts::default()).unwrap().nlist;
+    for nprobe in [None, Some(nlist)] {
+        warm_equals_cold(&c, &qs, nprobe);
+    }
+    let chunks: Vec<Chunk<'_>> = data[1000..1100].iter().map(|v| Chunk { embedding: v, text: "", span: (0, 0) }).collect();
+    let new_ids = c.insert(&src("ivf"), &chunks).unwrap();
+    for (v, id) in data[1000..1100].iter().zip(&new_ids).step_by(10) {
+        assert_eq!(ids(&c, v, &opts(1, Some(nlist)))[0], *id, "insertado tras llenar, IVF");
+    }
+    assert!(c.delete(new_ids[0]).unwrap());
+    assert!(!ids(&c, &data[1000], &opts(10, Some(nlist))).contains(&new_ids[0]), "borrado, IVF");
+
+    // Reentrenar con otro número de listas: nada de lo anterior sirve.
+    fill(&c, &data[1100..3000], 500);
+    ids(&c, &qs[0], &opts(10, Some(nlist)));
+    let nlist = c.train(&TrainOpts { nlist: Some(20), ..TrainOpts::default() }).unwrap().nlist;
+    assert_eq!(nlist, 20);
+    for nprobe in [None, Some(nlist)] {
+        warm_equals_cold(&c, &qs, nprobe);
+    }
+    assert!(c.check().unwrap());
+}
