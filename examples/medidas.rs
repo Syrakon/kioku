@@ -538,14 +538,14 @@ fn build_fixture(path: &Path, dim: usize, n: usize, queries: &[Vec<f32>]) -> R<T
 
 /// Abre la base guardada para `(dim, n)`, o la construye si falta, está a
 /// medias, no se puede abrir o se pidió `--rebuild`.
-fn fixture(dim: usize, n: usize, queries: &[Vec<f32>], rebuild: bool) -> R<(Arc<Counting>, Collection, Truth)> {
+fn fixture(dim: usize, n: usize, queries: &[Vec<f32>], rebuild: bool, read: Options) -> R<(Arc<Counting>, Collection, Truth)> {
     let dir = fixtures_dir();
     std::fs::create_dir_all(&dir)?;
     let base = dir.join(format!("{dim}-{n}.kioku"));
     let truth_path = dir.join(format!("{dim}-{n}.truth"));
     if !rebuild && let Some(truth) = Truth::load(&truth_path, dim, n)? {
         let counter = Arc::new(Counting::new(FileStorage::open(&base)?));
-        match Collection::open_with(Box::new(counter.clone()), engine(dim)) {
+        match Collection::open_with(Box::new(counter.clone()), read) {
             Ok(c) if c.list_sizes()?.len() > 1 => return Ok((counter, c, truth)),
             Ok(_) => println!("  {base:?} no está entrenada: se rehace"),
             Err(e) => println!("  {base:?} no se abre ({e:?}): se rehace"),
@@ -557,7 +557,7 @@ fn fixture(dim: usize, n: usize, queries: &[Vec<f32>], rebuild: bool) -> R<(Arc<
     let truth = build_fixture(&base, dim, n, queries)?;
     truth.save(&truth_path, dim, n)?;
     let counter = Arc::new(Counting::new(FileStorage::open(&base)?));
-    let c = Collection::open_with(Box::new(counter.clone()), engine(dim))?;
+    let c = Collection::open_with(Box::new(counter.clone()), read)?;
     Ok((counter, c, truth))
 }
 
@@ -593,7 +593,11 @@ fn delta(prev: Option<&Run>, key: &str, now: f64) -> String {
 
 fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
     let queries = queries_for(dim);
-    let (counter, c, truth) = fixture(dim, n, &queries, rebuild)?;
+    let mut read = engine(dim);
+    if let Some(pages) = env_usize("KIOKU_CACHE_PAGES")? {
+        read.cache_pages = pages;
+    }
+    let (counter, c, truth) = fixture(dim, n, &queries, rebuild, read)?;
     let nlist = c.list_sizes()?.len() as u32;
     let nprobe = match env_usize("KIOKU_NPROBE")? {
         Some(p) => u32::try_from(p).map_err(|_| Fail::Msg(format!("KIOKU_NPROBE fuera de rango: {p}")))?,
@@ -647,12 +651,13 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
     // Con y sin `profile` por separado: las marcas cambian las latencias y
     // la comparación entre una y otra no diría nada del código.
     let suffix = if cfg!(feature = "profile") { "-profile" } else { "" };
-    let last_path = fixtures_dir().join(format!("{dim}-{n}-np{nprobe}{suffix}.last"));
+    let last_path = fixtures_dir().join(format!("{dim}-{n}-np{nprobe}-c{}{suffix}.last", read.cache_pages));
     let prev = load_run(&last_path);
     let d = |key: &str, v: f64| delta(prev.as_ref(), key, v);
 
     println!(
-        "D={dim} N={n} nlist {nlist} nprobe {nprobe}: {} consultas ({passes} pasadas × {QUERIES})",
+        "D={dim} N={n} nlist {nlist} nprobe {nprobe} caché {} páginas: {} consultas ({passes} pasadas × {QUERIES})",
+        read.cache_pages,
         times.len()
     );
     println!("  p50 {p50:.3} ms{}", d("p50_ms", p50));

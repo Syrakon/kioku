@@ -133,10 +133,9 @@ impl Collection {
         for seg in &segments {
             let q = seg.query.as_ref().unwrap_or(q);
             let add = seg.add;
-            let mut cur = r.scan(NS_CODES, &seg.from, &seg.to)?;
-            while let Some((key, val)) = cur.next()? {
-                let (_, id) = parse_code_key(&key)?;
-                let code = Code::parse(&val, dim)?;
+            r.scan(NS_CODES, &seg.from, &seg.to)?.for_each(|key, val| {
+                let (_, id) = parse_code_key(key)?;
+                let code = Code::parse(val, dim)?;
                 clk.lap(Phase::Cursor);
                 codes += 1;
                 let est = if l2 { -q.estimate_l2(&code) } else { q.estimate(&code) + add };
@@ -150,8 +149,9 @@ impl Collection {
                     cands.push(Candidate { id, est, bound: 0.0 });
                 }
                 clk.lap(Phase::Estimate);
-            }
-            // El último `next`, el que devuelve `None`.
+                Ok(())
+            })?;
+            // El paso a la hoja siguiente y el final del rango.
             clk.lap(Phase::Cursor);
         }
         profile::count(Count::Codes, codes);

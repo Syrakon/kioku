@@ -2474,6 +2474,96 @@ impl<'a, S: PageSource> Cursor<'a, S> {
             return Ok(Some((key[strip.min(key.len())..].to_vec(), value)));
         }
     }
+
+    /// Recorre lo que queda del rango llamando a `f(clave, valor)` por cada
+    /// entrada, en orden, con la clave y el valor prestados.
+    ///
+    /// Hace lo mismo que un bucle sobre [`next`](Self::next), pero pide cada
+    /// hoja al `PageSource` una vez y no una por entrada, y no asigna memoria
+    /// por entrada: la clave se recompone en un búfer que se reutiliza, y un
+    /// valor en línea se presta directamente desde la página. Es el camino
+    /// de la búsqueda vectorial, que recorre miles de códigos por consulta:
+    /// con `next`, el coste fijo de cada llamada —dos cerrojos y un `Arc` en
+    /// `Pager::read` más tres `Vec` nuevos— pesaba más que el código mismo.
+    ///
+    /// Los errores del cursor lo envenenan igual que en `next`. Un `Err` de
+    /// `f` para el recorrido y se devuelve tal cual, sin envenenar: el cursor
+    /// queda justo después de la entrada que lo devolvió, y otra llamada a
+    /// `next` o `for_each` sigue desde ahí.
+    pub fn for_each<F>(&mut self, mut f: F) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<()>,
+    {
+        if let Some(e) = self.poison {
+            return Err(e);
+        }
+        let mut stopped = None;
+        let result = self.for_each_uncommitted(&mut f, &mut stopped);
+        if let Err(e) = result {
+            self.poison = Some(e);
+            return Err(e);
+        }
+        match stopped {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Cuerpo de `for_each`. Los errores propios salen por el `Result`; el
+    /// de `f`, por `stopped`, para que `for_each` envenene solo con los
+    /// primeros.
+    fn for_each_uncommitted<F>(&mut self, f: &mut F, stopped: &mut Option<Error>) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<()>,
+    {
+        let strip = self.strip_len();
+        let mut key = Vec::new();
+        loop {
+            if self.done {
+                return Ok(());
+            }
+            let Some(&(leaf, start)) = self.stack.last() else {
+                self.done = true;
+                return Ok(());
+            };
+            // Mismo presupuesto que una llamada a `next`: la hoja y el
+            // camino hasta la siguiente.
+            let mut work = 0u32;
+            Self::charge(&mut work, leaf)?;
+            let valid = self.src.read_page(leaf)?;
+            let page = valid.page();
+            let prefix = page.prefix();
+            for idx in start..page.n_slots() {
+                key.clear();
+                key.extend_from_slice(prefix);
+                key.extend_from_slice(page.suffix(idx));
+                // Comparación sobre la clave completa, como en `next`.
+                if key.as_slice() >= self.end.as_slice() {
+                    self.done = true;
+                    return Ok(());
+                }
+                if let Some((_, i)) = self.stack.last_mut() {
+                    *i = idx + 1;
+                }
+                let overflow;
+                let value: &[u8] = match page.leaf_value(idx) {
+                    LeafValue::Inline(v) => v,
+                    LeafValue::Overflow { len, first } => {
+                        overflow = read_overflow(self.src, len, first)?;
+                        &overflow
+                    }
+                };
+                if let Err(e) = f(&key[strip.min(key.len())..], value) {
+                    *stopped = Some(e);
+                    return Ok(());
+                }
+            }
+            if !self.advance_to_next_leaf(&mut work)? {
+                self.done = true;
+                return Ok(());
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -5135,6 +5225,86 @@ mod cursor_tests {
         assert_eq!(found.get(b"zzz".as_slice()).unwrap().as_slice(), b"y");
     }
 
+    type Pairs = alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>;
+
+    fn via_next<S: PageSource>(c: &mut Cursor<'_, S>) -> Pairs {
+        let mut out = Pairs::new();
+        while let Some(kv) = c.next().unwrap() {
+            out.push(kv);
+        }
+        out
+    }
+
+    fn via_for_each<S: PageSource>(c: &mut Cursor<'_, S>) -> Pairs {
+        let mut out = Pairs::new();
+        c.for_each(|k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// `for_each` devuelve exactamente lo mismo que `next`, en el mismo
+    /// orden: recorrido completo de muchas hojas, rangos internos con
+    /// límites a mitad de hoja, rango vacío y aislamiento de espacio.
+    #[test]
+    fn for_each_yields_exactly_what_next_yields() {
+        let db = seeded();
+        let r = db.begin_read();
+        let ranges: [(&[u8], &[u8]); 5] = [
+            (b"", b"\xff\xff\xff\xff\xff\xff"),
+            (b"000100", b"000110"),
+            (b"000037", b"000777"),
+            (b"000500", b"000500"),
+            (b"000999", b"\xff"),
+        ];
+        for (from, to) in ranges {
+            let a = via_next(&mut r.scan(0x01, from, to).unwrap());
+            let b = via_for_each(&mut r.scan(0x01, from, to).unwrap());
+            assert_eq!(a, b, "rango {from:?}..{to:?}");
+        }
+        assert_eq!(via_for_each(&mut r.scan(0x01, b"", b"\xff").unwrap()).len(), 1000);
+    }
+
+    /// Un valor en overflow llega entero a `f`, igual que con `next`.
+    #[test]
+    fn for_each_returns_a_value_stored_via_overflow() {
+        let db = Db::create(Box::new(MemStorage::new()), Options::default()).unwrap();
+        let mut tx = db.begin_write().unwrap();
+        let big: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        tx.put(0x01, b"grande", &big).unwrap();
+        tx.put(0x01, b"pequeno", b"x").unwrap();
+        tx.commit().unwrap();
+
+        let r = db.begin_read();
+        let got = via_for_each(&mut r.scan(0x01, b"", b"\xff").unwrap());
+        assert_eq!(got, alloc::vec![(b"grande".to_vec(), big), (b"pequeno".to_vec(), b"x".to_vec())]);
+    }
+
+    /// Un `Err` de `f` para el recorrido, se devuelve tal cual y no
+    /// envenena: el cursor sigue justo después de esa entrada, tanto con
+    /// `next` como con otro `for_each`.
+    #[test]
+    fn an_error_from_the_closure_stops_without_poisoning() {
+        let db = seeded();
+        let r = db.begin_read();
+        let mut c = r.scan(0x01, b"", b"\xff").unwrap();
+        let mut seen = 0u32;
+        let stop = Error::BadFormat;
+        let got = c.for_each(|_, _| {
+            seen += 1;
+            if seen == 300 { Err(stop) } else { Ok(()) }
+        });
+        assert_eq!(got, Err(stop));
+        assert_eq!(seen, 300);
+        assert_eq!(c.next().unwrap(), Some((b"000300".to_vec(), 300u32.to_le_bytes().to_vec())));
+        let rest = via_for_each(&mut c);
+        assert_eq!(rest.len(), 1000 - 301);
+        assert_eq!(rest[0].0, b"000301");
+        assert_eq!(c.next().unwrap(), None);
+    }
+
     /// Construye a mano dos páginas internas que se apuntan la una a la
     /// otra, alcanzables SOLO desde un hermano (no desde el camino inicial
     /// que valida `seek_from`), para forzar el paso por el bucle interior de
@@ -5320,6 +5490,47 @@ mod cursor_tests {
             Err(e3) => assert_eq!(e3, err),
             Ok(v) => panic!("el cursor envenenado devolvió un valor en la tercera llamada: {v:?}"),
         }
+    }
+
+    /// El mismo fallo transitorio, a mitad de un `for_each`: devuelve el
+    /// error después de entregar la entrada de `l1`, y el cursor queda
+    /// envenenado para `for_each` y para `next`. Lecturas: `root` (1) y
+    /// `l1` (2) en `new_raw`, `l1` (3) en `for_each`, y `root` (4) al buscar
+    /// la hoja siguiente, que es la que falla.
+    #[test]
+    fn a_transient_read_error_poisons_the_cursor_in_for_each() {
+        let db = Db::create(Box::new(MemStorage::new()), Options::default()).unwrap();
+        let mut tx = db.begin_write().unwrap();
+        let l1 = tx.alloc().unwrap();
+        let l2 = tx.alloc().unwrap();
+        let root = tx.alloc().unwrap();
+        let leaf1 =
+            PageBuilder::new(512, PageType::Leaf).build(&[(b"aa".as_slice(), CellPayload::Value(b"1"))]).unwrap();
+        let leaf2 =
+            PageBuilder::new(512, PageType::Leaf).build(&[(b"zz".as_slice(), CellPayload::Value(b"2"))]).unwrap();
+        let mut rb = PageBuilder::new(512, PageType::Internal);
+        rb.set_extra(l2);
+        let rt = rb.build(&[(b"b".as_slice(), CellPayload::Child(l1))]).unwrap();
+        tx.write_page(l1, &leaf1).unwrap();
+        tx.write_page(l2, &leaf2).unwrap();
+        tx.write_page(root, &rt).unwrap();
+        tx.set_root(root);
+        tx.commit().unwrap();
+
+        let r = db.begin_read();
+        let flaky = FlakySource { inner: &r, calls: core::cell::Cell::new(0), fail_at: 4 };
+        let mut c = Cursor::new_raw(&flaky, r.root(), b"", b"\xff").unwrap();
+        let mut seen = Pairs::new();
+        let err = c
+            .for_each(|k, v| {
+                seen.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })
+            .expect_err("se esperaba Err por el fallo inyectado");
+        assert!(matches!(err, crate::Error::Io(_)), "se esperaba Io, se obtuvo {err:?}");
+        assert_eq!(seen, alloc::vec![(b"aa".to_vec(), b"1".to_vec())]);
+        assert_eq!(c.for_each(|_, _| Ok(())), Err(err));
+        assert_eq!(c.next(), Err(err));
     }
 
     /// Hallazgo 2: `k` páginas internas con `child(0) == extra`, cada una
