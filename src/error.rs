@@ -2,7 +2,11 @@ use crate::PageNo;
 
 /// Todos los errores del motor. `Copy` a propósito: nada de `String` ni de
 /// `Box<dyn Error>`, que en IoT cuestan memoria y tamaño de binario.
+///
+/// `#[non_exhaustive]`: añadir una variante no rompe a quien use la librería.
+/// Fuera del crate, un `match` sobre `Error` necesita un brazo `_`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Io(IoError),
     /// Una página no valida su suma de comprobación o su estructura interna.

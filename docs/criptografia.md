@@ -92,7 +92,7 @@ Solo dos cambios de diseño, y ninguno existe hoy:
 
 Hasta ahora la meta guardaba la clave de datos envuelta en 60 bytes fijos sin
 decir con qué esquema. Cambiar de esquema habría obligado a deducirlo de otros
-datos o a romper el formato a ciegas. Desde la versión posterior a 0.5.1, el byte 32 de cada ranura de
+datos o a romper el formato a ciegas. Desde la 0.6.0, el byte 32 de cada ranura de
 meta identifica el esquema (`meta::KEY_WRAP_OFF`):
 
 | Valor | Esquema |
