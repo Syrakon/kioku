@@ -10,9 +10,11 @@ con claves de 256 bits**. Esa familia no la rompe ningún algoritmo cuántico
 conocido: el mejor ataque genérico (Grover) deja una clave de 256 bits con unos
 128 bits de seguridad efectiva, que sigue siendo el nivel que se exige hoy. Los
 algoritmos que un ordenador cuántico sí rompe (RSA, curvas elípticas: Shor) no
-aparecen en ninguna parte del motor. **inro no necesita cambios para resistir
-ataques cuánticos.** Lo que sí se ha preparado es el formato, para poder añadir
-otro esquema de envoltorio de clave sin romper nada (sección 4).
+aparecen en el motor por defecto. **inro no necesita cambios para resistir
+ataques cuánticos.** El formato está preparado para otros esquemas de
+envoltorio de clave (sección 4), y la feature `pq` añade uno: la clave de datos
+envuelta para claves públicas con X-Wing (X25519 + ML-KEM-768), híbrido y
+post-cuántico desde el principio (sección 4.3).
 
 ---
 
@@ -23,13 +25,17 @@ otro esquema de envoltorio de clave sin romper nada (sección 4).
 | Cifrado de página (por defecto) | XChaCha20-Poly1305 | 256 bits (clave de datos) | `crypto::seal`/`open` | Resiste (Grover: ~128 bits) |
 | Cifrado de página (`--features aes`) | AES-256-GCM-SIV (RFC 8452) | 256 bits (clave de datos) | `crypto::seal`/`open` | Resiste (Grover: ~128 bits) |
 | Envoltorio de la clave de datos | ChaCha20-Poly1305, nonce de 12 B | 256 bits (clave maestra) | `crypto::wrap_key`/`unwrap_key` | Resiste |
+| Envoltorio a claves públicas (`--features pq`) | X-Wing: X25519 + ML-KEM-768, combinados con SHA3-256 | Pública de 1216 B, privada de 32 B | `pq::seal_blob`/`open_blob` | Resiste mientras ML-KEM-768 resista (sección 4.3) |
+| Envoltorio de la clave de datos bajo el secreto X-Wing (`--features pq`) | ChaCha20-Poly1305, nonce de 12 B | 256 bits (secreto compartido) | `crypto::wrap_key_with_ad` | Resiste |
 | Sellado de la meta (MAC) | El algoritmo de página, texto plano vacío | 256 bits (clave de datos) | `crypto::seal_meta`/`verify_meta` | Resiste |
 | Clave de datos y prefijos de nonce | `/dev/urandom` bajo `std`; el llamante bajo `no_std` | — | `crypto::read_random` | No aplica |
 | Detección de escrituras desgarradas | CRC-32 IEEE | — | `crc32.rs` | No es criptografía: no protege frente a nadie |
 
-Implementaciones: `chacha20poly1305` 0.10.1 y `aes-gcm-siv` 0.11.1, ambas de
-RustCrypto, en Rust puro y solo tras feature. inro no tiene ninguna primitiva
-de clave pública, ni de intercambio de claves, ni de firma.
+Implementaciones: `chacha20poly1305` 0.10.1, `aes-gcm-siv` 0.11.1 y `x-wing`
+0.1.1 (con `ml-kem` 0.3 y `x25519-dalek` 3), todas de RustCrypto o dalek, en
+Rust puro y solo tras feature. Sin `pq`, inro no tiene ninguna primitiva de
+clave pública, ni de intercambio de claves, ni de firma. Con `pq` tiene un KEM
+(X-Wing) y ninguna firma.
 
 **La longitud de clave la impone el tipo, no una comprobación.** Tanto la
 clave maestra como la de datos son `[u8; 32]` (`crypto::Encryption::key`,
@@ -74,13 +80,13 @@ está fuera de inro (sección 5).
 
 ## 3. Qué dejaría vulnerable a inro
 
-Solo dos cambios de diseño, y ninguno existe hoy:
+Solo dos cambios de diseño:
 
 1. **Envolver la clave de datos con una clave pública** (para varios
-   destinatarios, custodia de claves, o un nodo que escribe y no puede leer).
-   Con X25519 o RSA, ese envoltorio sí sería el objetivo de «guardar ahora,
-   descifrar después». Si se añade, tiene que ser post-cuántico desde el
-   principio (sección 4.2).
+   destinatarios o custodia de claves). Con X25519 o RSA solos, ese envoltorio
+   sí sería el objetivo de «guardar ahora, descifrar después». Existe desde la
+   feature `pq`, y por eso es híbrido y post-cuántico desde el principio
+   (sección 4.3).
 2. **Firmar páginas o metas** con una firma de clave pública. Hoy la
    autenticidad la dan tags simétricos, que no tienen ese problema.
 
@@ -97,7 +103,8 @@ meta identifica el esquema (`meta::KEY_WRAP_OFF`):
 
 | Valor | Esquema |
 |---|---|
-| `0` | ChaCha20-Poly1305 bajo la clave maestra simétrica de 256 bits (`meta::KEY_WRAP_SYMMETRIC`). El único que existe |
+| `0` | ChaCha20-Poly1305 bajo la clave maestra simétrica de 256 bits (`meta::KEY_WRAP_SYMMETRIC`) |
+| `1` | X-Wing a una o varias claves públicas (`meta::KEY_WRAP_RECIPIENTS`, feature `pq`). Solo en bases con `FORMAT_MAJOR_RECIPIENTS` = 4 (sección 4.3) |
 | cualquier otro | Desconocido → `Error::UnsupportedKeyWrap { scheme }` |
 
 Propiedades:
@@ -114,10 +121,11 @@ Propiedades:
   diagnóstico equivocado para un fichero sano escrito por una versión más
   nueva.
 
-### 4.2 Requisitos para añadir un segundo esquema
+### 4.2 Requisitos para añadir un esquema
 
 Quien añada un esquema (por ejemplo, envoltorio a clave pública post-cuántica)
-tiene que cumplir esto. No es opcional: cada punto cierra un fallo concreto.
+tiene que cumplir esto. No es opcional: cada punto cierra un fallo concreto. La
+sección 4.3 explica cómo los cumple el esquema `1`.
 
 1. **Subir `FORMAT_MAJOR`.** Los lectores de 0.5.1 y anteriores no miran el
    byte 32: intentarían desenvolver con ChaCha20-Poly1305 y dirían «clave
@@ -142,6 +150,92 @@ tiene que cumplir esto. No es opcional: cada punto cierra un fallo concreto.
    dependencia, igual que hoy `encryption` y `aes`. Antes de elegir crate,
    verificar que funciona en `no_std`, que no tiene `unsafe` sin justificar y
    que sigue FIPS 203 final, no un borrador anterior.
+
+### 4.3 El esquema `1`: X-Wing a claves públicas (feature `pq`)
+
+**Para qué sirve.** La base se crea con las claves públicas de sus
+destinatarios (`Db::create_for_recipients`) y se abre con la privada de
+cualquiera de ellos (`Db::open_with_decapsulator`). Quien crea no necesita
+ningún secreto. Quien abre no tiene por qué tener la privada en el proceso: el
+trait `pq::Decapsulator` recibe el texto cifrado y devuelve el secreto
+compartido, así que la privada puede vivir en un HSM o en un servicio de
+custodia. Con varios destinatarios, lo recomendable es al menos dos: el
+operativo y uno de recuperación guardado fuera de línea.
+
+**Cómo funciona.** Al crear se genera una clave de datos aleatoria, igual que
+en el esquema `0`. Para cada destinatario:
+
+1. Se encapsula con X-Wing contra su clave pública, con 64 bytes de
+   `/dev/urandom` (`EncapsulationKey::encapsulate_deterministic`). Sale un
+   texto cifrado de 1120 bytes y un secreto compartido de 32.
+2. La clave de datos se envuelve con ChaCha20-Poly1305 bajo ese secreto, con
+   datos asociados `"inro/key-wrap/x-wing" || 1 || db_id`.
+
+Al abrir se prueban las entradas en orden. ML-KEM rechaza de forma implícita un
+texto cifrado que no es para esa clave (da un secreto aleatorio), así que una
+entrada ajena falla al desenvolver y se pasa a la siguiente. Si ninguna abre,
+`Error::Decrypt { page: 0 }`, como con una maestra equivocada. Después se
+comprueba el tag de la meta con la clave de datos, exactamente igual que en el
+esquema `0`.
+
+**Cómo cumple la sección 4.2.**
+
+1. **Versión.** Las bases con este esquema se escriben con
+   `FORMAT_MAJOR_RECIPIENTS` = 4; las simétricas siguen en 3 y las leen igual la
+   0.5 y la 0.6. Un binario anterior dice `VersionTooNew` sobre una base 4.
+   `Meta::load_verified` exige que esquema y versión de la meta (autenticada)
+   coincidan en los dos sentidos.
+2. **Híbrido.** X-Wing combina los secretos de X25519 y ML-KEM-768 con
+   SHA3-256 (borrador `draft-connolly-cfrg-xwing-kem`; la implementación sigue
+   el 06 y del 06 al 11 no cambia ningún byte).
+3. **Fuera de la meta.** Los envoltorios (`1 + 1180 × n` bytes) van en páginas
+   crudas a partir de la 3, saltando la posición definitiva de la meta B. La
+   meta guarda en 40..52 la primera página, la longitud y un CRC32
+   (`meta::RecipientsRef`). Una base simétrica no crece ni un byte: sigue en
+   1536 bytes con páginas de 512.
+4. **Esquema en los datos asociados.** Sí, junto con el `db_id`: un envoltorio
+   trasplantado de otra base no abre.
+5. **Feature y `unsafe`.** Todo tras `pq` (que activa `encryption` y `std`).
+   `x-wing`, `ml-kem`, `sha3`, `kem` y `module-lattice` prohíben `unsafe`. Lo
+   llevan las piezas de bajo nivel que comparten casi todos los crates de
+   RustCrypto: `curve25519-dalek` (backends SIMD), `keccak`, `hybrid-array`,
+   `cmov` (selección en tiempo constante) y `cpufeatures`. Es el mismo caso que
+   `chacha20`, que ya usaba `unsafe` en sus backends SIMD con la feature
+   `encryption`. inro sigue sin `unsafe` propio.
+
+**Tamaño.** 1181 bytes con un destinatario, 2361 con dos, 3541 con tres.
+Con páginas de 512 B, una base nueva con dos destinatarios ocupa 4 KB en vez
+de 1,5 KB. El tope es `pq::MAX_RECIPIENTS` = 16.
+
+**Integridad de las páginas de envoltorios.** El CRC32 de la meta solo
+distingue un medio dañado (`Corrupt { kind: Checksum }` en la página 3) de una
+clave equivocada. La autenticidad viene de dos sitios: el AEAD de cada
+envoltorio y el tag de la meta, que cubre la referencia y el CRC. Cambiar un
+envoltorio y arreglar el CRC acaba en `MetaAuth`.
+
+**Lo que este esquema NO garantiza: quién creó la base.** Con el esquema `0`,
+solo quien tiene la maestra puede fabricar un fichero que abra. Con claves
+públicas, cualquiera que tenga la pública de un destinatario puede crear una
+base entera, con su propia clave de datos, que la privada abre sin quejarse.
+Si quien abre necesita saber quién escribió la base, hace falta firmarla
+(ML-DSA, por ejemplo), y eso queda fuera de este esquema.
+
+**Riesgos que se aceptan.**
+
+- `ml-kem` no tiene auditoría independiente (lo dice su README). El diseño
+  híbrido es la mitigación: un fallo en ML-KEM deja X25519, que resiste a un
+  atacante clásico.
+- X-Wing sigue siendo un borrador individual del IETF, no un RFC. Si el RFC
+  final cambiara algún byte, haría falta un esquema `2`, no reescribir el `1`.
+- Las claves privadas no tienen el mismo tratamiento en todas partes:
+  `pq::SecretKey` borra la semilla al soltarse (`zeroize` de `x-wing`), pero la
+  clave de datos y los secretos intermedios no se borran, igual que en el
+  esquema `0`.
+
+**Fuera de esta versión.** Cambiar los destinatarios de una base existente y
+convertir una base simétrica a este esquema. Los dos exigen reescribir los
+envoltorios de una base viva y tienen su propio análisis de cortes de
+corriente.
 
 ---
 
@@ -168,5 +262,5 @@ superficie cuántica real del sistema**, y no se arregla dentro del motor:
 |---|---|---|
 | 0 | Este documento: inventario, modelo de amenaza y requisitos | Hecho |
 | 1 | Byte `key_wrap` en la meta, rechazo explícito de esquemas desconocidos | Hecho |
-| 2 | Esquema híbrido X25519 + ML-KEM-768 tras feature, según la sección 4.2 | Solo si aparece un caso que necesite clave pública |
+| 2 | Esquema híbrido X25519 + ML-KEM-768 tras feature, según la sección 4.2 | Hecho: feature `pq`, sección 4.3. Pendiente: cambiar destinatarios y convertir bases simétricas |
 | 3 | Transporte de la clave maestra y replicación con TLS híbrido | Fuera del motor: responsabilidad de quien integra inro |

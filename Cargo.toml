@@ -91,6 +91,16 @@ unsafe_code = "forbid"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
 aes-gcm-siv = { version = "0.11", default-features = false, features = ["alloc", "aes"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+# `x-wing` (feature `pq`): envoltorio híbrido X25519 + ML-KEM-768 de la
+# clave de datos a claves públicas (ver `docs/criptografia.md` §4.3). Es el
+# de RustCrypto, que implementa el borrador 06 del IETF; del 06 al 11 no
+# cambia ni un byte de clave, texto cifrado ni secreto compartido. Prohíbe
+# `unsafe` en su propio código (`unsafe_code = "deny"`). Sin features por
+# defecto: `hazmat` expone `encapsulate_deterministic`, que deja sortear la
+# aleatoriedad de `/dev/urandom` como el resto del crate en vez de arrastrar
+# `getrandom` (ver `crypto::read_random`); `zeroize` borra las claves
+# secretas de X-Wing al soltarlas.
+x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "zeroize"], optional = true }
 
 # Solo para pruebas (tarea 19): las dependencias de desarrollo no cuentan
 # contra la regla de cero dependencias de runtime — no viajan al binario del
@@ -105,6 +115,11 @@ default = ["std", "audit", "rollup"]
 std = []
 encryption = ["dep:chacha20poly1305"]
 aes = ["encryption", "dep:aes-gcm-siv"]
+# Envoltorio post-cuántico de la clave de datos a claves públicas X-Wing
+# (`Db::create_for_recipients`, `Db::open_with_decapsulator`). Necesita `std`
+# porque `Db` solo existe con `std` y la encapsulación sortea de
+# `/dev/urandom`. Sin esta feature no se enlaza nada de X-Wing.
+pq = ["encryption", "std", "dep:x-wing"]
 # Comparativa de la tarea 21 contra SQLite (`tests/size.rs`,
 # `compare_against_sqlite_on_the_same_workload`). Ver el comentario de
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en

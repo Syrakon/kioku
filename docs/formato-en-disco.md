@@ -1,6 +1,9 @@
 # Formato en disco de `inro` — referencia
 
-**Versión de formato descrita: 3** (`header::FORMAT_MAJOR`).
+**Versiones de formato descritas: 3** (`header::FORMAT_MAJOR`) **y 4**
+(`header::FORMAT_MAJOR_RECIPIENTS`). La 4 es la 3 más el esquema de envoltorio
+a claves públicas (secciones 5.2.1 y 11); solo la escriben las bases creadas con
+`Db::create_for_recipients` (feature `pq`).
 **Derivado del código, no de la especificación de diseño.**
 
 Este documento describe byte a byte lo que `inro` escribe en un fichero. Está
@@ -100,7 +103,7 @@ Este orden importa y un lector independiente debe respetarlo:
 2. **CRC32, antes que cualquier otro campo.** Sin él, una geometría corrupta se
    interpretaría como válida y todo lo demás se leería con el tamaño de página
    equivocado.
-3. `format_major > 3` → demasiado nuevo, rechazar.
+3. `format_major > 4` → demasiado nuevo, rechazar.
 4. `format_major < 3` → demasiado viejo, rechazar (ver la sección 11).
 5. `log2(page_size)` fuera de 9..=15 → rechazar.
 
@@ -181,9 +184,9 @@ base cifrada: se escriben en claro (ver la sección 9).
 | 28 | 1 | u8 | `log2(page_size)` — copia de la geometría |
 | 29 | 1 | u8 | `flags` — copia de la geometría |
 | 30..32 | 2 | u16 | `format_major` — copia de la geometría |
-| 32 | 1 | u8 | `key_wrap` — esquema de envoltorio de la clave de datos (sección 5.2). Hoy solo `0` |
+| 32 | 1 | u8 | `key_wrap` — esquema de envoltorio de la clave de datos (sección 5.2): `0` simétrico, `1` destinatarios |
 | 33..40 | 7 | — | Reservado, a cero |
-| 40..100 | 60 | bytes | Clave de datos envuelta. Presente si y solo si `flags & 0x01` |
+| 40..100 | 60 | bytes | Según `key_wrap`: clave de datos envuelta (`0`, sección 5.2) o referencia a los envoltorios (`1`, sección 5.2.1). Presente si y solo si `flags & 0x01` |
 | 100..108 | 8 | — | Reservado, a cero. **Aquí vivía `write_counter` en los formatos 1 y 2** |
 | — | | | **`META_AUTH_END` = 108: fin de la región autenticada** |
 | 108..132 | 24 | bytes | Nonce del sellado. Cero en base sin cifrar |
@@ -246,12 +249,15 @@ el nonce extendido ni la resistencia a reutilización aportan nada. Mantenerlo
 fijo deja además el envoltorio independiente del algoritmo de página, que es lo
 que permite abrir el fichero y desenvolver la clave antes de saber nada más.
 
-**El esquema lo dice el byte 32 (`key_wrap`).** Hoy solo existe el `0`: lo
-descrito arriba, ChaCha20-Poly1305 bajo la clave maestra simétrica. El valor
-también es `0` en una base sin cifrar. Cualquier otro valor se rechaza con
-`UnsupportedKeyWrap` **sobre la ranura ganadora y antes de desenvolver nada**,
-sin caer a la otra ranura: una ranura que cuadra su CRC es entera, y el esquema
-es propiedad de la base, no de la ranura.
+**El esquema lo dice el byte 32 (`key_wrap`).** `0` es lo descrito arriba,
+ChaCha20-Poly1305 bajo la clave maestra simétrica; `1` son los envoltorios a
+claves públicas de la sección 5.2.1. El valor también es `0` en una base sin
+cifrar. Cualquier otro valor se rechaza con `UnsupportedKeyWrap` **sobre la
+ranura ganadora y antes de desenvolver nada**, sin caer a la otra ranura: una
+ranura que cuadra su CRC es entera, y el esquema es propiedad de la base, no de
+la ranura. Y esquema y versión van atados: `1` exige `format_major` = 4 en la
+meta y el bit `FLAG_ENCRYPTED`, y `format_major` = 4 exige `1`. Si no,
+`Corrupt { MetaMismatch }`, también sin caer a la otra ranura.
 
 El byte ocupa el primero del hueco reservado 32..40, que todo fichero del
 formato 3 ya tenía a cero, así que introducirlo **no cambia el formato**. Lo
@@ -264,6 +270,51 @@ ChaCha20-Poly1305 y diría «clave incorrecta» sobre un fichero sano. Ver
 región 40..100 es distinta de cero. En la práctica coincide (una base sin
 cifrar nunca escribe ahí), pero basarse en el flag es exacto: todo ceros
 también sería, en teoría, un envoltorio válido.
+
+### 5.2.1 Envoltorios a claves públicas (`key_wrap` = 1, formato 4)
+
+En una base creada con `Db::create_for_recipients` los bytes 40..100 de la meta
+no llevan la clave envuelta, sino dónde está:
+
+| Offset | Tam. | Tipo | Campo |
+|---|---|---|---|
+| 40..44 | 4 | u32 | `first_page` — primera página de envoltorios. Siempre 3 |
+| 44..48 | 4 | u32 | `blob_len` — bytes de envoltorios, entre 1181 y 18 881 |
+| 48..52 | 4 | u32 | `blob_crc` — CRC32 IEEE de esos bytes |
+| 52..100 | 48 | — | Reservado, a cero |
+
+Los 12 bytes están dentro de la región autenticada de la meta (0..108).
+
+**Dónde están los bytes.** En páginas crudas, sin cabecera de página, sin CRC
+de página y sin cifrar: hay que leerlas antes de tener la clave de datos. Son
+`ceil(blob_len / page_size)` páginas consecutivas a partir de `first_page`,
+**saltando la posición definitiva de la meta B** (`max(2, 4096 / page_size)`,
+la 8 con páginas de 512 B). La primera página lleva los bytes 0..page_size del
+bloque, la segunda los siguientes, y el final de la última va a cero. Se
+escriben una vez al crear, cuentan dentro de `n_pages` y nunca entran en la
+lista de libres.
+
+**Contenido del bloque:**
+
+| Offset | Tam. | Contenido |
+|---|---|---|
+| 0 | 1 | `n`, número de destinatarios, 1..=16 |
+| 1 + 1180·i .. +1120 | 1120 | Texto cifrado X-Wing del destinatario *i*: ML-KEM-768 (1088) ‖ X25519 (32) |
+| … +1120 .. +1180 | 60 | Clave de datos envuelta bajo el secreto compartido X-Wing, con la disposición de la sección 5.2 |
+
+`blob_len` tiene que ser exactamente `1 + 1180·n`.
+
+**Para desenvolver**, por cada entrada: desencapsular el texto cifrado con la
+clave privada X-Wing (semilla de 32 bytes, `draft-connolly-cfrg-xwing-kem`) y
+abrir los 60 bytes con ChaCha20-Poly1305 bajo el secreto compartido, con datos
+asociados `"inro/key-wrap/x-wing"` (20 bytes ASCII) ‖ `0x01` ‖ `db_id` (16
+bytes de la cabecera). La primera entrada que abre da la clave de datos; desde
+ahí todo sigue como en el formato 3, empezando por el tag de la meta. Ninguna
+entrada identifica a su destinatario: se prueban todas.
+
+**Orden de comprobación al abrir:** CRC de la ranura → esquema y versión →
+`first_page` = 3 y `blob_len` dentro de rango → CRC del bloque (`Corrupt {
+page: 3, Checksum }` si no cuadra) → entradas → tag de la meta.
 
 ### 5.3 Sellado de la meta (bytes 108..148) — formato 3
 
@@ -647,12 +698,13 @@ pero rechazarlas divergería del motor.
 
 | | |
 |---|---|
-| Versión que este binario **escribe** | 3 |
+| Versión que este binario **escribe** | 3; 4 en las bases con destinatarios |
+| Versión más nueva que **sabe leer** | 4 |
 | Versión más antigua que **sabe leer** | 3 |
 
-**No hay compatibilidad hacia atrás. Es deliberado.** Un fichero con
-`format_major` distinto de 3 se rechaza con un error de versión —«demasiado
-nuevo» o «demasiado viejo» — y no se intenta leer.
+**No hay compatibilidad hacia atrás antes del formato 3. Es deliberado.** Un
+fichero con `format_major` fuera de 3..=4 se rechaza con un error de versión
+—«demasiado nuevo» o «demasiado viejo» — y no se intenta leer.
 
 Qué cambió en cada versión:
 
@@ -669,6 +721,13 @@ Qué cambió en cada versión:
   CRC —lo leería de bytes que ahí son relleno a cero— así que un fichero viejo
   no se malinterpretaría; pero fallaría como «corrupto», que es el diagnóstico
   equivocado para un fichero sano de otra versión.
+- **Formato 3 → 4 (envoltorio a claves públicas, feature `pq`).** Nada cambia
+  en la disposición de páginas ni de la meta; cambian el valor de `key_wrap`
+  (`1`), el significado de los bytes 40..100 y aparecen las páginas de
+  envoltorios (sección 5.2.1). **Solo las bases con destinatarios son 4**: las
+  demás siguen siendo 3, y por eso la 0.5 y la 0.6 siguen leyéndolas. Sobre
+  una base 4, un binario anterior dice «demasiado nuevo» en vez de intentar
+  desenvolver con la maestra y decir «clave incorrecta».
 
 **Por qué no se conserva una vía de lectura del formato 2, y el motivo es de
 seguridad y no de comodidad.** Mantenerla habría significado conservar una
@@ -837,11 +896,13 @@ acumula:
 | `HEADER_MIRROR_OFFSET` | 64 | `header.rs` |
 | `MAGIC` | `"INRO\0DB\x01"` | `header.rs` |
 | `FORMAT_MAJOR` / `FORMAT_MIN_SUPPORTED` | 3 / 3 | `header.rs` |
+| `FORMAT_MAJOR_RECIPIENTS` / `FORMAT_MAJOR_MAX` | 4 / 4 | `header.rs` |
 | `MIN_PAGE_SIZE` / `MAX_PAGE_SIZE` | 512 / 32768 | `header.rs` |
 | `META_AUTH_END` | 108 | `meta.rs` |
 | `META_SIZE` | 152 | `meta.rs` |
 | `WRAPPED_KEY_LEN` | 60 (12+32+16) | `crypto.rs` |
-| `KEY_WRAP_OFF` / `KEY_WRAP_SYMMETRIC` | 32 / 0 | `meta.rs` |
+| `KEY_WRAP_OFF` / `KEY_WRAP_SYMMETRIC` / `KEY_WRAP_RECIPIENTS` | 32 / 0 / 1 | `meta.rs` |
+| `pq::ENTRY_LEN` / `pq::MAX_RECIPIENTS` | 1180 / 16 | `pq.rs` |
 | `STORED_NONCE_LEN` | 24 | `crypto.rs` |
 | `NONCE_PREFIX_LEN` | 16 | `crypto.rs` |
 | `AES_NONCE_LEN` / `AES_PREFIX_LEN` | 12 / 8 | `crypto.rs` |

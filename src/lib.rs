@@ -62,6 +62,11 @@ pub(crate) mod freelist;
 // `inro::WriteTxn` con los métodos que de verdad pertenecen al contrato.
 #[cfg(feature = "std")]
 pub(crate) mod tx;
+// Envoltorio post-cuántico de la clave de datos (feature `pq`). Público:
+// `PublicKey`, `SecretKey` y el trait `Decapsulator` son el API con el que se
+// crean y se abren las bases con destinatarios.
+#[cfg(feature = "pq")]
+pub mod pq;
 // `tree` es el árbol crudo: `put`/`delete`/`delete_range`/`get` aquí no
 // saben nada de índices ni de espacios de claves con significado — son las
 // funciones que `WriteTxn::put`/`delete`/`delete_range` envuelven

@@ -168,15 +168,24 @@ pub enum Error {
     /// `crypto::NonceStream::next`.
     NonceExhausted,
     /// La meta dice que la clave de datos va envuelta con un esquema que
-    /// este binario no conoce (`meta::KEY_WRAP_OFF`). Hoy solo existe el
-    /// simétrico (`meta::KEY_WRAP_SYMMETRIC`); cualquier otro valor viene de
-    /// una versión más nueva del motor —p. ej. un envoltorio post-cuántico a
-    /// clave pública— o de una ranura manipulada.
+    /// este binario no conoce (`meta::KEY_WRAP_OFF`). Existen el simétrico
+    /// (`meta::KEY_WRAP_SYMMETRIC`) y el de destinatarios
+    /// (`meta::KEY_WRAP_RECIPIENTS`); cualquier otro valor viene de una
+    /// versión más nueva del motor o de una ranura manipulada.
     ///
     /// Error propio y no `Decrypt`: con el esquema equivocado el
     /// desenvoltorio fallaría igual, pero diría "clave incorrecta" sobre un
     /// fichero que puede estar perfectamente sano.
+    ///
+    /// También es el error de abrir una base por la vía que no corresponde
+    /// a su esquema: `Db::open` sobre una base con destinatarios
+    /// (`scheme: 1`, ver `meta::KEY_WRAP_RECIPIENTS`) o
+    /// `Db::open_with_decapsulator` sobre una simétrica (`scheme: 0`). Y el
+    /// de abrir una base con destinatarios en un build sin la feature `pq`.
     UnsupportedKeyWrap { scheme: u8 },
+    /// Una clave pública X-Wing que no decodifica: la parte ML-KEM-768 no
+    /// pasa la comprobación de FIPS 203 (`pq::PublicKey::from_bytes`).
+    InvalidPublicKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

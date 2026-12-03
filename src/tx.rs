@@ -422,8 +422,135 @@ const MAX_RECOVERABLE_TAIL: u32 = 1 << 20;
 /// en el que `WriteTxn::relocate_meta_b` la traslada a su sitio definitivo.
 const INITIAL_META_B_PAGE: PageNo = 2;
 
+/// Firma del paso de `Db::create_inner` que genera la clave de datos, la
+/// envuelve y deja `meta.wrapped_key` (y, con destinatarios, `n_pages`)
+/// lista para guardarse.
+type InitKey<'a> = dyn Fn(&dyn Storage, &Geometry, &mut Meta) -> Result<Option<Encryption>> + 'a;
+
+/// Firma del paso de `Db::open_inner` que recupera la clave de datos de la
+/// meta ganadora.
+type OpenKey<'a> = dyn Fn(&dyn Storage, &Geometry, &Meta) -> Result<Option<Encryption>> + 'a;
+
+/// Primera página de los envoltorios de una base con destinatarios: la
+/// siguiente a la posición inicial de la meta B. Ver `recipient_pages`.
+#[cfg(feature = "pq")]
+const FIRST_RECIPIENTS_PAGE: PageNo = INITIAL_META_B_PAGE + 1;
+
+/// Las páginas que ocupan `blob_len` bytes de envoltorios a partir de
+/// `first_page`: consecutivas, saltando la posición definitiva de la meta B
+/// (`WriteTxn::final_meta_b_page`), que con páginas de 512 B es la 8 y cae
+/// dentro del bloque a partir de tres destinatarios. Si el bloque la cruza,
+/// `n_pages` ya la supera al crear y el primer commit reubica la meta B allí,
+/// como haría con cualquier base que crece más allá de 4 KB.
+///
+/// Se escriben una vez en `Db::create_for_recipients` y no se vuelven a
+/// tocar. Nunca entran en la lista de libres (nada las libera) y
+/// `Db::audit_pages` las cuenta como reservadas.
+#[cfg(feature = "pq")]
+fn recipient_pages(first_page: PageNo, blob_len: u32, page_size: u32) -> Vec<PageNo> {
+    let target = WriteTxn::final_meta_b_page(page_size);
+    let count = blob_len.div_ceil(page_size);
+    let mut pages = Vec::with_capacity(count as usize);
+    let mut p = first_page;
+    while pages.len() < count as usize {
+        if p != target {
+            pages.push(p);
+        }
+        p += 1;
+    }
+    pages
+}
+
+/// Lee y comprueba el bloque de envoltorios que referencia `r`. Bytes
+/// crudos, sin `Pager`: se leen antes de tener la clave de datos.
+#[cfg(feature = "pq")]
+fn read_recipients_blob(storage: &dyn Storage, g: &Geometry, r: &crate::meta::RecipientsRef) -> Result<Vec<u8>> {
+    if r.first_page != FIRST_RECIPIENTS_PAGE
+        || r.blob_len == 0
+        || r.blob_len as usize > crate::pq::MAX_BLOB_LEN
+    {
+        return Err(Error::Corrupt { page: r.first_page, kind: crate::CorruptKind::MetaMismatch });
+    }
+    let len = r.blob_len as usize;
+    let ps = g.page_size as usize;
+    let mut blob = alloc::vec![0u8; len];
+    for (i, p) in recipient_pages(r.first_page, r.blob_len, g.page_size).into_iter().enumerate() {
+        let chunk = &mut blob[i * ps..core::cmp::min(len, (i + 1) * ps)];
+        storage.read_at(p as u64 * g.page_size as u64, chunk)?;
+    }
+    if crate::crc32::checksum(&blob) != r.blob_crc {
+        return Err(Error::Corrupt { page: r.first_page, kind: crate::CorruptKind::Checksum });
+    }
+    Ok(blob)
+}
+
 impl Db {
     pub fn create(storage: Box<dyn Storage>, opts: Options) -> Result<Self> {
+        Self::create_inner(storage, opts, opts.encryption.is_some(), FORMAT_MAJOR, &|_, _, meta| {
+            Self::init_data_key(&opts, meta)
+        })
+    }
+
+    /// Crea una base cifrada cuya clave de datos va envuelta para
+    /// `recipients`, con X-Wing (X25519 + ML-KEM-768). Para abrirla hace falta
+    /// la clave privada de cualquiera de ellos (`open_with_decapsulator`).
+    ///
+    /// `algorithm` es el cifrado de las páginas, como en `Encryption`. Hay que
+    /// volver a darlo al abrir: el fichero no lo guarda, igual que en el
+    /// esquema simétrico.
+    ///
+    /// `opts.encryption` tiene que ser `None` (`Error::BadFormat` si no): la
+    /// clave de datos la genera esta función y no hay maestra simétrica.
+    /// Entre 1 y `pq::MAX_RECIPIENTS` destinatarios (`Error::BadFormat` si
+    /// no).
+    ///
+    /// La base se escribe con `header::FORMAT_MAJOR_RECIPIENTS`: un binario
+    /// anterior a esta feature dice `VersionTooNew` sobre ella. Ocupa
+    /// `1 + 1180 × destinatarios` bytes más, en páginas propias. Ver
+    /// `docs/criptografia.md` §4.3, también para lo que este esquema NO
+    /// garantiza (quién creó la base).
+    #[cfg(feature = "pq")]
+    pub fn create_for_recipients(
+        storage: Box<dyn Storage>,
+        opts: Options,
+        algorithm: crate::crypto::Algorithm,
+        recipients: &[crate::pq::PublicKey],
+    ) -> Result<Self> {
+        if opts.encryption.is_some() {
+            return Err(Error::BadFormat);
+        }
+        let init = |storage: &dyn Storage, g: &Geometry, meta: &mut Meta| {
+            let data_key = crate::crypto::generate_data_key()?;
+            let blob = crate::pq::seal_blob(recipients, &data_key, &g.db_id)?;
+            let blob_len = blob.len() as u32;
+            let pages = recipient_pages(FIRST_RECIPIENTS_PAGE, blob_len, g.page_size);
+            let ps = g.page_size as usize;
+            for (i, &p) in pages.iter().enumerate() {
+                // Páginas enteras, con el resto a cero: el fichero tiene que
+                // medir al menos `n_pages` páginas (`check_meta_against_file`).
+                let mut page = alloc::vec![0u8; ps];
+                let chunk = &blob[i * ps..core::cmp::min(blob.len(), (i + 1) * ps)];
+                page[..chunk.len()].copy_from_slice(chunk);
+                storage.write_at(p as u64 * g.page_size as u64, &page)?;
+            }
+            meta.n_pages = pages.last().map_or(meta.n_pages, |&last| last + 1);
+            meta.wrapped_key = Some(crate::meta::WrappedKey::Recipients(crate::meta::RecipientsRef {
+                first_page: FIRST_RECIPIENTS_PAGE,
+                blob_len,
+                blob_crc: crate::crc32::checksum(&blob),
+            }));
+            Ok(Some(Encryption { key: data_key, algorithm }))
+        };
+        Self::create_inner(storage, opts, true, crate::header::FORMAT_MAJOR_RECIPIENTS, &init)
+    }
+
+    fn create_inner(
+        storage: Box<dyn Storage>,
+        opts: Options,
+        encrypted: bool,
+        format_major: u16,
+        init_key: &InitKey<'_>,
+    ) -> Result<Self> {
         if !(MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&opts.page_size)
             || !opts.page_size.is_power_of_two()
         {
@@ -432,10 +559,10 @@ impl Db {
         // Fijo en la creación (ver `header::FLAG_ENCRYPTED`): activar el
         // cifrado más tarde exigiría reescribir todas las páginas ya
         // existentes, así que la decisión se toma aquí y no se revisita.
-        let flags = if opts.encryption.is_some() { FLAG_ENCRYPTED } else { 0 };
+        let flags = if encrypted { FLAG_ENCRYPTED } else { 0 };
         let geometry = Geometry {
             page_size: opts.page_size,
-            format_major: FORMAT_MAJOR,
+            format_major,
             format_minor: 0,
             flags,
             db_id: db_id(),
@@ -453,14 +580,14 @@ impl Db {
             freelist_tail: 0,
             n_pages: INITIAL_META_B_PAGE + 1,
             page_size_log2: opts.page_size.trailing_zeros() as u8,
-            format_major: FORMAT_MAJOR,
+            format_major,
             flags,
             wrapped_key: None,
         };
-        // Genera la clave de datos y la envuelve con la maestra ANTES de
-        // guardar la meta: `meta.wrapped_key` tiene que estar ya poblado
-        // para que las dos ranuras se escriban con él.
-        let encryption = Self::init_data_key(&opts, &mut meta)?;
+        // Genera la clave de datos y la envuelve ANTES de guardar la meta:
+        // `meta.wrapped_key` tiene que estar ya poblado para que las dos
+        // ranuras se escriban con él.
+        let encryption = init_key(storage.as_ref(), &geometry, &mut meta)?;
 
         // El prefijo de nonce se sortea aquí, una vez, exactamente igual
         // que en `Db::open`: una base recién creada y una reabierta son la
@@ -501,6 +628,51 @@ impl Db {
     }
 
     pub fn open(storage: Box<dyn Storage>, opts: Options) -> Result<Self> {
+        Self::open_inner(storage, opts, &|_, _, meta| {
+            // Una base con destinatarios no se abre con una maestra
+            // simétrica, ni sin clave: se dice cuál es su esquema para que
+            // quien llama sepa que tiene que usar `open_with_decapsulator`.
+            if let Some(crate::meta::WrappedKey::Recipients(_)) = meta.wrapped_key {
+                return Err(Error::UnsupportedKeyWrap { scheme: crate::meta::KEY_WRAP_RECIPIENTS });
+            }
+            Self::open_data_key(&opts, meta)
+        })
+    }
+
+    /// Abre una base creada con `create_for_recipients`. `decapsulator` es
+    /// la clave privada de uno de sus destinatarios (`pq::SecretKey`) o
+    /// quien la custodia (un HSM, un servicio remoto). `algorithm` tiene que
+    /// ser el mismo que al crearla.
+    ///
+    /// Errores propios de esta vía, además de los de `open`:
+    /// `UnsupportedKeyWrap { scheme: 0 }` si la base es simétrica,
+    /// `BadFormat` si no está cifrada o si `opts.encryption` no es `None`, y
+    /// `Decrypt { page: 0 }` si `decapsulator` no es ninguno de sus
+    /// destinatarios.
+    #[cfg(feature = "pq")]
+    pub fn open_with_decapsulator(
+        storage: Box<dyn Storage>,
+        opts: Options,
+        algorithm: crate::crypto::Algorithm,
+        decapsulator: &dyn crate::pq::Decapsulator,
+    ) -> Result<Self> {
+        if opts.encryption.is_some() {
+            return Err(Error::BadFormat);
+        }
+        Self::open_inner(storage, opts, &|storage, g, meta| match meta.wrapped_key {
+            Some(crate::meta::WrappedKey::Recipients(r)) => {
+                let blob = read_recipients_blob(storage, g, &r)?;
+                let key = crate::pq::open_blob(&blob, &g.db_id, decapsulator, r.first_page)?;
+                Ok(Some(Encryption { key, algorithm }))
+            }
+            Some(crate::meta::WrappedKey::Symmetric(_)) => {
+                Err(Error::UnsupportedKeyWrap { scheme: crate::meta::KEY_WRAP_SYMMETRIC })
+            }
+            None => Err(Error::BadFormat),
+        })
+    }
+
+    fn open_inner(storage: Box<dyn Storage>, opts: Options, open_key: &OpenKey<'_>) -> Result<Self> {
         let (geometry, used_mirror) = Geometry::read_reporting_fallback(storage.as_ref())?;
         // Repara la principal cuando hubo que caer al espejo (ronda de
         // revisión posterior a la corrección del hallazgo HIGH de la tarea
@@ -581,7 +753,7 @@ impl Db {
         let mut encryption = None;
         let (mut meta, slot) =
             Meta::load_verified(storage.as_ref(), &geometry, &mut |meta, raw, slot| {
-                let enc = Self::open_data_key(&opts, meta)?;
+                let enc = open_key(storage.as_ref(), &geometry, meta)?;
                 Self::verify_meta_slot(enc.as_ref(), &geometry, raw, slot)?;
                 encryption = enc;
                 Ok(())
@@ -877,7 +1049,11 @@ impl Db {
         let Some(master) = &opts.encryption else { return Ok(None) };
         let data_key = crate::crypto::generate_data_key()?;
         let wrap_nonce = crate::crypto::generate_wrap_nonce()?;
-        meta.wrapped_key = Some(crate::crypto::wrap_key(&master.key, &data_key, wrap_nonce)?);
+        meta.wrapped_key = Some(crate::meta::WrappedKey::Symmetric(crate::crypto::wrap_key(
+            &master.key,
+            &data_key,
+            wrap_nonce,
+        )?));
         Ok(Some(Encryption { key: data_key, algorithm: master.algorithm }))
     }
 
@@ -912,7 +1088,9 @@ impl Db {
             (None, true) => Err(Error::Decrypt { page: 0 }),
             (Some(_), false) => Err(Error::BadFormat),
             (Some(master), true) => {
-                let wrapped = meta.wrapped_key.ok_or(Error::Decrypt { page: 0 })?;
+                let Some(crate::meta::WrappedKey::Symmetric(wrapped)) = meta.wrapped_key else {
+                    return Err(Error::Decrypt { page: 0 });
+                };
                 let data_key = crate::crypto::unwrap_key(&master.key, &wrapped)?;
                 Ok(Some(Encryption { key: data_key, algorithm: master.algorithm }))
             }
@@ -3621,6 +3799,14 @@ impl Db {
         if target != geometry.meta_b_page && n_pages > target {
             ok &= mark(target);
         }
+        // Las páginas de envoltorios de una base con destinatarios: fijas,
+        // escritas al crear y de nadie más (ver `recipient_pages`).
+        #[cfg(feature = "pq")]
+        if let Some(crate::meta::WrappedKey::Recipients(r)) = meta.wrapped_key {
+            for p in recipient_pages(r.first_page, r.blob_len, geometry.page_size) {
+                ok &= mark(p);
+            }
+        }
 
         if meta.root != 0 {
             ok &= audit_walk_tree(&self.pager, meta.root, 1, &mut mark)?;
@@ -6190,9 +6376,11 @@ mod tampering_tests {
                 ("flags", |m| m.flags ^= crate::header::FLAG_PREFIX_COMPRESSION),
                 ("format_major", |m| m.format_major = 99),
                 ("wrapped_key", |m| {
-                    let mut w = m.wrapped_key.expect("base cifrada");
+                    let Some(crate::meta::WrappedKey::Symmetric(mut w)) = m.wrapped_key else {
+                        panic!("base cifrada con el esquema simétrico");
+                    };
                     w[0] ^= 0xff;
-                    m.wrapped_key = Some(w);
+                    m.wrapped_key = Some(crate::meta::WrappedKey::Symmetric(w));
                 }),
             ];
 

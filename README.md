@@ -34,6 +34,12 @@ indexes, range delete by subtree unlink, per-page authenticated encryption, and
 a temporal aggregation layer that lets reports outlive the raw records behind
 them.
 
+Encryption is symmetric with 256-bit keys, which already withstands quantum
+attacks. The optional `pq` feature adds hybrid post-quantum key wrapping: the
+data key is wrapped for one or more X-Wing (X25519 + ML-KEM-768) public keys,
+and any recipient's private key, or an HSM holding it, opens the database. See
+[`docs/criptografia.md`](docs/criptografia.md) §4.3.
+
 Measured, not estimated — a million synthetic rows with the exact shape of a
 real request log, 4 KB pages:
 

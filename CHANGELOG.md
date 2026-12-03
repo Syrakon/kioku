@@ -1,5 +1,30 @@
 # Changelog
 
+## Sin publicar
+
+### Añadido
+
+- Feature `pq`: envoltorio híbrido post-cuántico de la clave de datos. La
+  clave se envuelve con X-Wing (X25519 + ML-KEM-768) para entre 1 y 16 claves
+  públicas (`Db::create_for_recipients`), y cualquier destinatario abre la base
+  con su clave privada o con un `pq::Decapsulator` que la custodie fuera del
+  proceso (`Db::open_with_decapsulator`). Tipos nuevos en `inro::pq`:
+  `PublicKey`, `SecretKey` y el trait `Decapsulator`. No garantiza quién creó
+  la base: cualquiera con una clave pública puede crear una que la privada
+  abra. Ver `docs/criptografia.md` §4.3.
+- `Error::InvalidPublicKey`: una clave pública X-Wing que no pasa la
+  comprobación de FIPS 203.
+
+### Formato
+
+- Formato 4 (`FORMAT_MAJOR_RECIPIENTS`), solo para las bases con
+  destinatarios: esquema `key_wrap` = 1, referencia a los envoltorios en los
+  bytes 40..52 de la meta y los envoltorios en páginas propias desde la 3. Las
+  bases simétricas y sin cifrar siguen en el formato 3, sin cambiar ni un
+  byte, y la 0.5 y la 0.6 las siguen leyendo. Un binario anterior dice
+  `VersionTooNew` sobre una base 4. Detalles en `docs/formato-en-disco.md`
+  §5.2.1.
+
 ## 0.6.0
 
 ### Cambios que rompen compatibilidad
