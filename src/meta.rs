@@ -39,7 +39,8 @@ pub const META_TAG_OFF: usize = META_NONCE_OFF + crate::crypto::STORED_NONCE_LEN
 ///     28    page_size_log2
 ///     29    flags
 ///  30..32   format_major
-///  32..40   reservado (cero)
+///     32    key_wrap — esquema de envoltorio de la clave (KEY_WRAP_OFF)
+///  33..40   reservado (cero)
 ///  40..100  clave de datos envuelta (crypto::WRAPPED_KEY_LEN = 60)
 /// 100..108  reservado (cero) — aquí vivía `write_counter`
 /// --------- META_AUTH_END: fin de lo que el tag autentica ---------
@@ -58,6 +59,30 @@ pub const META_TAG_OFF: usize = META_NONCE_OFF + crate::crypto::STORED_NONCE_LEN
 /// ranura) de "alguien escribió una ranura entera que la clave no avala"
 /// (`CorruptKind::MetaAuth`, se para la apertura). Ver `load_verified`.
 pub const META_SIZE: usize = META_TAG_OFF + crate::crypto::TAG_LEN + 4;
+
+/// Byte de la ranura que identifica el ESQUEMA con el que va envuelta la
+/// clave de datos de los bytes 40..100. Toma el primer byte del hueco
+/// reservado 32..40, que ya era cero en todo fichero del formato 3: ningún
+/// fichero existente cambia de significado, y por eso no hace falta subir
+/// `FORMAT_MAJOR` para introducirlo.
+///
+/// Es la pieza de agilidad criptográfica del formato (ver
+/// `docs/criptografia.md`): hasta ahora la meta no tenía forma de decir con
+/// qué estaba envuelta la clave, así que añadir otro esquema —por ejemplo
+/// un envoltorio híbrido post-cuántico a una clave pública— habría obligado
+/// a deducirlo de otros datos o a romper el formato a ciegas. Con este byte
+/// el lector sabe qué esquema hay ANTES de intentar desenvolver nada.
+///
+/// Está dentro de `META_AUTH_END`, así que en una base cifrada el tag de la
+/// ranura lo cubre: no se puede cambiar sin la clave de datos.
+pub const KEY_WRAP_OFF: usize = 32;
+
+/// El único esquema que existe hoy: ChaCha20-Poly1305 bajo la clave
+/// maestra simétrica de 256 bits (`crypto::wrap_key`). Vale cero para que
+/// los ficheros escritos antes de que este byte existiera lo lleven ya.
+/// También es lo que escribe una base SIN cifrar, donde el byte no
+/// describe nada pero tiene que ser determinista.
+pub const KEY_WRAP_SYMMETRIC: u8 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaSlot {
@@ -188,7 +213,11 @@ impl Meta {
         b[28] = self.page_size_log2;
         b[29] = self.flags;
         b[30..32].copy_from_slice(&self.format_major.to_le_bytes());
-        // 32..40 reservado a cero. 40..100 clave de datos envuelta (tarea
+        // 32: esquema de envoltorio. Hoy solo existe uno y vale cero, igual
+        // que el búfer, pero se escribe explícito: el día que haya otro,
+        // olvidarse aquí no debe poder pasar por "ya estaba a cero".
+        b[KEY_WRAP_OFF] = KEY_WRAP_SYMMETRIC;
+        // 33..40 reservado a cero. 40..100 clave de datos envuelta (tarea
         // 17): nonce de 12, texto cifrado de 32 y tag de 16. 100..108
         // reservado (ver el comentario tras la struct: ahí vivía
         // `write_counter`, ya eliminado).
@@ -407,6 +436,19 @@ impl Meta {
         let Some((meta, raw, slot)) = best else {
             return Err(Error::Corrupt { page: g.meta_a_page, kind: CorruptKind::MetaMismatch });
         };
+        // El esquema de envoltorio se comprueba sobre la GANADORA y antes de
+        // `accept`, que desenvuelve la clave asumiendo el esquema simétrico:
+        // pasarle un envoltorio de otro esquema lo haría fallar como
+        // `Decrypt`, el diagnóstico equivocado para un fichero sano escrito
+        // por una versión más nueva. Y no se cae a la otra ranura, por la
+        // misma razón que con `accept`: esta ranura cuadra su CRC, así que
+        // es entera y alguien escribió ese byte a propósito. El esquema es
+        // una propiedad de la base, no de la ranura —las dos lo llevan
+        // igual—, así que la otra tampoco se podría desenvolver.
+        let scheme = raw[KEY_WRAP_OFF];
+        if scheme != KEY_WRAP_SYMMETRIC {
+            return Err(Error::UnsupportedKeyWrap { scheme });
+        }
         accept(&meta, &raw, slot)?;
         Ok((meta, slot))
     }
@@ -536,6 +578,56 @@ mod tests {
         s.write_at(1 * 512, &[0xff; 16]).unwrap();
         s.write_at(8 * 512, &[0xff; 16]).unwrap();
         assert!(matches!(Meta::load(&s, &g), Err(Error::Corrupt { .. })));
+    }
+
+    /// El byte de esquema se escribe con el valor simétrico, y ese valor es
+    /// cero: es lo que garantiza que todo fichero del formato 3 escrito antes
+    /// de que el byte existiera siga leyéndose igual.
+    #[test]
+    fn key_wrap_scheme_is_written_as_the_symmetric_value_zero() {
+        assert_eq!(KEY_WRAP_SYMMETRIC, 0);
+        let encoded = meta(1).encode(512, None);
+        assert_eq!(encoded[KEY_WRAP_OFF], KEY_WRAP_SYMMETRIC);
+        assert_eq!(&encoded[KEY_WRAP_OFF + 1..40], &[0u8; 7][..]);
+    }
+
+    /// Escribe `scheme` en el byte de esquema de una ranura ya guardada y
+    /// recalcula su CRC: la ranura queda ENTERA, no desgarrada.
+    fn set_key_wrap(s: &MemStorage, g: &Geometry, slot: MetaSlot, scheme: u8) {
+        let offset = slot.page(g) as u64 * g.page_size as u64;
+        let mut buf = vec![0u8; g.page_size as usize];
+        s.read_at(offset, &mut buf).unwrap();
+        buf[KEY_WRAP_OFF] = scheme;
+        let crc = crc32::checksum(&buf[..META_SIZE - 4]);
+        buf[META_SIZE - 4..META_SIZE].copy_from_slice(&crc.to_le_bytes());
+        s.write_at(offset, &buf).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_an_unknown_key_wrap_scheme() {
+        let (s, g) = (MemStorage::new(), geo());
+        meta(1).store(&s, &g, MetaSlot::A, None).unwrap();
+        meta(2).store(&s, &g, MetaSlot::B, None).unwrap();
+        set_key_wrap(&s, &g, MetaSlot::A, 1);
+        set_key_wrap(&s, &g, MetaSlot::B, 1);
+        assert_eq!(Meta::load(&s, &g), Err(Error::UnsupportedKeyWrap { scheme: 1 }));
+    }
+
+    /// Una ranura entera con un esquema desconocido detiene la apertura: no
+    /// se cae a la otra ranura, igual que con un tag que no valida.
+    #[test]
+    fn an_unknown_key_wrap_scheme_does_not_fall_back_to_the_other_slot() {
+        let (s, g) = (MemStorage::new(), geo());
+        meta(1).store(&s, &g, MetaSlot::A, None).unwrap();
+        meta(2).store(&s, &g, MetaSlot::B, None).unwrap();
+        set_key_wrap(&s, &g, MetaSlot::B, 0x2a);
+        let mut accepted = false;
+        let r = Meta::load_verified(&s, &g, &mut |_, _, _| {
+            accepted = true;
+            Ok(())
+        });
+        assert_eq!(r, Err(Error::UnsupportedKeyWrap { scheme: 0x2a }));
+        assert!(!accepted, "no se desenvuelve nada con un esquema desconocido");
     }
 
     #[test]

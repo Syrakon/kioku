@@ -181,7 +181,8 @@ base cifrada: se escriben en claro (ver la sección 9).
 | 28 | 1 | u8 | `log2(page_size)` — copia de la geometría |
 | 29 | 1 | u8 | `flags` — copia de la geometría |
 | 30..32 | 2 | u16 | `format_major` — copia de la geometría |
-| 32..40 | 8 | — | Reservado, a cero |
+| 32 | 1 | u8 | `key_wrap` — esquema de envoltorio de la clave de datos (sección 5.2). Hoy solo `0` |
+| 33..40 | 7 | — | Reservado, a cero |
 | 40..100 | 60 | bytes | Clave de datos envuelta. Presente si y solo si `flags & 0x01` |
 | 100..108 | 8 | — | Reservado, a cero. **Aquí vivía `write_counter` en los formatos 1 y 2** |
 | — | | | **`META_AUTH_END` = 108: fin de la región autenticada** |
@@ -245,6 +246,20 @@ el nonce extendido ni la resistencia a reutilización aportan nada. Mantenerlo
 fijo deja además el envoltorio independiente del algoritmo de página, que es lo
 que permite abrir el fichero y desenvolver la clave antes de saber nada más.
 
+**El esquema lo dice el byte 32 (`key_wrap`).** Hoy solo existe el `0`: lo
+descrito arriba, ChaCha20-Poly1305 bajo la clave maestra simétrica. El valor
+también es `0` en una base sin cifrar. Cualquier otro valor se rechaza con
+`UnsupportedKeyWrap` **sobre la ranura ganadora y antes de desenvolver nada**,
+sin caer a la otra ranura: una ranura que cuadra su CRC es entera, y el esquema
+es propiedad de la base, no de la ranura.
+
+El byte ocupa el primero del hueco reservado 32..40, que todo fichero del
+formato 3 ya tenía a cero, así que introducirlo **no cambia el formato**. Lo
+que sí obliga a subir `format_major` es escribir un esquema distinto de `0`: un
+lector de 0.5.1 o anterior no mira este byte, intentaría desenvolver con
+ChaCha20-Poly1305 y diría «clave incorrecta» sobre un fichero sano. Ver
+`docs/criptografia.md`.
+
 `wrapped_key` se lee **condicionado al bit `FLAG_ENCRYPTED`**, no a si la
 región 40..100 es distinta de cero. En la práctica coincide (una base sin
 cifrar nunca escribe ahí), pero basarse en el flag es exacto: todo ceros
@@ -285,9 +300,10 @@ Qué ataque cierra cada pieza:
   contenido de las dos ranuras produce dos ranuras que siguen validando, y con
   ellas el control sobre qué `txn_id` gana la selección.
 - **Bytes crudos, no una recodificación**: la diferencia importa en los dos
-  huecos reservados (32..40 y 100..108). Recodificar los pondría a cero antes
+  huecos reservados (33..40 y 100..108). Recodificar los pondría a cero antes
   de calcular el tag, así que un atacante podría meter ahí lo que quisiera,
-  recalcular el CRC, y el tag seguiría validando.
+  recalcular el CRC, y el tag seguiría validando. El byte de esquema
+  `key_wrap` (32) queda cubierto por lo mismo.
 
 Se ata la **letra** de la ranura y no su número de página a propósito: la
 reubicación de la meta B mueve la ranura sin que su contenido cambie de
@@ -825,6 +841,7 @@ acumula:
 | `META_AUTH_END` | 108 | `meta.rs` |
 | `META_SIZE` | 152 | `meta.rs` |
 | `WRAPPED_KEY_LEN` | 60 (12+32+16) | `crypto.rs` |
+| `KEY_WRAP_OFF` / `KEY_WRAP_SYMMETRIC` | 32 / 0 | `meta.rs` |
 | `STORED_NONCE_LEN` | 24 | `crypto.rs` |
 | `NONCE_PREFIX_LEN` | 16 | `crypto.rs` |
 | `AES_NONCE_LEN` / `AES_PREFIX_LEN` | 12 / 8 | `crypto.rs` |

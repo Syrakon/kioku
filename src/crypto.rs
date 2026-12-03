@@ -852,7 +852,8 @@ const META_AAD_LEN: usize =
 ///
 /// Y el `payload`: los bytes 0..`META_AUTH_END` TAL COMO ESTÁN EN EL PLATO,
 /// no una recodificación de los campos decodificados. La diferencia importa
-/// en los dos huecos reservados a cero (32..40 y 100..108): recodificar los
+/// en los dos huecos reservados a cero (33..40 y 100..108) y en el byte de
+/// esquema `key_wrap` (32): recodificarlos los
 /// pondría a cero antes de calcular el tag, así que un atacante podría
 /// meter lo que quisiera ahí, recalcular el CRC, y el tag seguiría
 /// validando. Sobre los bytes crudos no.

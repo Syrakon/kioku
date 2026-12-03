@@ -1010,7 +1010,7 @@ impl Db {
     /// La otra mitad de `seal_meta_for`, sobre los bytes CRUDOS de la
     /// ranura tal como están en el plato — no sobre una recodificación de
     /// los campos decodificados, que dejaría los dos huecos reservados
-    /// (32..40 y 100..108) fuera de la autenticación de hecho. Ver
+    /// (33..40 y 100..108) fuera de la autenticación de hecho. Ver
     /// `crypto::meta_associated_data`.
     #[cfg(feature = "encryption")]
     fn verify_meta_slot(
@@ -6217,7 +6217,9 @@ mod tampering_tests {
                 // normalizaría y una autenticación calculada sobre los
                 // campos RECODIFICADOS (en vez de sobre los bytes del
                 // plato) los dejaría fuera de cobertura sin que se note.
-                for at in [32usize, 39, 100, 107] {
+                // El primer hueco empieza en 33 desde que el byte 32 es
+                // `key_wrap`; ese byte tiene su propia comprobación, abajo.
+                for at in [33usize, 39, 100, 107] {
                     let s = medium();
                     let (live, _) = seeded_encrypted(&s, opts);
                     forge_raw(&s, live, at, 0xff);
@@ -6232,6 +6234,23 @@ mod tampering_tests {
                         result.map(|_| "Ok(Db)")
                     );
                 }
+
+                // `key_wrap` (byte 32) falsificado: la apertura se niega
+                // igual, pero ANTES de autenticar, porque el esquema hace
+                // falta para desenvolver la clave de datos con la que se
+                // autentica. Por eso el error es `UnsupportedKeyWrap` y no
+                // `MetaAuth`: no existe un orden en que el tag pueda
+                // comprobarse antes de saber el esquema. Lo que importa es
+                // lo mismo: un byte falsificado no abre la base.
+                let s = medium();
+                let (live, _) = seeded_encrypted(&s, opts);
+                forge_raw(&s, live, crate::meta::KEY_WRAP_OFF, 0xff);
+                let result = Db::open(Box::new(Arc::clone(&s)), opts);
+                assert!(
+                    matches!(result.as_ref(), Err(Error::UnsupportedKeyWrap { scheme: 0xff })),
+                    "{algorithm:?}: un key_wrap falsificado no se rechazo; se obtuvo {:?}",
+                    result.map(|_| "Ok(Db)")
+                );
             }
         }
 

@@ -163,6 +163,16 @@ pub enum Error {
     /// correcto: la alternativa sería repetir un nonce en silencio. Ver
     /// `crypto::NonceStream::next`.
     NonceExhausted,
+    /// La meta dice que la clave de datos va envuelta con un esquema que
+    /// este binario no conoce (`meta::KEY_WRAP_OFF`). Hoy solo existe el
+    /// simétrico (`meta::KEY_WRAP_SYMMETRIC`); cualquier otro valor viene de
+    /// una versión más nueva del motor —p. ej. un envoltorio post-cuántico a
+    /// clave pública— o de una ranura manipulada.
+    ///
+    /// Error propio y no `Decrypt`: con el esquema equivocado el
+    /// desenvoltorio fallaría igual, pero diría "clave incorrecta" sobre un
+    /// fichero que puede estar perfectamente sano.
+    UnsupportedKeyWrap { scheme: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
