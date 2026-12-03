@@ -11,7 +11,7 @@ categories = ["database-implementations", "database", "embedded", "no-std"]
 # Lista blanca, no lista negra: el paquete publicado en crates.io lleva solo el
 # stub, la licencia y el README. El diseño en `docs/` no se publica mientras el
 # repositorio siga siendo privado.
-include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 # Prohibido en todo el crate, no solo en lib.rs: así cubre también tests,
 # benches y ejemplos.
