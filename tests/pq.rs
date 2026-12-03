@@ -160,6 +160,20 @@ fn a_master_key_and_recipients_together_are_refused() {
     assert!(matches!(r, Err(Error::BadFormat)));
 }
 
+/// Un número de destinatarios fuera de rango se rechaza antes de tocar el
+/// almacenamiento: no queda una cabecera de formato 4 sin metas que luego
+/// se diagnosticaría como corrupción.
+#[test]
+fn a_bad_recipient_count_writes_nothing() {
+    let too_many: Vec<_> = (0..=inro::pq::MAX_RECIPIENTS).map(|i| key(i as u8).public_key()).collect();
+    for recipients in [&[][..], &too_many[..]] {
+        let s = Arc::new(MemStorage::new());
+        let r = Db::create_for_recipients(Box::new(Arc::clone(&s)), opts(512), ALG, recipients);
+        assert!(matches!(r, Err(Error::BadFormat)));
+        assert!(s.snapshot().is_empty(), "{} destinatarios: el almacenamiento no está vacío", recipients.len());
+    }
+}
+
 /// Un byte dañado en las páginas de envoltorios se diagnostica como
 /// corrupción de esas páginas, no como clave incorrecta.
 #[test]

@@ -516,7 +516,12 @@ impl Db {
         algorithm: crate::crypto::Algorithm,
         recipients: &[crate::pq::PublicKey],
     ) -> Result<Self> {
-        if opts.encryption.is_some() {
+        // Antes de `create_inner`: lo que se rechace por los argumentos no
+        // puede dejar escrita la cabecera en `storage`.
+        if opts.encryption.is_some()
+            || recipients.is_empty()
+            || recipients.len() > crate::pq::MAX_RECIPIENTS
+        {
             return Err(Error::BadFormat);
         }
         let init = |storage: &dyn Storage, g: &Geometry, meta: &mut Meta| {
@@ -642,7 +647,10 @@ impl Db {
     /// Abre una base creada con `create_for_recipients`. `decapsulator` es
     /// la clave privada de uno de sus destinatarios (`pq::SecretKey`) o
     /// quien la custodia (un HSM, un servicio remoto). `algorithm` tiene que
-    /// ser el mismo que al crearla.
+    /// ser el mismo que al crearla: el fichero no lo guarda, y con otro el
+    /// tag de la meta no cuadra y la apertura da `Corrupt { kind: MetaAuth }`,
+    /// el mismo error que una meta manipulada. Ante un `MetaAuth`, compruebe
+    /// primero el algoritmo.
     ///
     /// Errores propios de esta vía, además de los de `open`:
     /// `UnsupportedKeyWrap { scheme: 0 }` si la base es simétrica,

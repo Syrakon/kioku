@@ -119,16 +119,23 @@ impl core::fmt::Debug for PublicKey {
 /// de esos, porque inro sortea la clave efímera de cada envoltorio.
 ///
 /// La semilla se borra de memoria al soltar la clave (feature `zeroize` de
-/// `x-wing`).
+/// `x-wing`), y `generate` borra la copia que sortea. Las copias que salen
+/// de `to_bytes` o que se pasan a `from_bytes` son de quien llama: bórrelas
+/// cuando ya no hagan falta (por ejemplo con `zeroize::Zeroizing`).
 #[derive(Clone)]
 pub struct SecretKey(x_wing::DecapsulationKeyRejectNonContrib);
 
 impl SecretKey {
     /// Clave nueva, sorteada de `/dev/urandom`.
     pub fn generate() -> Result<Self> {
-        let mut seed = [0u8; SECRET_KEY_LEN];
-        crate::crypto::read_random(&mut seed)?;
-        Ok(Self::from_bytes(seed))
+        use x_wing::KeyInit as _;
+        // La semilla se queda en este búfer, que se borra al salir, y la
+        // clave se construye desde una referencia: no queda ninguna copia
+        // suelta en la pila.
+        let mut seed = zeroize::Zeroizing::new([0u8; SECRET_KEY_LEN]);
+        crate::crypto::read_random(&mut seed[..])?;
+        let key: &x_wing::Key<x_wing::DecapsulationKeyRejectNonContrib> = (&*seed).into();
+        Ok(SecretKey(x_wing::DecapsulationKeyRejectNonContrib::new(key)))
     }
 
     pub fn from_bytes(seed: [u8; SECRET_KEY_LEN]) -> Self {

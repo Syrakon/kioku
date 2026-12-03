@@ -210,8 +210,22 @@ de 1,5 KB. El tope es `pq::MAX_RECIPIENTS` = 16.
 **Integridad de las páginas de envoltorios.** El CRC32 de la meta solo
 distingue un medio dañado (`Corrupt { kind: Checksum }` en la página 3) de una
 clave equivocada. La autenticidad viene de dos sitios: el AEAD de cada
-envoltorio y el tag de la meta, que cubre la referencia y el CRC. Cambiar un
-envoltorio y arreglar el CRC acaba en `MetaAuth`.
+envoltorio y el tag de la meta, que cubre la referencia y el CRC. Si alguien
+cambia un envoltorio y arregla el CRC, el resultado depende de quién abra:
+
+- Otro destinatario, cuya entrada está intacta, desenvuelve la clave de datos,
+  el tag de la meta no cuadra y la apertura da `Corrupt { kind: MetaAuth }`.
+- El destinatario de la entrada alterada no puede desenvolverla. El tag de la
+  meta no llega a comprobarse, porque sin clave de datos no hay con qué, y la
+  apertura da `Decrypt { page: 0 }`, igual que con una clave equivocada.
+
+En los dos casos la apertura falla; lo que no siempre se puede es distinguir
+la manipulación de una clave que no es destinataria.
+
+**Algoritmo equivocado.** El fichero no guarda el `algorithm` de las páginas,
+ni en este esquema ni en el simétrico. Abrir con uno distinto del de la
+creación da `Corrupt { kind: MetaAuth }`, el mismo error que una meta
+manipulada, porque el tag se comprueba con el algoritmo que se pasa.
 
 **Lo que este esquema NO garantiza: quién creó la base.** Con el esquema `0`,
 solo quien tiene la maestra puede fabricar un fichero que abra. Con claves

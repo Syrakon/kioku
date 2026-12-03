@@ -101,6 +101,9 @@ rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 # `getrandom` (ver `crypto::read_random`); `zeroize` borra las claves
 # secretas de X-Wing al soltarlas.
 x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "zeroize"], optional = true }
+# Ya llega con `x-wing`; directa solo para borrar la semilla que sortea
+# `pq::SecretKey::generate`.
+zeroize = { version = "1.9.0", default-features = false, optional = true }
 
 # Solo para pruebas (tarea 19): las dependencias de desarrollo no cuentan
 # contra la regla de cero dependencias de runtime — no viajan al binario del
@@ -119,7 +122,7 @@ aes = ["encryption", "dep:aes-gcm-siv"]
 # (`Db::create_for_recipients`, `Db::open_with_decapsulator`). Necesita `std`
 # porque `Db` solo existe con `std` y la encapsulación sortea de
 # `/dev/urandom`. Sin esta feature no se enlaza nada de X-Wing.
-pq = ["encryption", "std", "dep:x-wing"]
+pq = ["encryption", "std", "dep:x-wing", "dep:zeroize"]
 # Comparativa de la tarea 21 contra SQLite (`tests/size.rs`,
 # `compare_against_sqlite_on_the_same_workload`). Ver el comentario de
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en

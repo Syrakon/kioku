@@ -351,6 +351,7 @@ dependencies = [
  "proptest",
  "rusqlite",
  "x-wing",
+ "zeroize",
 ]
 
 [[package]]

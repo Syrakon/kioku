@@ -106,7 +106,9 @@ pub const KEY_WRAP_RECIPIENTS: u8 = 1;
 /// Las páginas son bytes crudos, sin cabecera de página ni cifrado: hay que
 /// leerlas ANTES de tener la clave de datos. El CRC solo distingue un medio
 /// dañado de una clave equivocada; la autenticidad la da el AEAD de cada
-/// envoltorio y, después, el tag de la meta, que cubre estos 12 bytes. Ver
+/// envoltorio y, después, el tag de la meta, que cubre estos 12 bytes. El
+/// tag solo se comprueba si alguna entrada desenvuelve: quien abre con una
+/// entrada alterada ve `Decrypt`, como con una clave equivocada. Ver
 /// `crypto::recipient_pages` para qué páginas son exactamente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecipientsRef {
@@ -348,9 +350,9 @@ impl Meta {
                     Some(WrappedKey::Symmetric(w))
                 }
                 KEY_WRAP_RECIPIENTS => Some(WrappedKey::Recipients(RecipientsRef {
-                    first_page: u32::from_le_bytes(b[40..44].try_into().unwrap()),
-                    blob_len: u32::from_le_bytes(b[44..48].try_into().unwrap()),
-                    blob_crc: u32::from_le_bytes(b[48..52].try_into().unwrap()),
+                    first_page: u32::from_le_bytes([b[40], b[41], b[42], b[43]]),
+                    blob_len: u32::from_le_bytes([b[44], b[45], b[46], b[47]]),
+                    blob_crc: u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
                 })),
                 _ => None,
             }
