@@ -9,17 +9,28 @@
   públicas (`Db::create_for_recipients`), y cualquier destinatario abre la base
   con su clave privada o con un `pq::Decapsulator` que la custodie fuera del
   proceso (`Db::open_with_decapsulator`). Tipos nuevos en `inro::pq`:
-  `PublicKey`, `SecretKey` y el trait `Decapsulator`. No garantiza quién creó
-  la base: cualquiera con una clave pública puede crear una que la privada
-  abra. Ver `docs/criptografia.md` §4.3.
+  `PublicKey`, `SecretKey` y el trait `Decapsulator`. Ver
+  `docs/criptografia.md` §4.3.
+- Firma obligatoria del creador en las bases con destinatarios: Ed25519 +
+  ML-DSA-65, y tienen que verificar las dos. `Db::create_for_recipients`
+  recibe un `pq::Signer` y `Db::open_with_decapsulator` la
+  `pq::VerifyingKey` del creador, y comprueba la firma antes de desencapsular
+  nada. Así una base fabricada con la clave pública de un destinatario no se
+  abre. Tipos nuevos en `inro::pq`: `SigningKey`, `VerifyingKey` y el trait
+  `Signer`, para dejar la clave de firma en un HSM.
 - `Error::InvalidPublicKey`: una clave pública X-Wing que no pasa la
-  comprobación de FIPS 203.
+  comprobación de FIPS 203, o una clave de verificación cuya parte Ed25519
+  no es válida o es de orden pequeño.
+- `Error::BadSignature`: la firma del creador no verifica con la clave dada,
+  o el `pq::Signer` devolvió al crear una firma que no verifica con su propia
+  clave.
 
 ### Formato
 
 - Formato 4 (`FORMAT_MAJOR_RECIPIENTS`), solo para las bases con
   destinatarios: esquema `key_wrap` = 1, referencia a los envoltorios en los
-  bytes 40..52 de la meta y los envoltorios en páginas propias desde la 3. Las
+  bytes 40..52 de la meta y los envoltorios, seguidos de la firma del creador,
+  en páginas propias desde la 3. Las
   bases simétricas y sin cifrar siguen en el formato 3, sin cambiar ni un
   byte, y la 0.5 y la 0.6 las siguen leyendo. Un binario anterior dice
   `VersionTooNew` sobre una base 4. Detalles en `docs/formato-en-disco.md`

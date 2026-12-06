@@ -37,7 +37,9 @@ them.
 Encryption is symmetric with 256-bit keys, which already withstands quantum
 attacks. The optional `pq` feature adds hybrid post-quantum key wrapping: the
 data key is wrapped for one or more X-Wing (X25519 + ML-KEM-768) public keys,
-and any recipient's private key, or an HSM holding it, opens the database. See
+and any recipient's private key, or an HSM holding it, opens the database. The
+creator signs the wrapped keys with Ed25519 + ML-DSA-65, so a database forged
+with a recipient's public key does not open. See
 [`docs/criptografia.md`](docs/criptografia.md) §4.3.
 
 Measured, not estimated — a million synthetic rows with the exact shape of a

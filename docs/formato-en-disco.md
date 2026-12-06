@@ -279,7 +279,7 @@ no llevan la clave envuelta, sino dónde está:
 | Offset | Tam. | Tipo | Campo |
 |---|---|---|---|
 | 40..44 | 4 | u32 | `first_page` — primera página de envoltorios. Siempre 3 |
-| 44..48 | 4 | u32 | `blob_len` — bytes de envoltorios, entre 1181 y 18 881 |
+| 44..48 | 4 | u32 | `blob_len` — bytes de envoltorios y firma, entre 4554 y 22 254 |
 | 48..52 | 4 | u32 | `blob_crc` — CRC32 IEEE de esos bytes |
 | 52..100 | 48 | — | Reservado, a cero |
 
@@ -301,10 +301,20 @@ lista de libres.
 | 0 | 1 | `n`, número de destinatarios, 1..=16 |
 | 1 + 1180·i .. +1120 | 1120 | Texto cifrado X-Wing del destinatario *i*: ML-KEM-768 (1088) ‖ X25519 (32) |
 | … +1120 .. +1180 | 60 | Clave de datos envuelta bajo el secreto compartido X-Wing, con la disposición de la sección 5.2 |
+| 1 + 1180·n .. +64 | 64 | Firma Ed25519 del creador (RFC 8032, pura) |
+| … +64 .. +3373 | 3309 | Firma ML-DSA-65 del creador (FIPS 204, contexto vacío) |
 
-`blob_len` tiene que ser exactamente `1 + 1180·n`.
+`blob_len` tiene que ser exactamente `1 + 1180·n + 3373`.
 
-**Para desenvolver**, por cada entrada: desencapsular el texto cifrado con la
+**La firma del creador.** Las dos firmas son sobre el mismo mensaje:
+`"inro/creator-signature/ed25519+ml-dsa-65"` (40 bytes ASCII) ‖ `0x01` ‖
+`db_id` ‖ los bytes `0 .. 1 + 1180·n` del bloque (la cuenta y las entradas).
+Tienen que verificar las dos con la clave de verificación del creador
+(Ed25519 de 32 bytes ‖ ML-DSA-65 de 1952), que el fichero no guarda: la da
+quien abre. Ed25519 se verifica en modo estricto (sin firmas maleables ni
+claves de orden pequeño).
+
+**Para desenvolver**, una vez verificada la firma, por cada entrada: desencapsular el texto cifrado con la
 clave privada X-Wing (semilla de 32 bytes, `draft-connolly-cfrg-xwing-kem`) y
 abrir los 60 bytes con ChaCha20-Poly1305 bajo el secreto compartido, con datos
 asociados `"inro/key-wrap/x-wing"` (20 bytes ASCII) ‖ `0x01` ‖ `db_id` (16
@@ -314,7 +324,9 @@ entrada identifica a su destinatario: se prueban todas.
 
 **Orden de comprobación al abrir:** CRC de la ranura → esquema y versión →
 `first_page` = 3 y `blob_len` dentro de rango → CRC del bloque (`Corrupt {
-page: 3, Checksum }` si no cuadra) → entradas → tag de la meta.
+page: 3, Checksum }` si no cuadra) → `n` y `blob_len` coherentes → firma del
+creador (`BadSignature`) → entradas → tag de la meta. Ningún texto cifrado
+llega a desencapsularse antes de que la firma verifique.
 
 ### 5.3 Sellado de la meta (bytes 108..148) — formato 3
 

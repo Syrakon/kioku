@@ -16,14 +16,16 @@
 //! apareciera un fallo en ella, X25519 sigue protegiendo frente a un
 //! atacante clásico. Ver `docs/criptografia.md` §4.3.
 //!
-//! # Lo que NO da
+//! # Firma del creador
 //!
-//! Autenticidad del creador. Con el esquema simétrico, solo quien tiene la
-//! maestra puede fabricar una base que abra. Con claves públicas, cualquiera
-//! que tenga la pública puede crear un fichero entero, con su propia clave de
-//! datos, que la privada abre sin quejarse. Si quien abre necesita saber que
-//! la base la escribió alguien concreto, eso exige firmar, y queda fuera de
-//! este esquema.
+//! Con claves públicas, cualquiera que tenga la pública de un destinatario
+//! podría crear un fichero entero, con su propia clave de datos, que la
+//! privada abre sin quejarse. Por eso el bloque de envoltorios va firmado
+//! por el creador (Ed25519 + ML-DSA-65, ver `sign`), y
+//! `Db::open_with_decapsulator` exige la clave de verificación del creador y
+//! comprueba la firma antes de desencapsular nada. La firma es obligatoria:
+//! si fuera opcional, quien abriera sin comprobarla perdería la garantía sin
+//! enterarse.
 //!
 //! # Formato de los envoltorios
 //!
@@ -36,6 +38,8 @@
 //!             texto cifrado X-Wing (1120)
 //!             clave de datos envuelta con ChaCha20-Poly1305 bajo el
 //!             secreto compartido (crypto::WRAPPED_KEY_LEN = 60)
+//!  1+1180n  firma del creador (SIGNATURE_LEN = 3373) sobre todo lo
+//!             anterior, el esquema y el db_id (ver `sign`)
 //! ```
 //!
 //! Los datos asociados de cada envoltorio son `WRAP_AD_LABEL || esquema ||
@@ -54,6 +58,10 @@ use crate::meta::KEY_WRAP_RECIPIENTS;
 use crate::{Error, Result};
 use x_wing::{KeyExport, TryDecapsulate, TryKeyInit};
 
+mod sign;
+
+pub use sign::{Signer, SigningKey, VerifyingKey, SIGNATURE_LABEL, SIGNATURE_LEN, SIGNING_KEY_LEN, VERIFYING_KEY_LEN};
+
 /// Bytes de una clave pública X-Wing: ML-KEM-768 (1184) || X25519 (32).
 pub const PUBLIC_KEY_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
 /// Bytes de una clave privada X-Wing: la semilla de la que se derivan las dos
@@ -65,8 +73,8 @@ pub const CIPHERTEXT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
 pub const SHARED_SECRET_LEN: usize = 32;
 /// Destinatarios como máximo por base. Cabe en el byte de cuenta con mucho
 /// margen; el tope está para que una cuenta corrupta no dimensione una lectura
-/// de cientos de KB antes de que nada esté autenticado. 16 entradas son
-/// 18,9 KB.
+/// de cientos de KB antes de que nada esté autenticado. 16 entradas y la
+/// firma son 22,3 KB.
 pub const MAX_RECIPIENTS: usize = 16;
 
 /// Bytes de una entrada del bloque de envoltorios.
@@ -75,14 +83,14 @@ pub(crate) const ENTRY_LEN: usize = CIPHERTEXT_LEN + WRAPPED_KEY_LEN;
 /// Etiqueta de dominio de los datos asociados de cada envoltorio.
 const WRAP_AD_LABEL: &[u8] = b"inro/key-wrap/x-wing";
 
-/// Longitud del bloque de envoltorios para `n` destinatarios.
+/// Longitud del bloque de envoltorios para `n` destinatarios, firma incluida.
 pub(crate) fn blob_len(n: usize) -> usize {
-    1 + n * ENTRY_LEN
+    1 + n * ENTRY_LEN + SIGNATURE_LEN
 }
 
 /// Longitud máxima que puede declarar una meta. `tx` la usa para rechazar un
 /// `blob_len` absurdo antes de leer nada.
-pub(crate) const MAX_BLOB_LEN: usize = 1 + MAX_RECIPIENTS * ENTRY_LEN;
+pub(crate) const MAX_BLOB_LEN: usize = 1 + MAX_RECIPIENTS * ENTRY_LEN + SIGNATURE_LEN;
 
 /// Clave pública X-Wing de un destinatario.
 #[derive(Clone, PartialEq, Eq)]
@@ -199,14 +207,23 @@ fn wrap_ad(db_id: &[u8; 16]) -> [u8; WRAP_AD_LABEL.len() + 1 + 16] {
     ad
 }
 
-/// El bloque de envoltorios de `data_key` para `recipients`.
+/// El bloque de envoltorios de `data_key` para `recipients`, firmado por
+/// `creator`.
 ///
 /// La aleatoriedad de cada encapsulación (64 bytes: 32 para ML-KEM y 32 para
 /// la clave efímera X25519) sale de `/dev/urandom`, igual que el resto de la
 /// aleatoriedad del crate, y se usa una sola vez.
 ///
 /// `Error::BadFormat` sin destinatarios o con más de `MAX_RECIPIENTS`.
-pub(crate) fn seal_blob(recipients: &[PublicKey], data_key: &[u8; 32], db_id: &[u8; 16]) -> Result<Vec<u8>> {
+/// `Error::BadSignature` si la firma que devuelve `creator` no verifica con
+/// su propia `verifying_key`: mejor fallar al crear que dejar una base que
+/// nadie podrá abrir.
+pub(crate) fn seal_blob(
+    recipients: &[PublicKey],
+    data_key: &[u8; 32],
+    db_id: &[u8; 16],
+    creator: &dyn Signer,
+) -> Result<Vec<u8>> {
     if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
         return Err(Error::BadFormat);
     }
@@ -224,19 +241,27 @@ pub(crate) fn seal_blob(recipients: &[PublicKey], data_key: &[u8; 32], db_id: &[
         blob.extend_from_slice(&ct);
         blob.extend_from_slice(&wrapped);
     }
+    let message = sign::message(db_id, &blob);
+    let signature = creator.sign(&message)?;
+    creator.verifying_key().verify(&message, &signature)?;
+    blob.extend_from_slice(&signature);
     debug_assert_eq!(blob.len(), blob_len(recipients.len()));
     Ok(blob)
 }
 
-/// Saca la clave de datos del bloque de envoltorios con `dec`.
+/// Comprueba la firma de `creator` y saca la clave de datos del bloque de
+/// envoltorios con `dec`.
 ///
 /// `Err(Error::Corrupt { page: first_page, kind: MetaMismatch })` si el bloque
-/// no tiene la forma que su propia cuenta dice. `Err(Error::Decrypt { page:
-/// 0 })` si ninguna entrada es para `dec`, igual que una clave maestra
-/// equivocada en el esquema simétrico.
+/// no tiene la forma que su propia cuenta dice. `Err(Error::BadSignature)`
+/// si la firma no verifica con `creator`; se comprueba ANTES de desencapsular,
+/// así que un bloque fabricado por otro nunca llega a `dec` (que puede ser un
+/// HSM). `Err(Error::Decrypt { page: 0 })` si ninguna entrada es para `dec`,
+/// igual que una clave maestra equivocada en el esquema simétrico.
 pub(crate) fn open_blob(
     blob: &[u8],
     db_id: &[u8; 16],
+    creator: &VerifyingKey,
     dec: &dyn Decapsulator,
     first_page: crate::PageNo,
 ) -> Result<[u8; 32]> {
@@ -245,8 +270,11 @@ pub(crate) fn open_blob(
     if n == 0 || n > MAX_RECIPIENTS || blob.len() != blob_len(n) {
         return Err(malformed);
     }
+    let (unsigned, signature) = blob.split_at(blob.len() - SIGNATURE_LEN);
+    let signature = signature.first_chunk::<SIGNATURE_LEN>().ok_or(malformed)?;
+    creator.verify(&sign::message(db_id, unsigned), signature)?;
     let ad = wrap_ad(db_id);
-    let (entries, rest) = blob[1..].as_chunks::<ENTRY_LEN>();
+    let (entries, rest) = unsigned[1..].as_chunks::<ENTRY_LEN>();
     debug_assert!(rest.is_empty());
     for entry in entries {
         let mut ct = [0u8; CIPHERTEXT_LEN];
@@ -277,54 +305,134 @@ mod tests {
         SecretKey::from_bytes([seed; SECRET_KEY_LEN])
     }
 
+    fn creator() -> SigningKey {
+        SigningKey::from_bytes(&[0x42; SIGNING_KEY_LEN])
+    }
+
+    fn seal(recipients: &[PublicKey], data_key: &[u8; 32], db_id: &[u8; 16]) -> Result<Vec<u8>> {
+        seal_blob(recipients, data_key, db_id, &creator())
+    }
+
+    fn open(blob: &[u8], db_id: &[u8; 16], dec: &dyn Decapsulator) -> Result<[u8; 32]> {
+        open_blob(blob, db_id, &creator().verifying_key(), dec, 3)
+    }
+
+    /// Vuelve a firmar el bloque como si fuera de `db_id`: para probar las
+    /// defensas que hay DETRÁS de la firma, como si quien lo manipula tuviera
+    /// la clave de creador.
+    fn resign(blob: &mut Vec<u8>, db_id: &[u8; 16]) {
+        blob.truncate(blob.len() - SIGNATURE_LEN);
+        let sig = creator().sign(&sign::message(db_id, blob)).unwrap();
+        blob.extend_from_slice(&sig);
+    }
+
     #[test]
     fn every_recipient_recovers_the_data_key() {
         let (a, b) = (key(1), key(2));
         let data_key = [0x5a; 32];
-        let blob = seal_blob(&[a.public_key(), b.public_key()], &data_key, &DB).unwrap();
+        let blob = seal(&[a.public_key(), b.public_key()], &data_key, &DB).unwrap();
         assert_eq!(blob.len(), blob_len(2));
-        assert_eq!(open_blob(&blob, &DB, &a, 3).unwrap(), data_key);
-        assert_eq!(open_blob(&blob, &DB, &b, 3).unwrap(), data_key);
+        assert_eq!(open(&blob, &DB, &a).unwrap(), data_key);
+        assert_eq!(open(&blob, &DB, &b).unwrap(), data_key);
     }
 
     #[test]
     fn a_key_that_is_not_a_recipient_gets_decrypt() {
-        let blob = seal_blob(&[key(1).public_key()], &[1; 32], &DB).unwrap();
-        assert_eq!(open_blob(&blob, &DB, &key(9), 3), Err(Error::Decrypt { page: 0 }));
+        let blob = seal(&[key(1).public_key()], &[1; 32], &DB).unwrap();
+        assert_eq!(open(&blob, &DB, &key(9)), Err(Error::Decrypt { page: 0 }));
     }
 
-    /// El `db_id` entra en los datos asociados: un bloque trasplantado de
-    /// otra base no se abre aunque la clave sea un destinatario.
+    /// El `db_id` entra en la firma: un bloque trasplantado de otra base no
+    /// pasa de ahí.
     #[test]
-    fn the_wrap_is_bound_to_the_database_id() {
+    fn the_signature_is_bound_to_the_database_id() {
         let a = key(1);
-        let blob = seal_blob(&[a.public_key()], &[1; 32], &DB).unwrap();
-        assert_eq!(open_blob(&blob, &[8u8; 16], &a, 3), Err(Error::Decrypt { page: 0 }));
+        let blob = seal(&[a.public_key()], &[1; 32], &DB).unwrap();
+        assert_eq!(open(&blob, &[8u8; 16], &a), Err(Error::BadSignature));
     }
 
+    /// El `db_id` también entra en los datos asociados de cada envoltorio:
+    /// aunque la firma se rehiciera para otra base, la clave no sale.
     #[test]
-    fn a_damaged_entry_only_fails_for_its_own_recipient() {
+    fn the_wrap_is_bound_to_the_database_id_behind_the_signature() {
+        let a = key(1);
+        let mut blob = seal(&[a.public_key()], &[1; 32], &DB).unwrap();
+        resign(&mut blob, &[8u8; 16]);
+        assert_eq!(open(&blob, &[8u8; 16], &a), Err(Error::Decrypt { page: 0 }));
+    }
+
+    /// Cualquier byte cambiado, en una entrada o en la firma, rompe la firma
+    /// para todos los destinatarios.
+    #[test]
+    fn any_change_to_the_blob_breaks_the_signature() {
         let (a, b) = (key(1), key(2));
-        let mut blob = seal_blob(&[a.public_key(), b.public_key()], &[3; 32], &DB).unwrap();
+        let blob = seal(&[a.public_key(), b.public_key()], &[3; 32], &DB).unwrap();
+        for i in [1 + 100, 1 + ENTRY_LEN + 5, blob.len() - SIGNATURE_LEN, blob.len() - 1] {
+            let mut bad = blob.clone();
+            bad[i] ^= 1;
+            assert_eq!(open(&bad, &DB, &a), Err(Error::BadSignature), "byte {i}");
+            assert_eq!(open(&bad, &DB, &b), Err(Error::BadSignature), "byte {i}");
+        }
+    }
+
+    /// Detrás de la firma, una entrada dañada solo falla para su
+    /// destinatario.
+    #[test]
+    fn behind_the_signature_a_damaged_entry_only_fails_for_its_own_recipient() {
+        let (a, b) = (key(1), key(2));
+        let mut blob = seal(&[a.public_key(), b.public_key()], &[3; 32], &DB).unwrap();
         blob[1 + 100] ^= 1;
-        assert_eq!(open_blob(&blob, &DB, &a, 3), Err(Error::Decrypt { page: 0 }));
-        assert_eq!(open_blob(&blob, &DB, &b, 3).unwrap(), [3; 32]);
+        resign(&mut blob, &DB);
+        assert_eq!(open(&blob, &DB, &a), Err(Error::Decrypt { page: 0 }));
+        assert_eq!(open(&blob, &DB, &b).unwrap(), [3; 32]);
+    }
+
+    /// Un bloque firmado por otro creador no llega a desencapsularse: la
+    /// firma se comprueba antes, así que un HSM nunca ve sus textos cifrados.
+    #[test]
+    fn a_blob_from_another_creator_never_reaches_the_decapsulator() {
+        struct MustNotBeCalled;
+        impl Decapsulator for MustNotBeCalled {
+            fn decapsulate(&self, _: &[u8; CIPHERTEXT_LEN]) -> Result<[u8; 32]> {
+                panic!("se desencapsuló un bloque con la firma de otro creador");
+            }
+        }
+        let forger = SigningKey::from_bytes(&[0x66; SIGNING_KEY_LEN]);
+        let blob = seal_blob(&[key(1).public_key()], &[0; 32], &DB, &forger).unwrap();
+        assert_eq!(open(&blob, &DB, &MustNotBeCalled), Err(Error::BadSignature));
+    }
+
+    /// Un `Signer` que firma con una clave distinta de la que anuncia falla
+    /// al crear, no al abrir.
+    #[test]
+    fn a_signer_whose_signature_does_not_match_its_key_fails_at_creation() {
+        struct Liar(SigningKey, SigningKey);
+        impl Signer for Liar {
+            fn verifying_key(&self) -> VerifyingKey {
+                self.0.verifying_key()
+            }
+            fn sign(&self, m: &[u8]) -> Result<[u8; SIGNATURE_LEN]> {
+                self.1.sign(m)
+            }
+        }
+        let liar = Liar(creator(), SigningKey::from_bytes(&[0x66; SIGNING_KEY_LEN]));
+        assert_eq!(seal_blob(&[key(1).public_key()], &[0; 32], &DB, &liar), Err(Error::BadSignature));
     }
 
     #[test]
     fn recipient_count_is_bounded() {
-        assert_eq!(seal_blob(&[], &[0; 32], &DB), Err(Error::BadFormat));
+        assert_eq!(seal(&[], &[0; 32], &DB), Err(Error::BadFormat));
         let many: Vec<PublicKey> = (0..=MAX_RECIPIENTS).map(|i| key(i as u8).public_key()).collect();
-        assert_eq!(seal_blob(&many, &[0; 32], &DB), Err(Error::BadFormat));
+        assert_eq!(seal(&many, &[0; 32], &DB), Err(Error::BadFormat));
     }
 
     #[test]
     fn a_blob_whose_length_contradicts_its_count_is_rejected() {
         let a = key(1);
-        let mut blob = seal_blob(&[a.public_key()], &[0; 32], &DB).unwrap();
+        let mut blob = seal(&[a.public_key()], &[0; 32], &DB).unwrap();
         blob[0] = 2;
-        assert!(matches!(open_blob(&blob, &DB, &a, 3), Err(Error::Corrupt { page: 3, .. })));
-        assert!(matches!(open_blob(&[], &DB, &a, 3), Err(Error::Corrupt { .. })));
+        assert!(matches!(open(&blob, &DB, &a), Err(Error::Corrupt { page: 3, .. })));
+        assert!(matches!(open(&[], &DB, &a), Err(Error::Corrupt { .. })));
     }
 
     /// Un error que no es `Decrypt` (un HSM caído) para la apertura en vez de
@@ -337,8 +445,8 @@ mod tests {
                 Err(Error::Io(crate::IoError::Other(5)))
             }
         }
-        let blob = seal_blob(&[key(1).public_key()], &[0; 32], &DB).unwrap();
-        assert_eq!(open_blob(&blob, &DB, &Down, 3), Err(Error::Io(crate::IoError::Other(5))));
+        let blob = seal(&[key(1).public_key()], &[0; 32], &DB).unwrap();
+        assert_eq!(open(&blob, &DB, &Down), Err(Error::Io(crate::IoError::Other(5))));
     }
 
     #[test]

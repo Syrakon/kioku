@@ -424,7 +424,9 @@ const INITIAL_META_B_PAGE: PageNo = 2;
 
 /// Firma del paso de `Db::create_inner` que genera la clave de datos, la
 /// envuelve y deja `meta.wrapped_key` (y, con destinatarios, `n_pages`)
-/// lista para guardarse.
+/// lista para guardarse. Corre antes de que se escriba la cabecera: todo lo
+/// que pueda fallar sin ser E/S tiene que ir antes de su primera escritura,
+/// para que un fallo deje el almacenamiento intacto.
 type InitKey<'a> = dyn Fn(&dyn Storage, &Geometry, &mut Meta) -> Result<Option<Encryption>> + 'a;
 
 /// Firma del paso de `Db::open_inner` que recupera la clave de datos de la
@@ -504,17 +506,25 @@ impl Db {
     /// Entre 1 y `pq::MAX_RECIPIENTS` destinatarios (`Error::BadFormat` si
     /// no).
     ///
+    /// `creator` firma el bloque de envoltorios (Ed25519 + ML-DSA-65). Quien
+    /// abra la base tendrá que dar su clave de verificación
+    /// (`pq::Signer::verifying_key`), y una base fabricada por otro no se
+    /// abre. La firma se comprueba aquí mismo antes de escribir nada
+    /// (`Error::BadSignature` si no verifica). `creator` puede ser un HSM: la
+    /// clave de firma solo hace falta al crear.
+    ///
     /// La base se escribe con `header::FORMAT_MAJOR_RECIPIENTS`: un binario
     /// anterior a esta feature dice `VersionTooNew` sobre ella. Ocupa
-    /// `1 + 1180 × destinatarios` bytes más, en páginas propias. Ver
-    /// `docs/criptografia.md` §4.3, también para lo que este esquema NO
-    /// garantiza (quién creó la base).
+    /// `1 + 1180 × destinatarios + 3373` bytes más, en páginas propias. Ver
+    /// `docs/criptografia.md` §4.3, también para lo que la firma NO garantiza
+    /// (cuál de los que tienen la clave de datos escribió cada commit).
     #[cfg(feature = "pq")]
     pub fn create_for_recipients(
         storage: Box<dyn Storage>,
         opts: Options,
         algorithm: crate::crypto::Algorithm,
         recipients: &[crate::pq::PublicKey],
+        creator: &dyn crate::pq::Signer,
     ) -> Result<Self> {
         // Antes de `create_inner`: lo que se rechace por los argumentos no
         // puede dejar escrita la cabecera en `storage`.
@@ -526,7 +536,7 @@ impl Db {
         }
         let init = |storage: &dyn Storage, g: &Geometry, meta: &mut Meta| {
             let data_key = crate::crypto::generate_data_key()?;
-            let blob = crate::pq::seal_blob(recipients, &data_key, &g.db_id)?;
+            let blob = crate::pq::seal_blob(recipients, &data_key, &g.db_id, creator)?;
             let blob_len = blob.len() as u32;
             let pages = recipient_pages(FIRST_RECIPIENTS_PAGE, blob_len, g.page_size);
             let ps = g.page_size as usize;
@@ -575,7 +585,6 @@ impl Db {
             meta_a_page: 1,
             meta_b_page: INITIAL_META_B_PAGE,
         };
-        geometry.write(storage.as_ref())?;
 
         let mut meta = Meta {
             txn_id: 1,
@@ -592,7 +601,13 @@ impl Db {
         // Genera la clave de datos y la envuelve ANTES de guardar la meta:
         // `meta.wrapped_key` tiene que estar ya poblado para que las dos
         // ranuras se escriban con él.
+        //
+        // Y antes de escribir la cabecera: lo que puede fallar sin ser E/S
+        // (sortear la clave, la firma del creador con un `pq::Signer` que
+        // falla o miente) falla aquí, con el almacenamiento intacto. Los
+        // `init_key` hacen todo ese trabajo antes de su primera escritura.
         let encryption = init_key(storage.as_ref(), &geometry, &mut meta)?;
+        geometry.write(storage.as_ref())?;
 
         // El prefijo de nonce se sortea aquí, una vez, exactamente igual
         // que en `Db::open`: una base recién creada y una reabierta son la
@@ -652,17 +667,22 @@ impl Db {
     /// el mismo error que una meta manipulada. Ante un `MetaAuth`, compruebe
     /// primero el algoritmo.
     ///
+    /// `creator` es la clave de verificación de quien tuvo que crear la base.
+    /// Su firma se comprueba antes de desencapsular nada, así que un fichero
+    /// fabricado por otro no llega a `decapsulator`.
+    ///
     /// Errores propios de esta vía, además de los de `open`:
     /// `UnsupportedKeyWrap { scheme: 0 }` si la base es simétrica,
-    /// `BadFormat` si no está cifrada o si `opts.encryption` no es `None`, y
-    /// `Decrypt { page: 0 }` si `decapsulator` no es ninguno de sus
-    /// destinatarios.
+    /// `BadFormat` si no está cifrada o si `opts.encryption` no es `None`,
+    /// `BadSignature` si la base no la firmó `creator`, y `Decrypt { page: 0
+    /// }` si `decapsulator` no es ninguno de sus destinatarios.
     #[cfg(feature = "pq")]
     pub fn open_with_decapsulator(
         storage: Box<dyn Storage>,
         opts: Options,
         algorithm: crate::crypto::Algorithm,
         decapsulator: &dyn crate::pq::Decapsulator,
+        creator: &crate::pq::VerifyingKey,
     ) -> Result<Self> {
         if opts.encryption.is_some() {
             return Err(Error::BadFormat);
@@ -670,7 +690,7 @@ impl Db {
         Self::open_inner(storage, opts, &|storage, g, meta| match meta.wrapped_key {
             Some(crate::meta::WrappedKey::Recipients(r)) => {
                 let blob = read_recipients_blob(storage, g, &r)?;
-                let key = crate::pq::open_blob(&blob, &g.db_id, decapsulator, r.first_page)?;
+                let key = crate::pq::open_blob(&blob, &g.db_id, creator, decapsulator, r.first_page)?;
                 Ok(Some(Encryption { key, algorithm }))
             }
             Some(crate::meta::WrappedKey::Symmetric(_)) => {

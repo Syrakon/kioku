@@ -104,6 +104,14 @@ x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "z
 # Ya llega con `x-wing`; directa solo para borrar la semilla que sortea
 # `pq::SecretKey::generate`.
 zeroize = { version = "1.9.0", default-features = false, optional = true }
+# Firma del creador de las bases con destinatarios (`pq::sign`): Ed25519 +
+# ML-DSA-65, las dos obligatorias. `ml-dsa` (RustCrypto, FIPS 204) prohíbe
+# `unsafe` en su código y no está auditado; Ed25519 es la mitad clásica, por si
+# falla. `rand_core` solo para pasarle `/dev/urandom` a la firma con
+# aleatoriedad (`sign::Urandom`), sin `getrandom`. `ed25519-dalek` comparte
+# `curve25519-dalek` con `x-wing`.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["rand_core", "zeroize"], optional = true }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
 
 # Solo para pruebas (tarea 19): las dependencias de desarrollo no cuentan
 # contra la regla de cero dependencias de runtime — no viajan al binario del
@@ -119,10 +127,11 @@ std = []
 encryption = ["dep:chacha20poly1305"]
 aes = ["encryption", "dep:aes-gcm-siv"]
 # Envoltorio post-cuántico de la clave de datos a claves públicas X-Wing
-# (`Db::create_for_recipients`, `Db::open_with_decapsulator`). Necesita `std`
+# (`Db::create_for_recipients`, `Db::open_with_decapsulator`), con la firma
+# del creador (Ed25519 + ML-DSA-65). Necesita `std`
 # porque `Db` solo existe con `std` y la encapsulación sortea de
-# `/dev/urandom`. Sin esta feature no se enlaza nada de X-Wing.
-pq = ["encryption", "std", "dep:x-wing", "dep:zeroize"]
+# `/dev/urandom`. Sin esta feature no se enlaza nada de X-Wing ni de las firmas.
+pq = ["encryption", "std", "dep:x-wing", "dep:zeroize", "dep:ml-dsa", "dep:ed25519-dalek"]
 # Comparativa de la tarea 21 contra SQLite (`tests/size.rs`,
 # `compare_against_sqlite_on_the_same_workload`). Ver el comentario de
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en

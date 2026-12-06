@@ -27,6 +27,7 @@ post-cuántico desde el principio (sección 4.3).
 | Envoltorio de la clave de datos | ChaCha20-Poly1305, nonce de 12 B | 256 bits (clave maestra) | `crypto::wrap_key`/`unwrap_key` | Resiste |
 | Envoltorio a claves públicas (`--features pq`) | X-Wing: X25519 + ML-KEM-768, combinados con SHA3-256 | Pública de 1216 B, privada de 32 B | `pq::seal_blob`/`open_blob` | Resiste mientras ML-KEM-768 resista (sección 4.3) |
 | Envoltorio de la clave de datos bajo el secreto X-Wing (`--features pq`) | ChaCha20-Poly1305, nonce de 12 B | 256 bits (secreto compartido) | `crypto::wrap_key_with_ad` | Resiste |
+| Firma del creador (`--features pq`) | Ed25519 + ML-DSA-65, las dos obligatorias | Verificación de 1984 B, firma de 64 B (dos semillas de 32) | `pq::sign` | Resiste mientras ML-DSA-65 resista (sección 4.3) |
 | Sellado de la meta (MAC) | El algoritmo de página, texto plano vacío | 256 bits (clave de datos) | `crypto::seal_meta`/`verify_meta` | Resiste |
 | Clave de datos y prefijos de nonce | `/dev/urandom` bajo `std`; el llamante bajo `no_std` | — | `crypto::read_random` | No aplica |
 | Detección de escrituras desgarradas | CRC-32 IEEE | — | `crc32.rs` | No es criptografía: no protege frente a nadie |
@@ -156,7 +157,7 @@ sección 4.3 explica cómo los cumple el esquema `1`.
 **Para qué sirve.** La base se crea con las claves públicas de sus
 destinatarios (`Db::create_for_recipients`) y se abre con la privada de
 cualquiera de ellos (`Db::open_with_decapsulator`). Quien crea no necesita
-ningún secreto. Quien abre no tiene por qué tener la privada en el proceso: el
+ningún secreto de los destinatarios, solo su propia clave de firma. Quien abre no tiene por qué tener la privada en el proceso: el
 trait `pq::Decapsulator` recibe el texto cifrado y devuelve el secreto
 compartido, así que la privada puede vivir en un HSM o en un servicio de
 custodia. Con varios destinatarios, lo recomendable es al menos dos: el
@@ -171,7 +172,11 @@ en el esquema `0`. Para cada destinatario:
 2. La clave de datos se envuelve con ChaCha20-Poly1305 bajo ese secreto, con
    datos asociados `"inro/key-wrap/x-wing" || 1 || db_id`.
 
-Al abrir se prueban las entradas en orden. ML-KEM rechaza de forma implícita un
+Después, el creador firma el `db_id` y todas las entradas (ver «Firma del
+creador», más abajo).
+
+Al abrir se comprueba primero la firma del creador, y después se prueban las
+entradas en orden. ML-KEM rechaza de forma implícita un
 texto cifrado que no es para esa clave (da un secreto aleatorio), así que una
 entrada ajena falla al desenvolver y se pasa a la siguiente. Si ninguna abre,
 `Error::Decrypt { page: 0 }`, como con una maestra equivocada. Después se
@@ -188,7 +193,8 @@ esquema `0`.
 2. **Híbrido.** X-Wing combina los secretos de X25519 y ML-KEM-768 con
    SHA3-256 (borrador `draft-connolly-cfrg-xwing-kem`; la implementación sigue
    el 06 y del 06 al 11 no cambia ningún byte).
-3. **Fuera de la meta.** Los envoltorios (`1 + 1180 × n` bytes) van en páginas
+3. **Fuera de la meta.** Los envoltorios y la firma (`1 + 1180 × n + 3373`
+   bytes) van en páginas
    crudas a partir de la 3, saltando la posición definitiva de la meta B. La
    meta guarda en 40..52 la primera página, la longitud y un CRC32
    (`meta::RecipientsRef`). Una base simétrica no crece ni un byte: sigue en
@@ -196,53 +202,77 @@ esquema `0`.
 4. **Esquema en los datos asociados.** Sí, junto con el `db_id`: un envoltorio
    trasplantado de otra base no abre.
 5. **Feature y `unsafe`.** Todo tras `pq` (que activa `encryption` y `std`).
-   `x-wing`, `ml-kem`, `sha3`, `kem` y `module-lattice` prohíben `unsafe`. Lo
+   `x-wing`, `ml-kem`, `ml-dsa`, `sha3`, `kem` y `module-lattice` prohíben
+   `unsafe`. Lo
    llevan las piezas de bajo nivel que comparten casi todos los crates de
    RustCrypto: `curve25519-dalek` (backends SIMD), `keccak`, `hybrid-array`,
    `cmov` (selección en tiempo constante) y `cpufeatures`. Es el mismo caso que
    `chacha20`, que ya usaba `unsafe` en sus backends SIMD con la feature
    `encryption`. inro sigue sin `unsafe` propio.
 
-**Tamaño.** 1181 bytes con un destinatario, 2361 con dos, 3541 con tres.
-Con páginas de 512 B, una base nueva con dos destinatarios ocupa 4 KB en vez
-de 1,5 KB. El tope es `pq::MAX_RECIPIENTS` = 16.
+**Tamaño.** 4554 bytes con un destinatario, 5734 con dos, 6914 con tres: 1180
+por destinatario más 3373 de firma. Con páginas de 512 B, una base nueva con
+dos destinatarios ocupa 8 KB en vez de 1,5 KB. El tope es
+`pq::MAX_RECIPIENTS` = 16.
 
 **Integridad de las páginas de envoltorios.** El CRC32 de la meta solo
 distingue un medio dañado (`Corrupt { kind: Checksum }` en la página 3) de una
-clave equivocada. La autenticidad viene de dos sitios: el AEAD de cada
-envoltorio y el tag de la meta, que cubre la referencia y el CRC. Si alguien
-cambia un envoltorio y arregla el CRC, el resultado depende de quién abra:
-
-- Otro destinatario, cuya entrada está intacta, desenvuelve la clave de datos,
-  el tag de la meta no cuadra y la apertura da `Corrupt { kind: MetaAuth }`.
-- El destinatario de la entrada alterada no puede desenvolverla. El tag de la
-  meta no llega a comprobarse, porque sin clave de datos no hay con qué, y la
-  apertura da `Decrypt { page: 0 }`, igual que con una clave equivocada.
-
-En los dos casos la apertura falla; lo que no siempre se puede es distinguir
-la manipulación de una clave que no es destinataria.
+manipulación o una clave equivocada. La autenticidad viene de tres sitios: la
+firma del creador sobre el bloque entero, el AEAD de cada envoltorio y el tag
+de la meta, que cubre la referencia y el CRC. Si alguien cambia un envoltorio
+y arregla el CRC, la firma no verifica y la apertura da `BadSignature` para
+todos los destinatarios, también para el dueño de la entrada alterada, antes
+de desencapsular nada.
 
 **Algoritmo equivocado.** El fichero no guarda el `algorithm` de las páginas,
 ni en este esquema ni en el simétrico. Abrir con uno distinto del de la
 creación da `Corrupt { kind: MetaAuth }`, el mismo error que una meta
 manipulada, porque el tag se comprueba con el algoritmo que se pasa.
 
-**Lo que este esquema NO garantiza: quién creó la base.** Con el esquema `0`,
-solo quien tiene la maestra puede fabricar un fichero que abra. Con claves
-públicas, cualquiera que tenga la pública de un destinatario puede crear una
-base entera, con su propia clave de datos, que la privada abre sin quejarse.
-Si quien abre necesita saber quién escribió la base, hace falta firmarla
-(ML-DSA, por ejemplo), y eso queda fuera de este esquema.
+**Firma del creador.** Con claves públicas, cualquiera que tenga la pública
+de un destinatario podría crear una base entera, con su propia clave de datos,
+que la privada abre sin quejarse. Para cerrar ese hueco, quien crea la base
+firma el bloque de envoltorios con una firma híbrida:
+
+- **Qué se firma:** `"inro/creator-signature/ed25519+ml-dsa-65" || 1 ||
+  db_id || cuenta y entradas`. Basta con eso: la clave de datos solo sale de
+  esas entradas, y sin ella nadie escribe una meta cuyo tag cuadre.
+- **Híbrida y obligatoria:** Ed25519 (RFC 8032, verificación estricta) y
+  ML-DSA-65 (FIPS 204, categoría 3 como ML-KEM-768, firma con aleatoriedad de
+  `/dev/urandom` y contexto vacío). Tienen que verificar las dos: si ML-DSA o
+  su implementación fallan, sigue Ed25519 frente a un atacante clásico. Es
+  obligatoria en el formato 4: una firma opcional dejaría sin protección a
+  quien abriera sin comprobarla.
+- **Quién la comprueba:** `Db::open_with_decapsulator` recibe la clave de
+  verificación del creador (`pq::VerifyingKey`), que el fichero no guarda, y
+  comprueba la firma antes de desencapsular nada. Un fichero fabricado por
+  otro da `Error::BadSignature` y nunca llega al HSM.
+- **Fuera del proceso:** igual que `Decapsulator`, el trait `pq::Signer` deja
+  la clave de firma en un HSM. Solo hace falta al crear la base.
+  `Db::create_for_recipients` verifica la firma que devuelve el `Signer` con
+  su propia clave de verificación antes de escribir nada, así que un HSM mal
+  configurado falla al crear y no deja ningún fichero a medias.
+
+**Lo que la firma NO garantiza.**
+
+- Cuál de los que tienen la clave de datos escribió cada commit. El creador y
+  todos los destinatarios pueden escribir, y la firma sigue siendo válida. Si
+  algunos solo deben leer, los permisos tienen que imponerse fuera de inro
+  (en el servidor que da acceso a la base) o con una firma de cada commit,
+  que este esquema no tiene.
+- Que la base no se devuelva entera a una versión anterior firmada por el
+  mismo creador. Es el mismo límite que sin firma.
 
 **Riesgos que se aceptan.**
 
-- `ml-kem` no tiene auditoría independiente (lo dice su README). El diseño
-  híbrido es la mitigación: un fallo en ML-KEM deja X25519, que resiste a un
-  atacante clásico.
+- `ml-kem` y `ml-dsa` no tienen auditoría independiente (lo dicen sus README).
+  El diseño híbrido es la mitigación: un fallo en ML-KEM deja X25519, y uno en
+  ML-DSA deja Ed25519, que resisten a un atacante clásico.
 - X-Wing sigue siendo un borrador individual del IETF, no un RFC. Si el RFC
   final cambiara algún byte, haría falta un esquema `2`, no reescribir el `1`.
 - Las claves privadas no tienen el mismo tratamiento en todas partes:
-  `pq::SecretKey` borra la semilla al soltarse (`zeroize` de `x-wing`), pero la
+  `pq::SecretKey` y `pq::SigningKey` borran sus semillas al soltarse (`zeroize`
+  de `x-wing`, `ml-dsa` y `ed25519-dalek`), pero la
   clave de datos y los secretos intermedios no se borran, igual que en el
   esquema `0`.
 

@@ -183,9 +183,21 @@ pub enum Error {
     /// `Db::open_with_decapsulator` sobre una simétrica (`scheme: 0`). Y el
     /// de abrir una base con destinatarios en un build sin la feature `pq`.
     UnsupportedKeyWrap { scheme: u8 },
-    /// Una clave pública X-Wing que no decodifica: la parte ML-KEM-768 no
-    /// pasa la comprobación de FIPS 203 (`pq::PublicKey::from_bytes`).
+    /// Una clave pública que no decodifica. En `pq::PublicKey::from_bytes`,
+    /// la parte ML-KEM-768 no pasa la comprobación de FIPS 203. En
+    /// `pq::VerifyingKey::from_bytes`, la parte Ed25519 no es un punto válido
+    /// o es de orden pequeño.
     InvalidPublicKey,
+    /// La firma del creador de una base con destinatarios no verifica con la
+    /// clave que se ha dado a `Db::open_with_decapsulator`: la base no la
+    /// creó esa clave, o alguien cambió el bloque de envoltorios y arregló
+    /// su CRC (un daño accidental lo para antes el CRC, con `Corrupt`). No se
+    /// puede distinguir un caso del otro.
+    ///
+    /// También al crear (`Db::create_for_recipients`), si el `pq::Signer`
+    /// devuelve una firma que no verifica con su propia clave de
+    /// verificación. En ese caso no se escribe nada.
+    BadSignature,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

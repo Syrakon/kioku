@@ -1,12 +1,12 @@
 //! Bases con la clave de datos envuelta para claves públicas X-Wing
 //! (`Db::create_for_recipients`, `Db::open_with_decapsulator`), de punta a
-//! punta: crear, escribir, reabrir con cada destinatario, y lo que tiene que
-//! fallar.
+//! punta: crear, escribir, reabrir con cada destinatario, la firma del
+//! creador, y lo que tiene que fallar.
 #![cfg(feature = "pq")]
 
 use std::sync::Arc;
 
-use inro::pq::{Decapsulator, SecretKey, CIPHERTEXT_LEN};
+use inro::pq::{Decapsulator, SecretKey, Signer, SigningKey, VerifyingKey, CIPHERTEXT_LEN, SIGNATURE_LEN};
 use inro::storage::MemStorage;
 use inro::{Algorithm, CorruptKind, Db, Encryption, Error, Options, Storage};
 
@@ -20,11 +20,20 @@ fn key(seed: u8) -> SecretKey {
     SecretKey::from_bytes([seed; 32])
 }
 
+/// El creador de todas las bases de estas pruebas.
+fn creator() -> SigningKey {
+    SigningKey::from_bytes(&[0x42; 64])
+}
+
+fn vk() -> VerifyingKey {
+    creator().verifying_key()
+}
+
 /// Crea una base para `recipients`, escribe unas cuantas claves y la cierra.
 fn create_with(page_size: u32, recipients: &[&SecretKey]) -> Arc<MemStorage> {
     let s = Arc::new(MemStorage::new());
     let pks: Vec<_> = recipients.iter().map(|k| k.public_key()).collect();
-    let db = Db::create_for_recipients(Box::new(s.clone()), opts(page_size), ALG, &pks).unwrap();
+    let db = Db::create_for_recipients(Box::new(s.clone()), opts(page_size), ALG, &pks, &creator()).unwrap();
     let mut tx = db.begin_write().unwrap();
     for i in 0u32..200 {
         tx.put(0x01, &i.to_be_bytes(), b"valor secreto").unwrap();
@@ -47,7 +56,7 @@ fn every_recipient_opens_the_database() {
     let (a, b) = (key(1), key(2));
     let s = create_with(512, &[&a, &b]);
     for k in [&a, &b] {
-        let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k).unwrap();
+        let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k, &vk()).unwrap();
         assert_contents(&db);
         assert!(db.audit_pages().unwrap());
     }
@@ -56,7 +65,7 @@ fn every_recipient_opens_the_database() {
 #[test]
 fn a_key_that_is_not_a_recipient_cannot_open_it() {
     let s = create_with(512, &[&key(1)]);
-    let r = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &key(9));
+    let r = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &key(9), &vk());
     assert!(matches!(r, Err(Error::Decrypt { page: 0 })));
 }
 
@@ -69,16 +78,16 @@ fn the_pages_are_encrypted() {
     assert!(!bytes.windows(13).any(|w| w == b"valor secreto"));
 }
 
-/// Con páginas de 512 B, tres destinatarios ocupan 3541 bytes: siete
-/// páginas que cruzan la posición definitiva de la meta B (la 8). El bloque
-/// la salta, la meta B se reubica en el primer commit y la base sigue
+/// Con páginas de 512 B, tres destinatarios y la firma ocupan 6914 bytes:
+/// catorce páginas que cruzan la posición definitiva de la meta B (la 8). El
+/// bloque la salta, la meta B se reubica en el primer commit y la base sigue
 /// abriendo y auditando limpia, también tras más escrituras.
 #[test]
 fn a_blob_that_crosses_the_meta_b_target_still_works() {
     let ks = [key(1), key(2), key(3)];
     let s = create_with(512, &[&ks[0], &ks[1], &ks[2]]);
     for k in &ks {
-        let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k).unwrap();
+        let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k, &vk()).unwrap();
         assert_contents(&db);
         let mut tx = db.begin_write().unwrap();
         for i in 1000u32..3000 {
@@ -87,7 +96,7 @@ fn a_blob_that_crosses_the_meta_b_target_still_works() {
         tx.commit().unwrap();
         assert!(db.audit_pages().unwrap());
     }
-    let db = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &ks[2]).unwrap();
+    let db = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &ks[2], &vk()).unwrap();
     assert_contents(&db);
     assert!(db.audit_pages().unwrap());
 }
@@ -97,7 +106,7 @@ fn works_with_every_page_size() {
     for ps in [512u32, 1024, 2048, 4096, 32768] {
         let (a, b) = (key(1), key(2));
         let s = create_with(ps, &[&a, &b]);
-        let db = Db::open_with_decapsulator(Box::new(s), opts(ps), ALG, &b).unwrap();
+        let db = Db::open_with_decapsulator(Box::new(s), opts(ps), ALG, &b, &vk()).unwrap();
         assert_contents(&db);
         assert!(db.audit_pages().unwrap(), "page_size {ps}");
     }
@@ -139,14 +148,14 @@ fn each_open_path_rejects_the_other_scheme() {
     let sym = Arc::new(MemStorage::new());
     drop(Db::create(Box::new(sym.clone()), with_master).unwrap());
     assert!(matches!(
-        Db::open_with_decapsulator(Box::new(sym), opts(512), ALG, &key(1)),
+        Db::open_with_decapsulator(Box::new(sym), opts(512), ALG, &key(1), &vk()),
         Err(Error::UnsupportedKeyWrap { scheme: 0 })
     ));
 
     let plain = Arc::new(MemStorage::new());
     drop(Db::create(Box::new(plain.clone()), opts(512)).unwrap());
     assert!(matches!(
-        Db::open_with_decapsulator(Box::new(plain), opts(512), ALG, &key(1)),
+        Db::open_with_decapsulator(Box::new(plain), opts(512), ALG, &key(1), &vk()),
         Err(Error::BadFormat)
     ));
 }
@@ -154,9 +163,9 @@ fn each_open_path_rejects_the_other_scheme() {
 #[test]
 fn a_master_key_and_recipients_together_are_refused() {
     let with_master = Options { encryption: Some(Encryption { key: [3; 32], algorithm: ALG }), ..opts(512) };
-    let r = Db::create_for_recipients(Box::new(MemStorage::new()), with_master, ALG, &[key(1).public_key()]);
+    let r = Db::create_for_recipients(Box::new(MemStorage::new()), with_master, ALG, &[key(1).public_key()], &creator());
     assert!(matches!(r, Err(Error::BadFormat)));
-    let r = Db::create_for_recipients(Box::new(MemStorage::new()), opts(512), ALG, &[]);
+    let r = Db::create_for_recipients(Box::new(MemStorage::new()), opts(512), ALG, &[], &creator());
     assert!(matches!(r, Err(Error::BadFormat)));
 }
 
@@ -168,7 +177,7 @@ fn a_bad_recipient_count_writes_nothing() {
     let too_many: Vec<_> = (0..=inro::pq::MAX_RECIPIENTS).map(|i| key(i as u8).public_key()).collect();
     for recipients in [&[][..], &too_many[..]] {
         let s = Arc::new(MemStorage::new());
-        let r = Db::create_for_recipients(Box::new(Arc::clone(&s)), opts(512), ALG, recipients);
+        let r = Db::create_for_recipients(Box::new(Arc::clone(&s)), opts(512), ALG, recipients, &creator());
         assert!(matches!(r, Err(Error::BadFormat)));
         assert!(s.snapshot().is_empty(), "{} destinatarios: el almacenamiento no está vacío", recipients.len());
     }
@@ -183,25 +192,22 @@ fn a_damaged_wrap_page_is_reported_as_corruption() {
     let mut bytes = s.snapshot();
     bytes[3 * 512 + 100] ^= 1;
     s.restore(bytes);
-    let r = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &a);
+    let r = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &a, &vk());
     assert!(matches!(r, Err(Error::Corrupt { page: 3, kind: CorruptKind::Checksum })));
 }
 
-/// El tag de la meta cubre `blob_crc` (bytes 48..52). Se daña la entrada
-/// del destinatario A y se arregla el CRC del bloque en las dos ranuras, con
-/// sus CRC de ranura: el bloque se lee bien y B desenvuelve su clave, pero
-/// el tag ya no cuadra y la apertura se para con `MetaAuth`.
+/// Quien cambia una entrada y arregla el CRC del bloque en las dos ranuras
+/// (con sus CRC de ranura) pasa el CRC, pero no la firma: la apertura se para
+/// con `BadSignature` para TODOS los destinatarios, también para el dueño de
+/// la entrada cambiada, y antes de desencapsular nada.
 #[test]
-fn the_recipients_reference_is_authenticated() {
+fn a_tampered_blob_with_a_fixed_crc_fails_the_signature() {
     let (a, b) = (key(1), key(2));
     let s = create_with(512, &[&a, &b]);
     let mut bytes = s.snapshot();
-    let blob_len = 1 + 2 * 1180;
-    let blob_start = 3 * 512;
-    bytes[blob_start + 10] ^= 1;
-    // Con 2361 bytes y páginas de 512, el bloque va en las páginas 3..8
-    // seguidas (no cruza la 8), así que es un tramo contiguo del fichero.
-    let new_crc = inro_crc(&bytes[blob_start..blob_start + blob_len]);
+    let blob_len = 1 + 2 * 1180 + SIGNATURE_LEN;
+    bytes[3 * 512 + 10] ^= 1;
+    let new_crc = inro_crc(&read_blob(&bytes, blob_len));
     // La meta B ya no está en la página 2: las 200 claves llevan el fichero
     // más allá de 4 KB y el commit la reubicó. Su página la dice la cabecera.
     let meta_b = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
@@ -213,8 +219,26 @@ fn the_recipients_reference_is_authenticated() {
         bytes[end - 4..end].copy_from_slice(&crc.to_le_bytes());
     }
     s.restore(bytes);
-    let r = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &b);
-    assert!(matches!(r, Err(Error::Corrupt { kind: CorruptKind::MetaAuth, .. })), "{:?}", r.err());
+    for k in [&a, &b] {
+        let r = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k, &vk());
+        assert!(matches!(r, Err(Error::BadSignature)), "{:?}", r.err());
+    }
+}
+
+/// El bloque de envoltorios de un fichero con páginas de 512 B: páginas
+/// consecutivas desde la 3, saltando la 8 (la posición definitiva de la meta
+/// B), como `tx::recipient_pages`.
+fn read_blob(bytes: &[u8], len: usize) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(len);
+    let mut page = 3usize;
+    while blob.len() < len {
+        if page != 8 {
+            let take = core::cmp::min(512, len - blob.len());
+            blob.extend_from_slice(&bytes[page * 512..page * 512 + take]);
+        }
+        page += 1;
+    }
+    blob
 }
 
 /// CRC32 IEEE, el mismo que usa el formato. Copiado aquí porque `crc32` no
@@ -242,7 +266,7 @@ fn a_delegating_decapsulator_opens_the_database() {
     }
     let a = key(1);
     let s = create_with(512, &[&a]);
-    let db = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &Hsm(a)).unwrap();
+    let db = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &Hsm(a), &vk()).unwrap();
     assert_contents(&db);
 }
 
@@ -254,24 +278,85 @@ fn the_wraps_survive_many_sessions() {
     let s = create_with(512, &[&a, &b]);
     for round in 0u32..5 {
         let k = if round % 2 == 0 { &a } else { &b };
-        let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k).unwrap();
+        let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, k, &vk()).unwrap();
         let mut tx = db.begin_write().unwrap();
         tx.put(0x03, &round.to_be_bytes(), b"x").unwrap();
         tx.commit().unwrap();
     }
-    let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, &b).unwrap();
+    let db = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, &b, &vk()).unwrap();
     assert_contents(&db);
     assert!(db.audit_pages().unwrap());
     assert!(s.len().unwrap() > 0);
 }
 
 /// Tamaño de una base recién creada con dos destinatarios y páginas de
-/// 512 B: cabecera y dos metas (3 páginas) más 2361 bytes de envoltorios
-/// (5 páginas), 4 KB en total. Es la cifra que da `docs/criptografia.md`.
+/// 512 B: cabecera y dos metas (3 páginas) más 5734 bytes de envoltorios y
+/// firma (12 páginas, saltando la 8), 8 KB en total. Es la cifra que da
+/// `docs/criptografia.md`.
 #[test]
-fn a_fresh_two_recipient_database_is_4_kb() {
+fn a_fresh_two_recipient_database_is_8_kb() {
     let s = Arc::new(MemStorage::new());
     let pks = [key(1).public_key(), key(2).public_key()];
-    drop(Db::create_for_recipients(Box::new(s.clone()), opts(512), ALG, &pks).unwrap());
-    assert_eq!(s.len().unwrap(), 8 * 512);
+    drop(Db::create_for_recipients(Box::new(s.clone()), opts(512), ALG, &pks, &creator()).unwrap());
+    assert_eq!(s.len().unwrap(), 16 * 512);
+}
+
+/// Lo que la firma viene a impedir: alguien que tiene la clave pública de un
+/// destinatario fabrica una base entera, con su propia clave de datos. El
+/// destinatario podría desencapsularla, pero la firma no es del creador
+/// esperado y la apertura se para con `BadSignature`.
+#[test]
+fn a_database_forged_with_a_recipient_public_key_is_refused() {
+    let a = key(1);
+    let forger = SigningKey::from_bytes(&[0x66; 64]);
+    let s = Arc::new(MemStorage::new());
+    let db = Db::create_for_recipients(Box::new(s.clone()), opts(512), ALG, &[a.public_key()], &forger).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.put(0x01, b"k", b"falso").unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let r = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, &a, &vk());
+    assert!(matches!(r, Err(Error::BadSignature)), "{:?}", r.err());
+    // Con la clave del falsificador sí abre: la firma es suya.
+    assert!(Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &a, &forger.verifying_key()).is_ok());
+}
+
+/// Un `Signer` que firma con una clave distinta de la que anuncia (un HSM
+/// mal configurado) falla al crear y no deja nada escrito: ni cabecera ni
+/// envoltorios.
+#[test]
+fn a_signer_that_does_not_match_its_key_writes_nothing() {
+    struct Misconfigured(SigningKey, SigningKey);
+    impl Signer for Misconfigured {
+        fn verifying_key(&self) -> VerifyingKey {
+            self.0.verifying_key()
+        }
+        fn sign(&self, m: &[u8]) -> inro::Result<[u8; SIGNATURE_LEN]> {
+            self.1.sign(m)
+        }
+    }
+    let signer = Misconfigured(creator(), SigningKey::from_bytes(&[0x66; 64]));
+    let s = Arc::new(MemStorage::new());
+    let r = Db::create_for_recipients(Box::new(s.clone()), opts(512), ALG, &[key(1).public_key()], &signer);
+    assert!(matches!(r, Err(Error::BadSignature)));
+    assert!(s.snapshot().is_empty());
+}
+
+/// Un `Signer` que falla (un HSM que no responde) tampoco deja nada escrito,
+/// y su error llega tal cual.
+#[test]
+fn a_failing_signer_writes_nothing() {
+    struct Down;
+    impl Signer for Down {
+        fn verifying_key(&self) -> VerifyingKey {
+            vk()
+        }
+        fn sign(&self, _: &[u8]) -> inro::Result<[u8; SIGNATURE_LEN]> {
+            Err(Error::Io(inro::IoError::Other(5)))
+        }
+    }
+    let s = Arc::new(MemStorage::new());
+    let r = Db::create_for_recipients(Box::new(s.clone()), opts(512), ALG, &[key(1).public_key()], &Down);
+    assert!(matches!(r, Err(Error::Io(inro::IoError::Other(5)))));
+    assert!(s.snapshot().is_empty());
 }
