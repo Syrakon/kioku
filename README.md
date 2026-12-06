@@ -41,9 +41,15 @@ delete by source, explicit training, multi-database search with a relevance
 threshold, provenance on every hit, and an invariant checker. Recall@10 is
 1.0 flat against the stored int8 vectors and 0.999 with IVF at 100,000
 vectors. Phase 4 measured cost on synthetic data (`cargo run --release
---example medidas`): about 1 KB per vector at D = 768, about 32 KiB of RAM
-per open database, and 5 ms per query with IVF at 100,000 vectors against
-28 ms flat.
+--example medidas`): about 1 KB per vector at D = 768, and 5 ms per query
+with IVF at 100,000 vectors against 28 ms flat.
+
+RAM per open database is about 94 KiB fixed, plus what searches leave
+behind: the in-RAM index (up to ~130 B per vector at D = 768) and a page
+cache of 1,024 pages (at most 4 MiB with 4 KB pages). A database of 2,000
+vectors at D = 384 holds ~887 KiB once queried, 84 % of it cache. A
+`Budget` caps the total across open databases, releasing idle page caches
+first and in-RAM indexes only after; there is no cap by default.
 
 Underneath is the engine inherited from inro — copy-on-write B+tree, free list, single-writer
 transactions with lock-free readers, range delete by subtree unlink, per-page
