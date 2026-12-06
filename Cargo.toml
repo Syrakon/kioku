@@ -1,6 +1,6 @@
 [package]
 name = "inro"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Minimum-footprint embedded key-value database engine, in pure Rust: copy-on-write B+tree, single-writer transactions with lock-free readers, and an optional rollup layer for time series."
@@ -174,3 +174,9 @@ audit = ["std"]
 # estaban, y el histograma, el sketch de top-K y la codificación de agregados
 # se escriben a mano.
 rollup = []
+
+# docs.rs compila solo con las features por defecto. Se activan las de
+# cifrado para que `inro::pq` y los métodos con clave salgan en la
+# documentación. `bench-sqlite` queda fuera: solo sirve a `tests/size.rs`.
+[package.metadata.docs.rs]
+features = ["aes", "pq"]

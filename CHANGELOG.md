@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+### Documentación
+
+- docs.rs genera la documentación con las features `aes` y `pq`, así que
+  `inro::pq` y las APIs de cifrado aparecen. En la 0.7.0 solo salían las
+  features por defecto. El código no cambia.
+
 ## 0.7.0
 
 > **`pq` es experimental.** X-Wing sigue siendo un borrador del IETF y
