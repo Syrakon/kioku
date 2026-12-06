@@ -297,17 +297,91 @@ impl Query {
     /// sin popcount ni divisiones: idéntico bit a bit salvo con un `ipo` no
     /// válido, donde puede dar −0 en vez de 0.
     pub fn estimate_scan(&self, bits: &[u8], f: &Factors) -> f32 {
+        self.finish_scan(self.weighted(bits), f)
+    }
+
+    /// `Σ u_i` sobre los bits a 1 de `bits`, por la tabla `lut`. El código
+    /// se lee de ocho en ocho bytes: una carga de `u64` en vez de ocho de
+    /// `u8`, que con la tabla ocupando la L1 entera son la mitad de las
+    /// cargas del bucle.
+    fn weighted(&self, bits: &[u8]) -> u32 {
         let mut weighted = 0u32;
-        for (row, &b) in self.lut.iter().zip(bits) {
+        let (rows8, rows_rest) = self.lut.as_chunks::<8>();
+        let (bits8, bits_rest) = bits.as_chunks::<8>();
+        for (rows, w) in rows8.iter().zip(bits8) {
+            let w = u64::from_le_bytes(*w);
+            for (k, row) in rows.iter().enumerate() {
+                weighted += u32::from(row[((w >> (8 * k)) & 0xff) as usize]);
+            }
+        }
+        for (row, &b) in rows_rest.iter().zip(bits_rest) {
             weighted += u32::from(row[usize::from(b)]);
         }
+        weighted
+    }
+
+    /// [`weighted`](Self::weighted) de cuatro códigos a la vez, en una sola
+    /// pasada por la tabla: cada fila de `lut` se lee para los cuatro
+    /// mientras sigue en L1, en vez de recorrer los 32 KB de tabla (a
+    /// D = 1024) una vez por código.
+    fn weighted4(&self, bits: [&[u8]; 4]) -> [u32; 4] {
+        let mut acc = [0u32; 4];
+        let (rows8, rows_rest) = self.lut.as_chunks::<8>();
+        let (b0, r0) = bits[0].as_chunks::<8>();
+        let (b1, r1) = bits[1].as_chunks::<8>();
+        let (b2, r2) = bits[2].as_chunks::<8>();
+        let (b3, r3) = bits[3].as_chunks::<8>();
+        for ((((rows, w0), w1), w2), w3) in rows8.iter().zip(b0).zip(b1).zip(b2).zip(b3) {
+            let ws = [u64::from_le_bytes(*w0), u64::from_le_bytes(*w1), u64::from_le_bytes(*w2), u64::from_le_bytes(*w3)];
+            for (k, row) in rows.iter().enumerate() {
+                for (a, w) in acc.iter_mut().zip(ws) {
+                    *a += u32::from(row[((w >> (8 * k)) & 0xff) as usize]);
+                }
+            }
+        }
+        for (a, rest) in acc.iter_mut().zip([r0, r1, r2, r3]) {
+            for (row, &b) in rows_rest.iter().zip(rest) {
+                *a += u32::from(row[usize::from(b)]);
+            }
+        }
+        acc
+    }
+
+    /// [`estimate_scan`](Self::estimate_scan) de cuatro códigos: el mismo
+    /// valor, bit a bit, que cuatro llamadas sueltas.
+    pub fn estimate_scan4(&self, bits: [&[u8]; 4], f: [&Factors; 4]) -> [f32; 4] {
+        let w = self.weighted4(bits);
+        [
+            self.finish_scan(w[0], f[0]),
+            self.finish_scan(w[1], f[1]),
+            self.finish_scan(w[2], f[2]),
+            self.finish_scan(w[3], f[3]),
+        ]
+    }
+
+    /// [`estimate_l2_scan`](Self::estimate_l2_scan) de cuatro códigos.
+    pub fn estimate_l2_scan4(&self, bits: [&[u8]; 4], f: [&Factors; 4]) -> [f32; 4] {
+        let est = self.estimate_scan4(bits, f);
+        [
+            self.l2_from_estimate(est[0], f[0]),
+            self.l2_from_estimate(est[1], f[1]),
+            self.l2_from_estimate(est[2], f[2]),
+            self.l2_from_estimate(est[3], f[3]),
+        ]
+    }
+
+    fn finish_scan(&self, weighted: u32, f: &Factors) -> f32 {
         let s = self.lo * f.ones as f32 + self.delta * weighted as f32;
         f.scale * (2.0 * s - self.sum_quant) * self.inv_sqrt_n
     }
 
+    fn l2_from_estimate(&self, est: f32, f: &Factors) -> f32 {
+        (f.rnorm * f.rnorm + self.norm_sq - 2.0 * est).max(0.0)
+    }
+
     /// [`estimate_l2`](Self::estimate_l2) para el escaneo.
     pub fn estimate_l2_scan(&self, bits: &[u8], f: &Factors) -> f32 {
-        (f.rnorm * f.rnorm + self.norm_sq - 2.0 * self.estimate_scan(bits, f)).max(0.0)
+        self.l2_from_estimate(self.estimate_scan(bits, f), f)
     }
 
     /// [`error_bound_eps`](Self::error_bound_eps) para el escaneo, sin
@@ -407,6 +481,40 @@ mod tests {
                 (0..4).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 24) as f32).sum::<f32>() - 2.0
             })
             .collect()
+    }
+
+    /// `estimate_scan4` y `estimate_l2_scan4` dan, bit a bit, lo mismo que
+    /// cuatro llamadas sueltas a sus parejas de uno en uno, en cualquier
+    /// posición del grupo: un índice cruzado entre los cuatro códigos o
+    /// entre sus factores daría un valor distinto en alguna posición.
+    #[test]
+    fn the_four_code_scan_matches_four_single_scans() {
+        for dim in [1usize, 63, 64, 100, 384, 768, 1024] {
+            let rot = Rotation::new(dim, 0x4C0D).unwrap();
+            let mut r = SplitMix64::new(dim as u64 ^ 0x44);
+            let mut codes: Vec<Vec<u8>> = (0..11)
+                .map(|_| encode(&rot, &gaussianish(dim, &mut r)).unwrap())
+                .collect();
+            let mut bad = codes[0].clone();
+            let at = bad.len() - 4;
+            bad[at..].copy_from_slice(&f32::NAN.to_le_bytes());
+            codes.push(bad);
+            let parsed: Vec<Code<'_>> = codes.iter().map(|b| Code::parse(b, dim).unwrap()).collect();
+            let factors: Vec<Factors> = parsed.iter().map(Code::factors).collect();
+            let q = Query::new(&rot, &gaussianish(dim, &mut r)).unwrap();
+            for g in 0..parsed.len() - 3 {
+                let bits = [0, 1, 2, 3].map(|i| parsed[g + i].bit_bytes());
+                let fs = [0, 1, 2, 3].map(|i| &factors[g + i]);
+                let ip = q.estimate_scan4(bits, fs);
+                let l2 = q.estimate_l2_scan4(bits, fs);
+                for i in 0..4 {
+                    let one = q.estimate_scan(bits[i], fs[i]);
+                    assert_eq!(ip[i].to_bits(), one.to_bits(), "D={dim}, grupo {g}, código {i}");
+                    let one = q.estimate_l2_scan(bits[i], fs[i]);
+                    assert_eq!(l2[i].to_bits(), one.to_bits(), "D={dim}, grupo {g}, código {i}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
 use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
 use crate::quant::padded_dim;
-use crate::quant::rabitq::{Code, Query};
+use crate::quant::rabitq::{Code, Factors, Query};
 use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
@@ -159,8 +159,7 @@ impl Collection {
             clk.lap(Phase::Cursor);
             codes += list.ids.len() as u64;
             let stride = padded_dim(dim) / 8;
-            for ((&id, bits), f) in list.ids.iter().zip(list.bits.chunks_exact(stride)).zip(&list.factors) {
-                let est = if l2 { -q.estimate_l2_scan(bits, f) } else { q.estimate_scan(bits, f) + add };
+            let mut take = |id: u64, est: f32, f: &Factors| {
                 if self.info.rerank {
                     let bound = bound_scale * q.error_bound_scan(f, RERANK_EPS);
                     lower.push(est - bound);
@@ -170,6 +169,30 @@ impl Collection {
                 } else {
                     cands.push(Candidate { id, est, bound: 0.0 });
                 }
+            };
+            // De cuatro en cuatro (una pasada por la tabla de la consulta
+            // para los cuatro) y el resto suelto. Mismo orden de `take` que
+            // uno a uno: `lower` y `cands` quedan idénticos.
+            let (ids4, ids_rest) = list.ids.as_chunks::<4>();
+            let bits4 = list.bits.chunks_exact(4 * stride);
+            let bits_rest = bits4.remainder();
+            let (fs4, fs_rest) = list.factors.as_chunks::<4>();
+            for ((ids, bits), fs) in ids4.iter().zip(bits4).zip(fs4) {
+                let b: [&[u8]; 4] = [
+                    &bits[..stride],
+                    &bits[stride..2 * stride],
+                    &bits[2 * stride..3 * stride],
+                    &bits[3 * stride..],
+                ];
+                let f = [&fs[0], &fs[1], &fs[2], &fs[3]];
+                let est = if l2 { q.estimate_l2_scan4(b, f).map(|e| -e) } else { q.estimate_scan4(b, f).map(|e| e + add) };
+                for i in 0..4 {
+                    take(ids[i], est[i], f[i]);
+                }
+            }
+            for ((&id, bits), f) in ids_rest.iter().zip(bits_rest.chunks_exact(stride)).zip(fs_rest) {
+                let est = if l2 { -q.estimate_l2_scan(bits, f) } else { q.estimate_scan(bits, f) + add };
+                take(id, est, f);
             }
             clk.lap(Phase::Estimate);
         }
