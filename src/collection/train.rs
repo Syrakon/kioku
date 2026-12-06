@@ -53,6 +53,7 @@ impl Collection {
     /// Entrena (o reentrena) el índice IVF. Necesita los vectores int8:
     /// `TrainNeedsVectors` si la colección está vacía o no guarda re-rank.
     pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport> {
+        let _in_use = self.enter_budget(super::budget::tick());
         if !self.info.rerank {
             return Err(Error::TrainNeedsVectors);
         }

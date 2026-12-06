@@ -10,6 +10,7 @@
 //! Fase 2: índice plano. Todos los códigos viven en la lista 0 y la búsqueda
 //! los recorre enteros; la fase 3 añade IVF sin cambiar este formato.
 
+mod budget;
 mod check;
 mod hot;
 pub mod ivf;
@@ -19,6 +20,7 @@ mod train;
 mod write;
 
 use std::string::String;
+use std::sync::Arc;
 use std::vec::Vec;
 
 use crate::quant::{self, Metric, Rotation};
@@ -26,6 +28,7 @@ use crate::tx::{Db, Options};
 use crate::{Error, Result, Storage};
 use records::*;
 
+pub use budget::Budget;
 pub use search::search;
 pub use train::{TrainOpts, TrainReport};
 
@@ -178,8 +181,11 @@ pub struct Collection {
     db: Db,
     info: Info,
     rot: Rotation,
-    /// Centroides y códigos ya leídos, por instantánea. Ver `hot.rs`.
-    hot: hot::Hot,
+    /// Centroides y códigos ya leídos, por instantánea. Ver `hot.rs`. En
+    /// `Arc` para que el presupuesto de RAM lo alcance (`budget.rs`).
+    hot: Arc<hot::Hot>,
+    /// El presupuesto de RAM al que se unió la base, si alguno.
+    budget: Option<budget::Membership>,
 }
 
 // Claves de META.
@@ -268,7 +274,7 @@ impl Collection {
             ivf_threshold: opts.ivf_threshold,
             seed: opts.seed,
         };
-        Ok(Self { db, info, rot, hot: hot::Hot::default() })
+        Ok(Self { db, info, rot, hot: Arc::default(), budget: None })
     }
 
     /// Abre una colección con las opciones de motor por defecto y
@@ -301,7 +307,45 @@ impl Collection {
         drop(r);
         let rot = Rotation::new(dim as usize, seed)?;
         let info = Info { model, dim, metric, rerank, ivf_threshold, seed };
-        Ok(Self { db, info, rot, hot: hot::Hot::default() })
+        Ok(Self { db, info, rot, hot: Arc::default(), budget: None })
+    }
+
+    /// Une la base a un presupuesto de RAM compartido con otras bases
+    /// (`budget.rs`). Desde entonces, al terminar cada búsqueda o escritura
+    /// en una base del presupuesto, si entre todas retienen más que su
+    /// límite se vacían las ociosas menos recientes. Si ya estaba en otro,
+    /// lo deja.
+    pub fn with_budget(mut self, budget: &Budget) -> Self {
+        self.budget = None;
+        let held = Arc::new(budget::Held { hot: Arc::clone(&self.hot), pages: self.db.page_cache() });
+        self.budget = Some(budget.join(held));
+        self
+    }
+
+    /// El presupuesto de RAM al que pertenece la base, si alguno.
+    pub fn budget(&self) -> Option<&Budget> {
+        self.budget.as_ref().map(budget::Membership::budget)
+    }
+
+    /// Marca el principio de una operación para el presupuesto, si hay.
+    /// Ver `budget::Membership::enter`.
+    pub(crate) fn enter_budget(&self, stamp: u64) -> Option<budget::InUse<'_>> {
+        self.budget.as_ref().map(|m| m.enter(stamp))
+    }
+
+    /// RAM que retiene la base por lo que se ha consultado: el índice en
+    /// memoria ([`hot_bytes`](Self::hot_bytes)) más las páginas en caché.
+    /// Es lo que cuenta un [`Budget`]. No incluye el coste fijo de tenerla
+    /// abierta.
+    pub fn ram_bytes(&self) -> usize {
+        self.hot.bytes() + self.db.page_cache().bytes()
+    }
+
+    /// Suelta el índice en memoria y la caché de páginas. Es lo que hace un
+    /// [`Budget`] con las bases que desaloja.
+    pub fn drop_caches(&self) {
+        self.hot.clear();
+        self.db.page_cache().clear();
     }
 
     /// RAM que ocupa ahora el índice en memoria de esta base: los

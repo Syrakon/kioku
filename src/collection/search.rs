@@ -274,6 +274,10 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
         return Ok(Vec::new());
     }
     profile::count(Count::Searches, 1);
+    // Una sola marca para todas las bases: ninguna de las que usa esta
+    // búsqueda puede vaciar a otra de ellas al terminar (`budget.rs`).
+    let stamp = super::budget::tick();
+    let _in_use: Vec<_> = bases.iter().filter_map(|b| b.enter_budget(stamp)).collect();
     let mut clk = Clock::start();
 
     // Con la misma semilla (la de por defecto), la consulta se prepara una

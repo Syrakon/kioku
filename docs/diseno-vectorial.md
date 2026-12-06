@@ -84,13 +84,25 @@ Se descarta «varias colecciones en un fichero» por tres razones:
   con lo que se lee, así que una base pequeña no pasa de su propio tamaño.
   Medido a D = 768 con 64 bases de 2.000 vectores: ~40 KiB recién abierta,
   como antes, y tras buscar 1,1 MiB en IVF y 2,1 MiB en plana, frente a los
-  ~32 KiB con 4 páginas. Mil bases así ya consultadas son 1–2 GB: el
-  presupuesto global de RAM entre bases, pendiente, tiene que contar la
-  caché además del índice. Quien no quiera pagarla pasa otra cifra con
-  `create_with`/`open_with`.
-  `Collection::hot_bytes` lo mide y `Collection::drop_hot` lo suelta. Choca
-  con el requisito 1 si se dejan abiertas muchas bases ya consultadas: falta
-  un presupuesto global de RAM entre bases.
+  ~32 KiB con 4 páginas. Mil bases así ya consultadas son 1–2 GB. Quien no
+  quiera pagar la caché pasa otra cifra con `create_with`/`open_with`.
+- **Presupuesto de RAM entre bases** (`collection/budget.rs`). Índice en
+  RAM y caché de páginas juntos chocan con el requisito 1 si se dejan
+  abiertas muchas bases ya consultadas. `Budget::new(bytes)` crea un límite
+  compartido y `Collection::with_budget` une una base a él. Al terminar cada
+  búsqueda o escritura en una base del presupuesto, si entre todas retienen
+  más que el límite, se vacían **bases enteras** ociosas, de la menos
+  reciente a la más reciente, hasta el 90 % del límite. Vaciar suelta el
+  índice en RAM y la caché de páginas; la base sigue abierta y su siguiente
+  búsqueda vuelve a leerlos. Bases enteras y no entradas sueltas porque
+  griu busca en pocas bases por pregunta y el resto queda ocioso. Nunca se
+  vacía una base en medio de una operación ni las de la operación que
+  provoca el desalojo, así que el límite es blando: si las bases en uso ya
+  lo superan, se quedan. **No hay límite por defecto**: una base sin
+  presupuesto se comporta como antes, y la cifra la elige griu.
+  `Collection::ram_bytes` mide lo que cuenta un presupuesto (índice más
+  caché, sin el coste fijo de apertura), `Collection::drop_caches` lo
+  suelta a mano, y `hot_bytes`/`drop_hot` siguen para el índice solo.
 
 Lo que kioku sí ofrece es **buscar en varias a la vez** (§7).
 

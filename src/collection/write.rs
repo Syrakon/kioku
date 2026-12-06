@@ -30,6 +30,7 @@ impl Collection {
     /// si la URI ya está; para reindexarla, [`replace_source`](Self::replace_source).
     /// Devuelve los ids asignados, en el orden de `chunks`.
     pub fn insert(&self, source: &SourceRef<'_>, chunks: &[Chunk<'_>]) -> Result<Vec<u64>> {
+        let _in_use = self.enter_budget(super::budget::tick());
         let encoded = self.encode_all(chunks)?;
         let mut tx = self.db.begin_write()?;
         if tx.get(NS_SOURCE_URI, source.uri.as_bytes())?.is_some() {
@@ -44,6 +45,7 @@ impl Collection {
     /// sola transacción: una búsqueda concurrente ve la versión vieja entera
     /// o la nueva entera.
     pub fn replace_source(&self, source: &SourceRef<'_>, chunks: &[Chunk<'_>]) -> Result<Vec<u64>> {
+        let _in_use = self.enter_budget(super::budget::tick());
         let encoded = self.encode_all(chunks)?;
         let mut tx = self.db.begin_write()?;
         self.delete_source_in(&mut tx, source.uri)?;
@@ -54,6 +56,7 @@ impl Collection {
 
     /// Borra una fuente y todos sus fragmentos. `false` si no existía.
     pub fn delete_source(&self, uri: &str) -> Result<bool> {
+        let _in_use = self.enter_budget(super::budget::tick());
         let mut tx = self.db.begin_write()?;
         let found = self.delete_source_in(&mut tx, uri)?;
         tx.commit()?;
@@ -63,6 +66,7 @@ impl Collection {
     /// Borra un fragmento suelto. La fuente se conserva aunque se quede sin
     /// fragmentos. `false` si el id no existía.
     pub fn delete(&self, id: u64) -> Result<bool> {
+        let _in_use = self.enter_budget(super::budget::tick());
         let mut tx = self.db.begin_write()?;
         let found = self.delete_id_in(&mut tx, id, true)?;
         if found {

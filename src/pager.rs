@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use crate::crypto::Encryption;
 use crate::header::Geometry;
@@ -72,7 +72,10 @@ pub struct Pager {
     /// no una referencia) y el coste de esa copia es irrelevante frente a
     /// una lectura de página.
     geometry: RwLock<Geometry>,
-    cache: Mutex<Cache>,
+    /// En `Arc` para que [`PageCache`] la alcance desde fuera del `Db`: el
+    /// presupuesto de RAM entre bases (`collection::budget`) vacía la caché
+    /// de una base ociosa sin pasar por ella.
+    cache: Arc<Mutex<Cache>>,
     /// Páginas escritas por la transacción en curso y todavía NO en el medio.
     ///
     /// Vive aquí y no en `WriteTxn` porque aquí es donde pasa toda lectura:
@@ -154,7 +157,7 @@ impl Pager {
             storage,
             geometry: RwLock::new(geometry),
             pending: Mutex::new(Default::default()),
-            cache: Mutex::new(Cache::new(cache_pages)),
+            cache: Arc::new(Mutex::new(Cache::new(cache_pages))),
             reads: AtomicU64::new(0),
             encryption: None,
         }
@@ -643,6 +646,11 @@ impl Pager {
         self.storage
     }
 
+    /// Handle de la caché de páginas, para medirla y vaciarla desde fuera.
+    pub(crate) fn page_cache(&self) -> PageCache {
+        PageCache { cache: Arc::clone(&self.cache), page_size: self.geometry().page_size as usize }
+    }
+
     #[cfg(test)]
     pub fn cached_pages(&self) -> usize {
         self.cache.lock().unwrap().map.len()
@@ -668,6 +676,32 @@ impl Pager {
     #[cfg(test)]
     pub fn is_cached(&self, page_no: PageNo) -> bool {
         self.cache.lock().unwrap().map.contains_key(&page_no)
+    }
+}
+
+/// La caché de páginas de un `Pager`, vista desde fuera: lo que retiene y
+/// cómo soltarlo. Es lo que usa el presupuesto de RAM entre bases
+/// (`collection::budget`) para vaciar la caché de una base que nadie está
+/// usando.
+pub(crate) struct PageCache {
+    cache: Arc<Mutex<Cache>>,
+    /// Fijo al crear la base: la geometría puede cambiar (meta B), el
+    /// tamaño de página no.
+    page_size: usize,
+}
+
+impl PageCache {
+    /// Bytes de página retenidos: un hueco por página, incluidos los
+    /// liberados por una invalidación, que conservan la suya hasta que otro
+    /// relleno la pise (ver `Cache::release`). No cuenta el mapa ni la
+    /// lista de huecos, reservados al abrir y fijos.
+    pub(crate) fn bytes(&self) -> usize {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).slots.len() * self.page_size
+    }
+
+    /// Suelta todas las páginas. Ver `Cache::clear`.
+    pub(crate) fn clear(&self) {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -789,6 +823,23 @@ impl Cache {
             self.map.remove(&page_no);
             self.release(i);
         }
+    }
+
+    /// Vacía la caché y suelta las páginas, también las de los huecos
+    /// liberados. Conserva la capacidad reservada al abrir, que es parte del
+    /// coste fijo por base y no crece.
+    ///
+    /// No sube `epoch`: vaciar no deja viejo ningún relleno en curso. Una
+    /// página que un lector leyó del medio antes de esto sigue siendo la
+    /// vigente si ninguna escritura la ha invalidado, y `fill` ya lo
+    /// comprueba con el `epoch` que vio al fallar. Las dos invariantes de
+    /// `Cache` se cumplen trivialmente con el mapa vacío.
+    fn clear(&mut self) {
+        self.map.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = NIL;
+        self.tail = NIL;
     }
 
     /// Pasa el hueco `i`, ya en la lista, a la cabeza: el más reciente.
@@ -1136,6 +1187,31 @@ mod tests {
         p.write(1, &marked_page(1)).unwrap();
         p.read(1).unwrap();
         assert_eq!(p.cached_pages(), 0);
+    }
+
+    /// Vaciar desde fuera (`PageCache::clear`) suelta todas las páginas,
+    /// también las de huecos liberados, y la caché sigue funcionando: la
+    /// siguiente lectura va al medio, devuelve lo mismo y vuelve a entrar.
+    #[test]
+    fn clearing_from_outside_releases_every_page() {
+        let p = pager(4);
+        for n in 1..=3 {
+            p.write(n, &marked_page(n)).unwrap();
+            p.read(n).unwrap();
+        }
+        // Una invalidación deja un hueco liberado que aún retiene su página.
+        p.write(2, &marked_page(20)).unwrap();
+        let handle = p.page_cache();
+        assert_eq!(handle.bytes(), 3 * 512);
+
+        handle.clear();
+        assert_eq!((handle.bytes(), p.cached_pages()), (0, 0));
+
+        let before = p.pages_read();
+        assert_eq!(p.read(2).unwrap().bytes(), &marked_page(20)[..]);
+        assert!(p.is_cached(2));
+        assert_eq!(handle.bytes(), 512);
+        assert_eq!(p.pages_read(), before + 1);
     }
 
     #[test]

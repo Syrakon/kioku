@@ -1360,6 +1360,12 @@ impl Db {
     pub fn pages_read(&self) -> u64 {
         self.pager.pages_read()
     }
+
+    /// Handle de la caché de páginas, para el presupuesto de RAM entre
+    /// bases (`collection::budget`).
+    pub(crate) fn page_cache(&self) -> crate::pager::PageCache {
+        self.pager.page_cache()
+    }
 }
 
 impl<'db> ReadTxn<'db> {
