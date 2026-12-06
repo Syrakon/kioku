@@ -91,10 +91,21 @@ Se descarta «varias colecciones en un fichero» por tres razones:
   abiertas muchas bases ya consultadas. `Budget::new(bytes)` crea un límite
   compartido y `Collection::with_budget` une una base a él. Al terminar cada
   búsqueda o escritura en una base del presupuesto, si entre todas retienen
-  más que el límite, se vacían **bases enteras** ociosas, de la menos
-  reciente a la más reciente, hasta el 90 % del límite. Vaciar suelta el
-  índice en RAM y la caché de páginas; la base sigue abierta y su siguiente
-  búsqueda vuelve a leerlos. Bases enteras y no entradas sueltas porque
+  más que el límite, se suelta lo de **bases enteras** ociosas hasta el
+  90 % del límite, en dos niveles: primero la caché de páginas, de la base
+  menos reciente a la más reciente, y solo si no basta el índice en RAM, en
+  el mismo orden. La base sigue abierta y su siguiente búsqueda vuelve a
+  leer lo que se soltó. Las páginas van primero porque son sobre todo
+  vectores int8 del re-rank y se recargan de pocas en pocas, mientras que
+  rehacer el índice obliga a recorrer todos los códigos: con 1.000 bases de
+  2.000 vectores a D = 384 (`examples/medidas.rs`, modo `muchas`, Zipf
+  s = 1), cada base retiene ~887 KiB, el 84 % caché; con un límite del 25 %
+  vaciar bases enteras daba 4.884 consultas/s y 22 % de consultas a bases
+  vacías, y los dos niveles dan 5.933 y 1,6 %; con el 50 %, de 5.987 a
+  7.191. Con límites del 5–10 % la ganancia baja al 3–4 % y la p50 sube
+  (de 164 a 235 µs al 10 %), porque casi todas las bases ociosas quedan sin
+  caché. Con el límite, `VmRSS` ≈ 94 KiB fijos por base abierta más el
+  límite. Bases enteras y no entradas sueltas porque
   griu busca en pocas bases por pregunta y el resto queda ocioso. Nunca se
   vacía una base en medio de una operación ni las de la operación que
   provoca el desalojo, así que el límite es blando: si las bases en uso ya

@@ -10,15 +10,24 @@
 //!
 //! El registro guarda, por base, los bytes que retenía la última vez que se
 //! usó y la marca de ese uso. Cada búsqueda y cada escritura los
-//! actualizan al terminar. Si el total pasa del límite, se **vacían bases
-//! enteras**, de la menos reciente a la más reciente, hasta quedar por
-//! debajo del 90 % del límite. Vaciar una base es soltar su índice en RAM y
-//! su caché de páginas; sigue abierta, y su siguiente búsqueda solo paga
-//! volver a leerlos.
+//! actualizan al terminar. Si el total pasa del límite, se sueltan cosas de
+//! **bases ociosas enteras** hasta quedar por debajo del 90 % del límite,
+//! en dos niveles:
 //!
-//! Se vacían bases enteras y no entradas sueltas porque griu busca en
-//! pocas bases por pregunta y deja el resto ociosas: soltar las ociosas da
-//! casi lo mismo que una LRU global por página, sin coordinar cerrojos
+//! 1. la **caché de páginas**, de la base menos reciente a la más reciente;
+//! 2. si no basta, el **índice en RAM**, en el mismo orden.
+//!
+//! La base sigue abierta, y su siguiente búsqueda solo paga volver a leer
+//! lo que se soltó. El orden sale de lo que cuesta recargar cada cosa:
+//! las páginas son sobre todo vectores int8 del re-rank, que una búsqueda
+//! vuelve a traer de pocas en pocas, mientras que rehacer el índice de una
+//! lista obliga a recorrer todos sus códigos. Medido con 1.000 bases de
+//! 2.000 vectores a D = 384 (`examples/medidas.rs`, modo `muchas`), la
+//! caché es el 84 % de lo retenido y el índice el 16 %.
+//!
+//! Se suelta por bases enteras y no por entradas sueltas porque griu busca
+//! en pocas bases por pregunta y deja el resto ociosas: soltar las ociosas
+//! da casi lo mismo que una LRU global por página, sin coordinar cerrojos
 //! entre bases en cada relleno de caché.
 //!
 //! # Qué nunca se vacía
@@ -89,8 +98,10 @@ struct Members {
 struct Member {
     id: u64,
     held: Weak<Held>,
-    /// Bytes que retenía en su último informe.
-    bytes: usize,
+    /// Bytes que retenían su índice en RAM y su caché de páginas en su
+    /// último informe.
+    hot: usize,
+    pages: usize,
     /// Marca de su último uso.
     last: u64,
     /// Operaciones en curso sobre la base.
@@ -103,14 +114,29 @@ pub(crate) struct Held {
     pub(crate) pages: PageCache,
 }
 
-impl Held {
+impl Member {
     fn bytes(&self) -> usize {
-        self.hot.bytes() + self.pages.bytes()
+        self.hot + self.pages
+    }
+}
+
+/// Qué se suelta de una base.
+enum Release {
+    Pages,
+    Hot,
+}
+
+impl Held {
+    /// Bytes del índice en RAM y de la caché de páginas.
+    fn bytes(&self) -> (usize, usize) {
+        (self.hot.bytes(), self.pages.bytes())
     }
 
-    fn release(&self) {
-        self.hot.clear();
-        self.pages.clear();
+    fn release(&self, what: Release) {
+        match what {
+            Release::Pages => self.pages.clear(),
+            Release::Hot => self.hot.clear(),
+        }
     }
 }
 
@@ -127,7 +153,7 @@ impl Budget {
 
     /// Bytes retenidos por las bases abiertas según su último informe.
     pub fn used(&self) -> usize {
-        self.lock().list.iter().filter(|m| m.held.strong_count() > 0).map(|m| m.bytes).sum()
+        self.lock().list.iter().filter(|m| m.held.strong_count() > 0).map(Member::bytes).sum()
     }
 
     /// Bases abiertas unidas a este presupuesto.
@@ -142,12 +168,12 @@ impl Budget {
     }
 
     pub(crate) fn join(&self, held: Arc<Held>) -> Membership {
-        let bytes = held.bytes();
+        let (hot, pages) = held.bytes();
         let id = {
             let mut m = self.lock();
             let id = m.next_id;
             m.next_id += 1;
-            m.list.push(Member { id, held: Arc::downgrade(&held), bytes, last: tick(), active: 0 });
+            m.list.push(Member { id, held: Arc::downgrade(&held), hot, pages, last: tick(), active: 0 });
             id
         };
         Membership { budget: self.clone(), id, held }
@@ -165,18 +191,20 @@ impl Budget {
     }
 
     /// Fin de una operación sobre la base `id`, que empezó con la marca
-    /// `stamp` y ahora retiene `bytes`. Si el total pasa del límite, vacía
-    /// bases ociosas usadas antes de `stamp`, de la más vieja a la más
+    /// `stamp` y ahora retiene `(hot, pages)`. Si el total pasa del límite,
+    /// suelta de las bases ociosas usadas antes de `stamp` primero la caché
+    /// de páginas y luego el índice, cada nivel de la más vieja a la más
     /// nueva, hasta el 90 % del límite.
-    fn exit(&self, id: u64, bytes: usize, stamp: u64) {
-        let victims: Vec<Arc<Held>> = {
+    fn exit(&self, id: u64, (hot, pages): (usize, usize), stamp: u64) {
+        let victims: Vec<(Arc<Held>, Release)> = {
             let mut m = self.lock();
             m.list.retain(|x| x.held.strong_count() > 0);
             if let Some(x) = m.list.iter_mut().find(|x| x.id == id) {
-                x.bytes = bytes;
+                x.hot = hot;
+                x.pages = pages;
                 x.active = x.active.saturating_sub(1);
             }
-            let mut total: usize = m.list.iter().map(|x| x.bytes).sum();
+            let mut total: usize = m.list.iter().map(Member::bytes).sum();
             let limit = self.inner.limit;
             if total <= limit {
                 return;
@@ -185,26 +213,41 @@ impl Budget {
             let mut order: Vec<usize> = (0..m.list.len())
                 .filter(|&i| {
                     let x = &m.list[i];
-                    x.active == 0 && x.last < stamp && x.bytes > 0
+                    x.active == 0 && x.last < stamp && x.bytes() > 0
                 })
                 .collect();
             order.sort_by_key(|&i| m.list[i].last);
             let mut out = Vec::new();
-            for i in order {
+            for &i in &order {
                 if total <= target {
                     break;
                 }
                 let x = &mut m.list[i];
-                total -= x.bytes;
-                x.bytes = 0;
-                if let Some(h) = x.held.upgrade() {
-                    out.push(h);
+                if x.pages > 0 {
+                    total -= x.pages;
+                    x.pages = 0;
+                    if let Some(h) = x.held.upgrade() {
+                        out.push((h, Release::Pages));
+                    }
+                }
+            }
+            for &i in &order {
+                if total <= target {
+                    break;
+                }
+                let x = &mut m.list[i];
+                if x.hot > 0 {
+                    total -= x.hot;
+                    x.hot = 0;
+                    if let Some(h) = x.held.upgrade() {
+                        out.push((h, Release::Hot));
+                    }
                 }
             }
             out
         };
-        for h in victims {
-            h.release();
+        for (h, what) in victims {
+            h.release(what);
         }
     }
 }

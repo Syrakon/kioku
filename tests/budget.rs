@@ -1,5 +1,6 @@
 //! Presupuesto de RAM entre bases (`docs/diseno-vectorial.md` §3,
-//! `collection/budget.rs`): orden de desalojo, qué nunca se vacía, salida
+//! `collection/budget.rs`): orden de desalojo (caché de páginas antes que
+//! índice en RAM, de la base menos reciente a la más), qué nunca se vacía, salida
 //! del registro al cerrar, resultados idénticos tras vaciar y búsquedas
 //! concurrentes bajo un presupuesto pequeño.
 #![cfg(feature = "std")]
@@ -62,29 +63,84 @@ fn retained_after_search() -> usize {
     r
 }
 
-/// Con sitio para dos bases y media, la tercera búsqueda vacía la base
-/// menos reciente, no otra; y volver a ella vacía la siguiente más vieja.
+/// Lo que retiene una base tras buscar `query(1)`, medido sin presupuesto
+/// y separado en índice en RAM y caché de páginas.
+fn split_after_search() -> (usize, usize) {
+    let c = base();
+    ids(&c, &query(1));
+    let hot = c.hot_bytes();
+    let pages = c.ram_bytes() - hot;
+    assert!(hot > 0 && pages > 0);
+    (hot, pages)
+}
+
+/// `n` bases ya consultadas con `query(1)` y unidas después, en orden, a
+/// `budget`: la primera es la menos reciente. Unirse no desaloja nada.
+fn warm_bases<const N: usize>(budget: &Budget) -> [Collection; N] {
+    let bases: [Collection; N] = std::array::from_fn(|_| {
+        let c = base();
+        ids(&c, &query(1));
+        c
+    });
+    bases.map(|c| c.with_budget(budget))
+}
+
+/// Un límite cuyo objetivo de desalojo (el 90 %) es `target` o muy poco
+/// más.
+fn limit_for_target(target: usize) -> usize {
+    let limit = target * 10 / 9 + 2;
+    assert!(limit - limit / 10 >= target);
+    limit
+}
+
+/// La base ociosa menos reciente pierde primero su caché de páginas y
+/// conserva su índice en RAM; volver a ella se la quita a la siguiente
+/// más vieja.
 #[test]
-fn the_least_recently_used_idle_base_is_emptied() {
-    let r = retained_after_search();
-    let budget = Budget::new(r * 5 / 2);
-    let [a, b, c] = [base(), base(), base()].map(|x| x.with_budget(&budget));
+fn the_least_recently_used_idle_base_loses_its_pages_first() {
+    let (h, p) = split_after_search();
+    let r = h + p;
+    // Soltar las páginas de una base basta, y soltar además las de otra no
+    // haría falta: el objetivo queda entre 3r - p y 3r - p + h/2.
+    assert!(h < 2 * p, "la prueba supone que el índice pesa menos que el doble de la caché");
+    let budget = Budget::new(limit_for_target(3 * r - p + h / 2));
+    let [a, b, c] = warm_bases::<3>(&budget);
     assert_eq!(budget.bases(), 3);
+    assert_eq!(budget.used(), 3 * r);
     let q = query(1);
 
-    ids(&a, &q);
-    ids(&b, &q);
-    assert!(a.ram_bytes() > 0 && b.ram_bytes() > 0);
-    assert_eq!(budget.used(), a.ram_bytes() + b.ram_bytes());
-
     ids(&c, &q);
-    assert_eq!(a.ram_bytes(), 0, "a era la menos reciente");
-    assert!(b.ram_bytes() > 0 && c.ram_bytes() > 0);
+    assert_eq!((a.ram_bytes(), a.hot_bytes()), (h, h), "a era la menos reciente: solo pierde las páginas");
+    assert_eq!((b.ram_bytes(), c.ram_bytes()), (r, r));
     assert!(budget.used() <= budget.limit());
 
     ids(&a, &q);
-    assert_eq!(b.ram_bytes(), 0, "ahora la menos reciente es b");
-    assert!(a.ram_bytes() > 0 && c.ram_bytes() > 0);
+    assert_eq!((b.ram_bytes(), b.hot_bytes()), (h, h), "ahora la menos reciente es b");
+    assert_eq!(c.ram_bytes(), r);
+    // Con el índice aún en RAM, a no vuelve a leer las páginas de códigos:
+    // recarga menos de lo que soltó.
+    assert_eq!(a.hot_bytes(), h);
+    assert!(a.ram_bytes() > h && a.ram_bytes() < r, "a recarga solo parte de sus páginas: {} de {r}", a.ram_bytes());
+    assert!(budget.used() <= budget.limit());
+}
+
+/// El índice en RAM solo se suelta cuando ya no queda caché de páginas
+/// ociosa que soltar, y entonces también de la menos reciente a la más
+/// reciente.
+#[test]
+fn the_in_ram_index_goes_only_after_every_idle_page_cache() {
+    let (h, p) = split_after_search();
+    let r = h + p;
+    // Sin las páginas de las tres ociosas aún sobra; sin el índice de la
+    // más vieja, ya no.
+    let budget = Budget::new(limit_for_target(4 * r - 3 * p - h / 2));
+    let [a, b, c, d] = warm_bases::<4>(&budget);
+
+    ids(&d, &query(1));
+    assert_eq!(a.ram_bytes(), 0, "a pierde también el índice");
+    assert_eq!((b.ram_bytes(), b.hot_bytes()), (h, h), "b conserva el índice");
+    assert_eq!((c.ram_bytes(), c.hot_bytes()), (h, h), "c conserva el índice");
+    assert_eq!(d.ram_bytes(), r, "la que busca no se toca");
     assert!(budget.used() <= budget.limit());
 }
 
