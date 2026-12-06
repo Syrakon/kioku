@@ -2211,6 +2211,19 @@ impl<'a, S: PageSource> Cursor<'a, S> {
         Ok(c)
     }
 
+    /// Like `new`, but `to: None` runs to the end of `ns` instead of taking
+    /// an exclusive bound inside it. The `ojime` layer needs it for ranges whose
+    /// upper end is open: no key written inside `ns` can serve as a bound
+    /// above every other key of `ns`, but the first key of `ns + 1` can.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn new_open(src: &'a S, root: PageNo, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<Self> {
+        let scoped_from = crate::tx::scoped(ns, from);
+        let scoped_to = crate::tx::scoped_end(ns, to)?;
+        let mut c = Self::new_raw(src, root, &scoped_from, &scoped_to)?;
+        c.ns = Some(ns);
+        Ok(c)
+    }
+
     /// Como `new`, pero sin anteponer ni recortar ningún byte: opera
     /// directamente sobre las claves tal como viven en el árbol.
     /// `pub(crate)`: ningún código fuera de este crate debe ver claves con

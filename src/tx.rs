@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::freelist::Freelist;
 use crate::header::{Geometry, FORMAT_MAJOR, MAX_PAGE_SIZE, MIN_PAGE_SIZE, FLAG_ENCRYPTED};
-use crate::index::{index_key, primary_of, IndexDef, CATALOG_NS, INDEX_NS_BASE};
+use crate::index::{index_key, primary_of, IndexDef, CATALOG_NS, INDEX_NS_BASE, OWNED_TAG};
 use crate::meta::{Meta, MetaSlot};
 use crate::page::ValidPage;
 use crate::pager::Pager;
@@ -266,8 +266,9 @@ pub struct Db {
     /// justo debajo.
     indexes: Mutex<Vec<IndexDef>>,
     /// Pares `(id, ns)` que el catálogo DURABLE declara, leídos del fichero
-    /// —no de `indexes`— la primera vez que alguien escribe. `None` mientras
-    /// no se hayan leído todavía.
+    /// —no de `indexes`— la primera vez que alguien escribe, junto con los
+    /// espacios de claves que una capa superior reclama (`Catalog::owned`).
+    /// `None` mientras no se hayan leído todavía.
     ///
     /// **Por qué existe.** `indexes` arranca vacío en CADA apertura y solo
     /// lo puebla `define_index`, que exige un `extract` que el fichero no
@@ -316,7 +317,12 @@ pub struct Db {
     /// leyendo), y si el catálogo no se deja leer, el error sale por donde
     /// tiene que salir: la ESCRITURA que necesitaba saberlo falla, y este
     /// campo se queda en `None` para que la siguiente lo reintente.
-    catalog_indexes: Mutex<Option<Vec<(u8, u8)>>>,
+    catalog_indexes: Mutex<Option<Catalog>>,
+    /// Tablas de `ojime` que `Schema::attach` ha verificado contra el catálogo
+    /// en esta apertura: su `ns` y el registro que las describe. Una
+    /// sentencia solo se ejecuta si su tabla está aquí con el mismo registro.
+    #[cfg(feature = "ojime")]
+    ql_tables: Mutex<Vec<(u8, Vec<u8>)>>,
 }
 
 /// Estado que sobrevive entre transacciones de escritura: la lista de libres
@@ -422,8 +428,150 @@ const MAX_RECOVERABLE_TAIL: u32 = 1 << 20;
 /// en el que `WriteTxn::relocate_meta_b` la traslada a su sitio definitivo.
 const INITIAL_META_B_PAGE: PageNo = 2;
 
+/// Firma del paso de `Db::create_inner` que genera la clave de datos, la
+/// envuelve y deja `meta.wrapped_key` (y, con destinatarios, `n_pages`)
+/// lista para guardarse. Corre antes de que se escriba la cabecera: todo lo
+/// que pueda fallar sin ser E/S tiene que ir antes de su primera escritura,
+/// para que un fallo deje el almacenamiento intacto.
+type InitKey<'a> = dyn Fn(&dyn Storage, &Geometry, &mut Meta) -> Result<Option<Encryption>> + 'a;
+
+/// Firma del paso de `Db::open_inner` que recupera la clave de datos de la
+/// meta ganadora.
+type OpenKey<'a> = dyn Fn(&dyn Storage, &Geometry, &Meta) -> Result<Option<Encryption>> + 'a;
+
+/// Primera página de los envoltorios de una base con destinatarios: la
+/// siguiente a la posición inicial de la meta B. Ver `recipient_pages`.
+#[cfg(feature = "pq")]
+const FIRST_RECIPIENTS_PAGE: PageNo = INITIAL_META_B_PAGE + 1;
+
+/// Las páginas que ocupan `blob_len` bytes de envoltorios a partir de
+/// `first_page`: consecutivas, saltando la posición definitiva de la meta B
+/// (`WriteTxn::final_meta_b_page`), que con páginas de 512 B es la 8 y cae
+/// dentro del bloque a partir de tres destinatarios. Si el bloque la cruza,
+/// `n_pages` ya la supera al crear y el primer commit reubica la meta B allí,
+/// como haría con cualquier base que crece más allá de 4 KB.
+///
+/// Se escriben una vez en `Db::create_for_recipients` y no se vuelven a
+/// tocar. Nunca entran en la lista de libres (nada las libera) y
+/// `Db::audit_pages` las cuenta como reservadas.
+#[cfg(feature = "pq")]
+fn recipient_pages(first_page: PageNo, blob_len: u32, page_size: u32) -> Vec<PageNo> {
+    let target = WriteTxn::final_meta_b_page(page_size);
+    let count = blob_len.div_ceil(page_size);
+    let mut pages = Vec::with_capacity(count as usize);
+    let mut p = first_page;
+    while pages.len() < count as usize {
+        if p != target {
+            pages.push(p);
+        }
+        p += 1;
+    }
+    pages
+}
+
+/// Lee y comprueba el bloque de envoltorios que referencia `r`. Bytes
+/// crudos, sin `Pager`: se leen antes de tener la clave de datos.
+#[cfg(feature = "pq")]
+fn read_recipients_blob(storage: &dyn Storage, g: &Geometry, r: &crate::meta::RecipientsRef) -> Result<Vec<u8>> {
+    if r.first_page != FIRST_RECIPIENTS_PAGE
+        || r.blob_len == 0
+        || r.blob_len as usize > crate::pq::MAX_BLOB_LEN
+    {
+        return Err(Error::Corrupt { page: r.first_page, kind: crate::CorruptKind::MetaMismatch });
+    }
+    let len = r.blob_len as usize;
+    let ps = g.page_size as usize;
+    let mut blob = alloc::vec![0u8; len];
+    for (i, p) in recipient_pages(r.first_page, r.blob_len, g.page_size).into_iter().enumerate() {
+        let chunk = &mut blob[i * ps..core::cmp::min(len, (i + 1) * ps)];
+        storage.read_at(p as u64 * g.page_size as u64, chunk)?;
+    }
+    if crate::crc32::checksum(&blob) != r.blob_crc {
+        return Err(Error::Corrupt { page: r.first_page, kind: crate::CorruptKind::Checksum });
+    }
+    Ok(blob)
+}
+
 impl Db {
     pub fn create(storage: Box<dyn Storage>, opts: Options) -> Result<Self> {
+        Self::create_inner(storage, opts, opts.encryption.is_some(), FORMAT_MAJOR, &|_, _, meta| {
+            Self::init_data_key(&opts, meta)
+        })
+    }
+
+    /// Crea una base cifrada cuya clave de datos va envuelta para
+    /// `recipients`, con X-Wing (X25519 + ML-KEM-768). Para abrirla hace falta
+    /// la clave privada de cualquiera de ellos (`open_with_decapsulator`).
+    ///
+    /// `algorithm` es el cifrado de las páginas, como en `Encryption`. Hay que
+    /// volver a darlo al abrir: el fichero no lo guarda, igual que en el
+    /// esquema simétrico.
+    ///
+    /// `opts.encryption` tiene que ser `None` (`Error::BadFormat` si no): la
+    /// clave de datos la genera esta función y no hay maestra simétrica.
+    /// Entre 1 y `pq::MAX_RECIPIENTS` destinatarios (`Error::BadFormat` si
+    /// no).
+    ///
+    /// `creator` firma el bloque de envoltorios (Ed25519 + ML-DSA-65). Quien
+    /// abra la base tendrá que dar su clave de verificación
+    /// (`pq::Signer::verifying_key`), y una base fabricada por otro no se
+    /// abre. La firma se comprueba aquí mismo antes de escribir nada
+    /// (`Error::BadSignature` si no verifica). `creator` puede ser un HSM: la
+    /// clave de firma solo hace falta al crear.
+    ///
+    /// La base se escribe con `header::FORMAT_MAJOR_RECIPIENTS`: un binario
+    /// anterior a esta feature dice `VersionTooNew` sobre ella. Ocupa
+    /// `1 + 1180 × destinatarios + 3373` bytes más, en páginas propias. Ver
+    /// `docs/criptografia.md` §4.3, también para lo que la firma NO garantiza
+    /// (cuál de los que tienen la clave de datos escribió cada commit).
+    #[cfg(feature = "pq")]
+    pub fn create_for_recipients(
+        storage: Box<dyn Storage>,
+        opts: Options,
+        algorithm: crate::crypto::Algorithm,
+        recipients: &[crate::pq::PublicKey],
+        creator: &dyn crate::pq::Signer,
+    ) -> Result<Self> {
+        // Antes de `create_inner`: lo que se rechace por los argumentos no
+        // puede dejar escrita la cabecera en `storage`.
+        if opts.encryption.is_some()
+            || recipients.is_empty()
+            || recipients.len() > crate::pq::MAX_RECIPIENTS
+        {
+            return Err(Error::BadFormat);
+        }
+        let init = |storage: &dyn Storage, g: &Geometry, meta: &mut Meta| {
+            let data_key = crate::crypto::generate_data_key()?;
+            let blob = crate::pq::seal_blob(recipients, &data_key, &g.db_id, creator)?;
+            let blob_len = blob.len() as u32;
+            let pages = recipient_pages(FIRST_RECIPIENTS_PAGE, blob_len, g.page_size);
+            let ps = g.page_size as usize;
+            for (i, &p) in pages.iter().enumerate() {
+                // Páginas enteras, con el resto a cero: el fichero tiene que
+                // medir al menos `n_pages` páginas (`check_meta_against_file`).
+                let mut page = alloc::vec![0u8; ps];
+                let chunk = &blob[i * ps..core::cmp::min(blob.len(), (i + 1) * ps)];
+                page[..chunk.len()].copy_from_slice(chunk);
+                storage.write_at(p as u64 * g.page_size as u64, &page)?;
+            }
+            meta.n_pages = pages.last().map_or(meta.n_pages, |&last| last + 1);
+            meta.wrapped_key = Some(crate::meta::WrappedKey::Recipients(crate::meta::RecipientsRef {
+                first_page: FIRST_RECIPIENTS_PAGE,
+                blob_len,
+                blob_crc: crate::crc32::checksum(&blob),
+            }));
+            Ok(Some(Encryption { key: data_key, algorithm }))
+        };
+        Self::create_inner(storage, opts, true, crate::header::FORMAT_MAJOR_RECIPIENTS, &init)
+    }
+
+    fn create_inner(
+        storage: Box<dyn Storage>,
+        opts: Options,
+        encrypted: bool,
+        format_major: u16,
+        init_key: &InitKey<'_>,
+    ) -> Result<Self> {
         if !(MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&opts.page_size)
             || !opts.page_size.is_power_of_two()
         {
@@ -432,10 +580,10 @@ impl Db {
         // Fijo en la creación (ver `header::FLAG_ENCRYPTED`): activar el
         // cifrado más tarde exigiría reescribir todas las páginas ya
         // existentes, así que la decisión se toma aquí y no se revisita.
-        let flags = if opts.encryption.is_some() { FLAG_ENCRYPTED } else { 0 };
+        let flags = if encrypted { FLAG_ENCRYPTED } else { 0 };
         let geometry = Geometry {
             page_size: opts.page_size,
-            format_major: FORMAT_MAJOR,
+            format_major,
             format_minor: 0,
             flags,
             db_id: db_id(),
@@ -443,7 +591,6 @@ impl Db {
             meta_a_page: 1,
             meta_b_page: INITIAL_META_B_PAGE,
         };
-        geometry.write(storage.as_ref())?;
 
         let mut meta = Meta {
             txn_id: 1,
@@ -453,14 +600,20 @@ impl Db {
             freelist_tail: 0,
             n_pages: INITIAL_META_B_PAGE + 1,
             page_size_log2: opts.page_size.trailing_zeros() as u8,
-            format_major: FORMAT_MAJOR,
+            format_major,
             flags,
             wrapped_key: None,
         };
-        // Genera la clave de datos y la envuelve con la maestra ANTES de
-        // guardar la meta: `meta.wrapped_key` tiene que estar ya poblado
-        // para que las dos ranuras se escriban con él.
-        let encryption = Self::init_data_key(&opts, &mut meta)?;
+        // Genera la clave de datos y la envuelve ANTES de guardar la meta:
+        // `meta.wrapped_key` tiene que estar ya poblado para que las dos
+        // ranuras se escriban con él.
+        //
+        // Y antes de escribir la cabecera: lo que puede fallar sin ser E/S
+        // (sortear la clave, la firma del creador con un `pq::Signer` que
+        // falla o miente) falla aquí, con el almacenamiento intacto. Los
+        // `init_key` hacen todo ese trabajo antes de su primera escritura.
+        let encryption = init_key(storage.as_ref(), &geometry, &mut meta)?;
+        geometry.write(storage.as_ref())?;
 
         // El prefijo de nonce se sortea aquí, una vez, exactamente igual
         // que en `Db::open`: una base recién creada y una reabierta son la
@@ -501,6 +654,59 @@ impl Db {
     }
 
     pub fn open(storage: Box<dyn Storage>, opts: Options) -> Result<Self> {
+        Self::open_inner(storage, opts, &|_, _, meta| {
+            // Una base con destinatarios no se abre con una maestra
+            // simétrica, ni sin clave: se dice cuál es su esquema para que
+            // quien llama sepa que tiene que usar `open_with_decapsulator`.
+            if let Some(crate::meta::WrappedKey::Recipients(_)) = meta.wrapped_key {
+                return Err(Error::UnsupportedKeyWrap { scheme: crate::meta::KEY_WRAP_RECIPIENTS });
+            }
+            Self::open_data_key(&opts, meta)
+        })
+    }
+
+    /// Abre una base creada con `create_for_recipients`. `decapsulator` es
+    /// la clave privada de uno de sus destinatarios (`pq::SecretKey`) o
+    /// quien la custodia (un HSM, un servicio remoto). `algorithm` tiene que
+    /// ser el mismo que al crearla: el fichero no lo guarda, y con otro el
+    /// tag de la meta no cuadra y la apertura da `Corrupt { kind: MetaAuth }`,
+    /// el mismo error que una meta manipulada. Ante un `MetaAuth`, compruebe
+    /// primero el algoritmo.
+    ///
+    /// `creator` es la clave de verificación de quien tuvo que crear la base.
+    /// Su firma se comprueba antes de desencapsular nada, así que un fichero
+    /// fabricado por otro no llega a `decapsulator`.
+    ///
+    /// Errores propios de esta vía, además de los de `open`:
+    /// `UnsupportedKeyWrap { scheme: 0 }` si la base es simétrica,
+    /// `BadFormat` si no está cifrada o si `opts.encryption` no es `None`,
+    /// `BadSignature` si la base no la firmó `creator`, y `Decrypt { page: 0
+    /// }` si `decapsulator` no es ninguno de sus destinatarios.
+    #[cfg(feature = "pq")]
+    pub fn open_with_decapsulator(
+        storage: Box<dyn Storage>,
+        opts: Options,
+        algorithm: crate::crypto::Algorithm,
+        decapsulator: &dyn crate::pq::Decapsulator,
+        creator: &crate::pq::VerifyingKey,
+    ) -> Result<Self> {
+        if opts.encryption.is_some() {
+            return Err(Error::BadFormat);
+        }
+        Self::open_inner(storage, opts, &|storage, g, meta| match meta.wrapped_key {
+            Some(crate::meta::WrappedKey::Recipients(r)) => {
+                let blob = read_recipients_blob(storage, g, &r)?;
+                let key = crate::pq::open_blob(&blob, &g.db_id, creator, decapsulator, r.first_page)?;
+                Ok(Some(Encryption { key, algorithm }))
+            }
+            Some(crate::meta::WrappedKey::Symmetric(_)) => {
+                Err(Error::UnsupportedKeyWrap { scheme: crate::meta::KEY_WRAP_SYMMETRIC })
+            }
+            None => Err(Error::BadFormat),
+        })
+    }
+
+    fn open_inner(storage: Box<dyn Storage>, opts: Options, open_key: &OpenKey<'_>) -> Result<Self> {
         let (geometry, used_mirror) = Geometry::read_reporting_fallback(storage.as_ref())?;
         // Repara la principal cuando hubo que caer al espejo (ronda de
         // revisión posterior a la corrección del hallazgo HIGH de la tarea
@@ -581,7 +787,7 @@ impl Db {
         let mut encryption = None;
         let (mut meta, slot) =
             Meta::load_verified(storage.as_ref(), &geometry, &mut |meta, raw, slot| {
-                let enc = Self::open_data_key(&opts, meta)?;
+                let enc = open_key(storage.as_ref(), &geometry, meta)?;
                 Self::verify_meta_slot(enc.as_ref(), &geometry, raw, slot)?;
                 encryption = enc;
                 Ok(())
@@ -864,6 +1070,8 @@ impl Db {
             // `catalog_indexes` corrige — ver su comentario. Ni `create` ni
             // `open` tocan el catálogo: se lee en la primera escritura.
             catalog_indexes: Mutex::new(None),
+            #[cfg(feature = "ojime")]
+            ql_tables: Mutex::new(Vec::new()),
         }
     }
 
@@ -877,7 +1085,11 @@ impl Db {
         let Some(master) = &opts.encryption else { return Ok(None) };
         let data_key = crate::crypto::generate_data_key()?;
         let wrap_nonce = crate::crypto::generate_wrap_nonce()?;
-        meta.wrapped_key = Some(crate::crypto::wrap_key(&master.key, &data_key, wrap_nonce)?);
+        meta.wrapped_key = Some(crate::meta::WrappedKey::Symmetric(crate::crypto::wrap_key(
+            &master.key,
+            &data_key,
+            wrap_nonce,
+        )?));
         Ok(Some(Encryption { key: data_key, algorithm: master.algorithm }))
     }
 
@@ -912,7 +1124,9 @@ impl Db {
             (None, true) => Err(Error::Decrypt { page: 0 }),
             (Some(_), false) => Err(Error::BadFormat),
             (Some(master), true) => {
-                let wrapped = meta.wrapped_key.ok_or(Error::Decrypt { page: 0 })?;
+                let Some(crate::meta::WrappedKey::Symmetric(wrapped)) = meta.wrapped_key else {
+                    return Err(Error::Decrypt { page: 0 });
+                };
                 let data_key = crate::crypto::unwrap_key(&master.key, &wrapped)?;
                 Ok(Some(Encryption { key: data_key, algorithm: master.algorithm }))
             }
@@ -1010,7 +1224,7 @@ impl Db {
     /// La otra mitad de `seal_meta_for`, sobre los bytes CRUDOS de la
     /// ranura tal como están en el plato — no sobre una recodificación de
     /// los campos decodificados, que dejaría los dos huecos reservados
-    /// (32..40 y 100..108) fuera de la autenticación de hecho. Ver
+    /// (33..40 y 100..108) fuera de la autenticación de hecho. Ver
     /// `crypto::meta_associated_data`.
     #[cfg(feature = "encryption")]
     fn verify_meta_slot(
@@ -1227,6 +1441,17 @@ impl<'db> ReadTxn<'db> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
     }
 
+    #[cfg(feature = "ojime")]
+    pub(crate) fn db(&self) -> &'db Db {
+        self.db
+    }
+
+    /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
+        crate::tree::Cursor::new_open(self, self.meta.root, ns, from, to)
+    }
+
     /// Claves primarias cuyas entradas de índice caen en `[from, to)`
     /// (tarea 16). `from`/`to` se comparan contra el valor indexado: en un
     /// índice no único eso es solo el prefijo de la entrada, nunca la clave
@@ -1279,6 +1504,18 @@ pub(crate) fn scoped(ns: u8, key: &[u8]) -> Vec<u8> {
     k.push(ns);
     k.extend_from_slice(key);
     k
+}
+
+/// Exclusive upper bound for a range of `ns`: `to` inside the namespace, or
+/// the start of `ns + 1` when `to` is `None`. Only the `ojime` layer uses the
+/// open form; the user namespaces it scans are below `INDEX_NS_BASE`, so
+/// `ns + 1` never overflows, but the check stays rather than trusting that.
+#[cfg(feature = "ojime")]
+pub(crate) fn scoped_end(ns: u8, to: Option<&[u8]>) -> Result<Vec<u8>> {
+    match to {
+        Some(to) => Ok(scoped(ns, to)),
+        None => Ok(alloc::vec![ns.checked_add(1).ok_or(Error::ReservedNamespace { ns })?]),
+    }
 }
 
 /// Acceso a páginas común a lectores y escritores, para que el árbol se
@@ -1360,14 +1597,45 @@ impl PageSource for WriteTxn<'_> {
 /// registro SIEMPRE mide 6 bytes o más (`IndexDef::encode`), así que nada
 /// fuera de esa forma describe un índice y saltárselo no puede perderse
 /// ninguno de verdad.
-fn read_catalog_indexes<S: PageSource>(src: &S, root: PageNo) -> Result<Vec<(u8, u8)>> {
-    let mut out = Vec::new();
+///
+/// Recorre después el rango `[OWNED_TAG, OWNED_TAG + 1)`, donde una capa
+/// superior reclama sus espacios de claves (ver `index::OWNED_TAG`), con el
+/// mismo criterio: solo una clave de dos bytes con un `ns` de usuario puede
+/// ser una reclamación, y lo demás se salta.
+fn read_catalog_indexes<S: PageSource>(src: &S, root: PageNo) -> Result<Catalog> {
+    let mut out = Catalog::default();
     let mut cursor = crate::tree::Cursor::new(src, root, CATALOG_NS, &[], &[INDEX_NS_BASE])?;
     while let Some((key, record)) = cursor.next()? {
         let (&[id], Some(ns)) = (&key[..], IndexDef::stored_ns(&record)) else { continue };
-        out.push((id, ns));
+        out.indexes.push((id, ns));
+    }
+    let mut cursor = crate::tree::Cursor::new(src, root, CATALOG_NS, &[OWNED_TAG], &[OWNED_TAG + 1])?;
+    while let Some((key, _)) = cursor.next()? {
+        if let &[OWNED_TAG, ns] = &key[..]
+            && ns != CATALOG_NS
+            && ns < INDEX_NS_BASE
+        {
+            out.owned |= 1u128 << ns;
+        }
     }
     Ok(out)
+}
+
+/// Lo que el catálogo declara y el motor necesita para negarse a escribir.
+/// Ver `Db::catalog_indexes`.
+#[derive(Default)]
+struct Catalog {
+    /// Pares `(id, ns)` de los índices del núcleo.
+    indexes: Vec<(u8, u8)>,
+    /// Espacios de claves que una capa superior reclama: el bit `ns`. Los
+    /// espacios de usuario van de 1 a 127, así que caben en 128 bits.
+    owned: u128,
+}
+
+impl Catalog {
+    fn owns(&self, ns: u8) -> bool {
+        ns < INDEX_NS_BASE && self.owned & (1u128 << ns) != 0
+    }
 }
 
 impl Drop for ReadTxn<'_> {
@@ -2189,7 +2457,7 @@ impl<'db> WriteTxn<'db> {
     /// candado durante la lectura evita que dos escrituras la hagan a la
     /// vez; no puede haber bloqueo mutuo, porque nada por debajo (`Pager`,
     /// `tree`) conoce este campo.
-    fn with_catalog<T>(&self, f: impl FnOnce(&[(u8, u8)]) -> Result<T>) -> Result<T> {
+    fn with_catalog<T>(&self, f: impl FnOnce(&Catalog) -> Result<T>) -> Result<T> {
         let mut slot = self.db.catalog_indexes.lock().unwrap();
         let catalog = match slot.take() {
             Some(c) => c,
@@ -2215,9 +2483,17 @@ impl<'db> WriteTxn<'db> {
     ///
     /// Una base sin índices no paga nada de esto más allá del recorrido
     /// único: el catálogo está vacío y el bucle no llega a ejecutarse.
-    fn refuse_undeclared(&self, ns: u8, declared: &[IndexDef]) -> Result<()> {
+    ///
+    /// Rechaza también, con `Error::NamespaceOwned`, un `ns` que una capa
+    /// superior reclama en el catálogo, salvo que escriba la propia capa
+    /// (`owner`). Va en la misma pasada para no tomar el candado dos veces
+    /// en cada escritura.
+    fn refuse_undeclared(&self, ns: u8, declared: &[IndexDef], owner: bool) -> Result<()> {
         self.with_catalog(|catalog| {
-            for (id, indexed_ns) in catalog {
+            if !owner && catalog.owns(ns) {
+                return Err(Error::NamespaceOwned { ns });
+            }
+            for (id, indexed_ns) in &catalog.indexes {
                 if *indexed_ns == ns && !declared.iter().any(|d| d.id == *id) {
                     return Err(Error::IndexNotDeclared { id: *id, ns });
                 }
@@ -2226,11 +2502,21 @@ impl<'db> WriteTxn<'db> {
         })
     }
 
-    /// ¿Declara el catálogo algún índice sobre `ns`, lo tenga registrado
-    /// esta apertura o no? Es la pregunta que necesita `delete_range`, que
-    /// rechaza igual en los dos casos — ver su comentario.
-    fn catalog_indexes_namespace(&self, ns: u8) -> Result<bool> {
-        self.with_catalog(|catalog| Ok(catalog.iter().any(|(_, n)| *n == ns)))
+    /// La comprobación de `delete_range`: rechaza `ns` si tiene algún índice,
+    /// registrado en esta apertura o solo declarado en el catálogo (ver su
+    /// comentario), y si una capa superior lo reclama y no es ella quien
+    /// borra (`owner`).
+    fn refuse_range(&self, ns: u8, owner: bool) -> Result<()> {
+        let registered = !self.db.indexes_for(ns).is_empty();
+        self.with_catalog(|catalog| {
+            if !owner && catalog.owns(ns) {
+                return Err(Error::NamespaceOwned { ns });
+            }
+            if registered || catalog.indexes.iter().any(|(_, n)| *n == ns) {
+                return Err(Error::DeleteRangeIndexed { ns });
+            }
+            Ok(())
+        })
     }
 
     /// Escritura sin mantenimiento de índices. `put` (más abajo) la envuelve
@@ -2257,7 +2543,7 @@ impl<'db> WriteTxn<'db> {
             return Err(Error::ReservedNamespace { ns });
         }
         let defs = self.db.indexes_for(ns);
-        self.refuse_undeclared(ns, &defs)?;
+        self.refuse_undeclared(ns, &defs, false)?;
         if !defs.is_empty() {
             return self.put(ns, key, value);
         }
@@ -2362,6 +2648,18 @@ impl<'db> WriteTxn<'db> {
     /// cosas un cambio de la forma pública de `Error` fuera del alcance de
     /// esta ronda.
     pub fn put(&mut self, ns: u8, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_as(ns, key, value, false)
+    }
+
+    /// `put` para la capa que reclama `ns` en el catálogo: mismas
+    /// comprobaciones y mismo mantenimiento de índices del núcleo, salvo el
+    /// rechazo de `Error::NamespaceOwned`.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn put_owned(&mut self, ns: u8, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_as(ns, key, value, true)
+    }
+
+    fn put_as(&mut self, ns: u8, key: &[u8], value: &[u8], owner: bool) -> Result<()> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
@@ -2370,7 +2668,7 @@ impl<'db> WriteTxn<'db> {
         // índices": esa lista vacía puede significar que esta apertura no
         // declaró los suyos, y entonces el atajo es justo el que guarda la
         // fila sin indexar. Ver `Db::catalog_indexes`.
-        self.refuse_undeclared(ns, &defs)?;
+        self.refuse_undeclared(ns, &defs, owner)?;
         if defs.is_empty() {
             return self.put_raw(ns, key, value);
         }
@@ -2471,6 +2769,16 @@ impl<'db> WriteTxn<'db> {
     /// dentro de la misma transacción. Mismo contrato de error que `put`:
     /// abandona la transacción si devuelve `Err`.
     pub fn delete(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
+        self.delete_as(ns, key, false)
+    }
+
+    /// `delete` para la capa que reclama `ns`. Ver `put_owned`.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn delete_owned(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
+        self.delete_as(ns, key, true)
+    }
+
+    fn delete_as(&mut self, ns: u8, key: &[u8], owner: bool) -> Result<bool> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
@@ -2479,7 +2787,7 @@ impl<'db> WriteTxn<'db> {
         // apertura que no declara sus índices borra la fila y deja su
         // entrada de índice apuntando a una clave primaria que ya no
         // existe. Ver `Db::catalog_indexes`.
-        self.refuse_undeclared(ns, &defs)?;
+        self.refuse_undeclared(ns, &defs, owner)?;
         if !defs.is_empty()
             && let Some(old) = self.get(ns, key)?
         {
@@ -2490,6 +2798,21 @@ impl<'db> WriteTxn<'db> {
             }
         }
         self.delete_raw(ns, key)
+    }
+
+    /// `delete_range` with an optional upper bound; `None` runs to the end of
+    /// `ns`. Same checks, same subtree unlink, but called by the layer that
+    /// owns `ns`, so `Error::NamespaceOwned` does not apply.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn delete_range_open(&mut self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<()> {
+        if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
+            return Err(Error::ReservedNamespace { ns });
+        }
+        self.refuse_range(ns, true)?;
+        let (a, b) = (scoped(ns, from), scoped_end(ns, to)?);
+        let root = self.with_reserve(|tx| crate::tree::delete_range(tx, tx.meta.root, &a, &b))?;
+        self.meta.root = root;
+        Ok(())
     }
 
     /// Borra todas las claves de `[from, to)` dentro del espacio `ns`.
@@ -2569,9 +2892,7 @@ impl<'db> WriteTxn<'db> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
-        if !self.db.indexes_for(ns).is_empty() || self.catalog_indexes_namespace(ns)? {
-            return Err(Error::DeleteRangeIndexed { ns });
-        }
+        self.refuse_range(ns, false)?;
         let (a, b) = (scoped(ns, from), scoped(ns, to));
         // Con la reserva abierta: desenganchar un subárbol reescribe el
         // camino hasta la raíz, así que esto ASIGNA aunque su efecto sea
@@ -2609,6 +2930,17 @@ impl<'db> WriteTxn<'db> {
     /// con corrupción, y un `.expect` ahí sería un pánico de la API pública.
     pub fn scan(&self, ns: u8, from: &[u8], to: &[u8]) -> Result<crate::tree::Cursor<'_, Self>> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
+    }
+
+    #[cfg(feature = "ojime")]
+    pub(crate) fn db(&self) -> &'db Db {
+        self.db
+    }
+
+    /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
+        crate::tree::Cursor::new_open(self, self.meta.root, ns, from, to)
     }
 
     /// Traslada la meta B a su posición definitiva (tarea 18). No hace nada
@@ -3472,6 +3804,22 @@ impl Db {
     fn indexes_for(&self, ns: u8) -> Vec<IndexDef> {
         self.indexes.lock().unwrap().iter().copied().filter(|d| d.ns == ns).collect()
     }
+
+    /// Descarta la copia del catálogo para que la siguiente escritura lo
+    /// vuelva a leer. Lo llama `ojime` tras confirmar una transacción que
+    /// reclama espacios de claves: sin esto, esta misma apertura seguiría
+    /// dejando pasar escrituras crudas sobre ellos hasta reabrir.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn forget_catalog(&self) {
+        *self.catalog_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Ver `Db::ql_tables`. Un candado envenenado no deja la lista a medias
+    /// (cada cambio es un `push` o una sustitución), así que se recupera.
+    #[cfg(feature = "ojime")]
+    pub(crate) fn ql_tables(&self) -> MutexGuard<'_, Vec<(u8, Vec<u8>)>> {
+        self.ql_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[cfg(feature = "audit")]
@@ -3620,6 +3968,14 @@ impl Db {
         let target = WriteTxn::final_meta_b_page(geometry.page_size);
         if target != geometry.meta_b_page && n_pages > target {
             ok &= mark(target);
+        }
+        // Las páginas de envoltorios de una base con destinatarios: fijas,
+        // escritas al crear y de nadie más (ver `recipient_pages`).
+        #[cfg(feature = "pq")]
+        if let Some(crate::meta::WrappedKey::Recipients(r)) = meta.wrapped_key {
+            for p in recipient_pages(r.first_page, r.blob_len, geometry.page_size) {
+                ok &= mark(p);
+            }
         }
 
         if meta.root != 0 {
@@ -6190,9 +6546,11 @@ mod tampering_tests {
                 ("flags", |m| m.flags ^= crate::header::FLAG_PREFIX_COMPRESSION),
                 ("format_major", |m| m.format_major = 99),
                 ("wrapped_key", |m| {
-                    let mut w = m.wrapped_key.expect("base cifrada");
+                    let Some(crate::meta::WrappedKey::Symmetric(mut w)) = m.wrapped_key else {
+                        panic!("base cifrada con el esquema simétrico");
+                    };
                     w[0] ^= 0xff;
-                    m.wrapped_key = Some(w);
+                    m.wrapped_key = Some(crate::meta::WrappedKey::Symmetric(w));
                 }),
             ];
 
@@ -6217,7 +6575,9 @@ mod tampering_tests {
                 // normalizaría y una autenticación calculada sobre los
                 // campos RECODIFICADOS (en vez de sobre los bytes del
                 // plato) los dejaría fuera de cobertura sin que se note.
-                for at in [32usize, 39, 100, 107] {
+                // El primer hueco empieza en 33 desde que el byte 32 es
+                // `key_wrap`; ese byte tiene su propia comprobación, abajo.
+                for at in [33usize, 39, 100, 107] {
                     let s = medium();
                     let (live, _) = seeded_encrypted(&s, opts);
                     forge_raw(&s, live, at, 0xff);
@@ -6232,6 +6592,23 @@ mod tampering_tests {
                         result.map(|_| "Ok(Db)")
                     );
                 }
+
+                // `key_wrap` (byte 32) falsificado: la apertura se niega
+                // igual, pero ANTES de autenticar, porque el esquema hace
+                // falta para desenvolver la clave de datos con la que se
+                // autentica. Por eso el error es `UnsupportedKeyWrap` y no
+                // `MetaAuth`: no existe un orden en que el tag pueda
+                // comprobarse antes de saber el esquema. Lo que importa es
+                // lo mismo: un byte falsificado no abre la base.
+                let s = medium();
+                let (live, _) = seeded_encrypted(&s, opts);
+                forge_raw(&s, live, crate::meta::KEY_WRAP_OFF, 0xff);
+                let result = Db::open(Box::new(Arc::clone(&s)), opts);
+                assert!(
+                    matches!(result.as_ref(), Err(Error::UnsupportedKeyWrap { scheme: 0xff })),
+                    "{algorithm:?}: un key_wrap falsificado no se rechazo; se obtuvo {:?}",
+                    result.map(|_| "Ok(Db)")
+                );
             }
         }
 

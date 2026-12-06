@@ -2,7 +2,11 @@ use crate::PageNo;
 
 /// Todos los errores del motor. `Copy` a propósito: nada de `String` ni de
 /// `Box<dyn Error>`, que en IoT cuestan memoria y tamaño de binario.
+///
+/// `#[non_exhaustive]`: añadir una variante no rompe a quien use la librería.
+/// Fuera del crate, un `match` sobre `Error` necesita un brazo `_`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Io(IoError),
     /// Una página no valida su suma de comprobación o su estructura interna.
@@ -138,6 +142,16 @@ pub enum Error {
     /// `delete_raw`, que no pasan por aquí, así que cerrar la puerta pública
     /// no le quita nada a él.
     ReservedNamespace { ns: u8 },
+    /// Escritura por la API cruda (`put`, `delete`, `delete_range`) sobre un
+    /// espacio de claves que el catálogo declara propiedad de una capa
+    /// superior — hoy, una tabla o un índice de `ojime`. Esa capa mantiene
+    /// invariantes que la API cruda no conoce: la forma de cada fila según su
+    /// esquema y las entradas de sus índices, que viven en otro espacio.
+    /// Una escritura cruda dejaría el índice divergiendo en silencio, el
+    /// mismo defecto que `IndexNotDeclared` cierra para los índices del
+    /// núcleo. Leer sigue permitido. Se decide contra el catálogo en disco,
+    /// así que rige también en un proceso compilado sin la capa.
+    NamespaceOwned { ns: u8 },
     KeyTooLarge { len: u32, max: u32 },
     /// No queda espacio direccionable: el fichero alcanzó 2^32 páginas.
     Full,
@@ -163,6 +177,42 @@ pub enum Error {
     /// correcto: la alternativa sería repetir un nonce en silencio. Ver
     /// `crypto::NonceStream::next`.
     NonceExhausted,
+    /// La meta dice que la clave de datos va envuelta con un esquema que
+    /// este binario no conoce (`meta::KEY_WRAP_OFF`). Existen el simétrico
+    /// (`meta::KEY_WRAP_SYMMETRIC`) y el de destinatarios
+    /// (`meta::KEY_WRAP_RECIPIENTS`); cualquier otro valor viene de una
+    /// versión más nueva del motor o de una ranura manipulada.
+    ///
+    /// Error propio y no `Decrypt`: con el esquema equivocado el
+    /// desenvoltorio fallaría igual, pero diría "clave incorrecta" sobre un
+    /// fichero que puede estar perfectamente sano.
+    ///
+    /// También es el error de abrir una base por la vía que no corresponde
+    /// a su esquema: `Db::open` sobre una base con destinatarios
+    /// (`scheme: 1`, ver `meta::KEY_WRAP_RECIPIENTS`) o
+    /// `Db::open_with_decapsulator` sobre una simétrica (`scheme: 0`). Y el
+    /// de abrir una base con destinatarios en un build sin la feature `pq`.
+    UnsupportedKeyWrap { scheme: u8 },
+    /// Una clave pública que no decodifica. En `pq::PublicKey::from_bytes`,
+    /// la parte ML-KEM-768 no pasa la comprobación de FIPS 203. En
+    /// `pq::VerifyingKey::from_bytes`, la parte Ed25519 no es un punto válido
+    /// o es de orden pequeño.
+    InvalidPublicKey,
+    /// La firma del creador de una base con destinatarios no verifica con la
+    /// clave que se ha dado a `Db::open_with_decapsulator`: la base no la
+    /// creó esa clave, o alguien cambió el bloque de envoltorios y arregló
+    /// su CRC (un daño accidental lo para antes el CRC, con `Corrupt`). No se
+    /// puede distinguir un caso del otro.
+    ///
+    /// También al crear (`Db::create_for_recipients`), si el `pq::Signer`
+    /// devuelve una firma que no verifica con su propia clave de
+    /// verificación. En ese caso no se escribe nada.
+    BadSignature,
+    /// `pq::SigningKey` no pudo calcular la firma ML-DSA-65: el muestreo de
+    /// rechazo de FIPS 204 agotó sus intentos. La probabilidad es
+    /// despreciable; volver a intentarlo sortea otra aleatoriedad. Al crear,
+    /// no se escribe nada.
+    SigningFailed,
     /// Dimensión fuera del rango que admite la cuantización: cero, o más de
     /// `quant::MAX_DIM`.
     InvalidDimension { dim: u32 },

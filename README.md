@@ -51,6 +51,18 @@ authenticated encryption — renamed, with its temporal aggregation layer
 removed. Zero runtime dependencies by default and zero `unsafe`, forbidden
 crate-wide from `Cargo.toml`.
 
+Also inherited from inro, both optional and **experimental**:
+
+- `pq`: hybrid post-quantum key wrapping. The data key is wrapped for one or
+  more X-Wing (X25519 + ML-KEM-768) public keys, and the creator signs the
+  wrapped keys with Ed25519 + ML-DSA-65. X-Wing is still an IETF draft and the
+  `ml-kem` and `ml-dsa` crates have not been audited; on-disk format 4, used
+  only by databases with recipients, may change with no migration path. See
+  [`docs/criptografia.md`](docs/criptografia.md) §4.3.
+- `ojime`: a typed schema and a small query language over the key-value core,
+  with no dependencies. Every statement compiles to exactly one core
+  primitive. See [`docs/ojime.md`](docs/ojime.md).
+
 ## Licence
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your

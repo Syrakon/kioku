@@ -28,6 +28,27 @@ pub const MAGIC: &[u8; 8] = b"KIOKUDB\x01";
 /// versión es la única señal que distingue un formato del otro.
 pub const FORMAT_MAJOR: u16 = 3;
 
+/// Versión de formato de una base cuya clave de datos va envuelta a claves
+/// públicas X-Wing (`meta::KEY_WRAP_RECIPIENTS`, feature `pq`).
+///
+/// **Solo la llevan esas bases; las demás siguen escribiendo
+/// `FORMAT_MAJOR`.** El formato de página y el de la meta no cambian: lo
+/// único nuevo es el esquema de envoltorio y las páginas que guardan los
+/// envoltorios. Subir el número solo para estas bases es lo que hace que un
+/// binario anterior (0.5.x o 0.6.x) diga `VersionTooNew` sobre ellas en vez
+/// de intentar desenvolver con la clave simétrica y decir «clave
+/// incorrecta» sobre un fichero sano (`docs/criptografia.md` §4.2), sin
+/// dejar de leer todas las bases simétricas que ya existen.
+///
+/// Esquema y versión van atados en los dos sentidos: `Meta::load_verified`
+/// rechaza un esquema de destinatarios con otra versión y el esquema
+/// simétrico con esta.
+pub const FORMAT_MAJOR_RECIPIENTS: u16 = 4;
+
+/// Versión de formato más nueva que este binario sabe LEER. Por encima,
+/// `Error::VersionTooNew`.
+pub const FORMAT_MAJOR_MAX: u16 = FORMAT_MAJOR_RECIPIENTS;
+
 /// Versión de formato más antigua que este binario sabe LEER. Igual a
 /// `FORMAT_MAJOR`: ruptura limpia, sin compatibilidad hacia atrás. El crate
 /// está en 0.1.0 y sin publicar, así que no hay ningún fichero de los
@@ -112,8 +133,8 @@ impl Geometry {
             return Err(Error::Corrupt { page: 0, kind: CorruptKind::Checksum });
         }
         let format_major = u16::from_le_bytes(b[8..10].try_into().unwrap());
-        if format_major > FORMAT_MAJOR {
-            return Err(Error::VersionTooNew { found: format_major, supported: FORMAT_MAJOR });
+        if format_major > FORMAT_MAJOR_MAX {
+            return Err(Error::VersionTooNew { found: format_major, supported: FORMAT_MAJOR_MAX });
         }
         // Y el extremo contrario, nuevo con el formato 2: sin esto, un
         // fichero del formato 1 pasaría este filtro (`1 > 2` es falso) y se
@@ -270,11 +291,20 @@ mod tests {
     #[test]
     fn rejects_a_newer_format() {
         let mut g = sample();
-        g.format_major = FORMAT_MAJOR + 1;
+        g.format_major = FORMAT_MAJOR_MAX + 1;
         assert_eq!(
             Geometry::decode(&g.encode()),
-            Err(Error::VersionTooNew { found: FORMAT_MAJOR + 1, supported: FORMAT_MAJOR })
+            Err(Error::VersionTooNew { found: FORMAT_MAJOR_MAX + 1, supported: FORMAT_MAJOR_MAX })
         );
+    }
+
+    /// La versión de las bases con destinatarios se lee: es la más nueva que
+    /// este binario conoce, no una «demasiado nueva».
+    #[test]
+    fn accepts_the_recipients_format() {
+        let mut g = sample();
+        g.format_major = FORMAT_MAJOR_RECIPIENTS;
+        assert_eq!(Geometry::decode(&g.encode()).unwrap(), g);
     }
 
     /// El extremo contrario, nuevo con el formato 2 (nonces aleatorios).

@@ -710,7 +710,7 @@ pub fn open(enc: &Encryption, page: PageNo, raw: &mut [u8]) -> Result<()> {
 /// caliente de un motor pensado para IoT en dos llamadas al sistema por
 /// página escrita. Ver el comentario del módulo.
 #[cfg(all(feature = "encryption", feature = "std"))]
-fn read_random(buf: &mut [u8]) -> Result<()> {
+pub(crate) fn read_random(buf: &mut [u8]) -> Result<()> {
     use std::io::Read;
     // Distingue el motivo del fallo en vez de aplastarlo todo a `NotFound`
     // (ronda de revisión posterior a la primera entrega, hallazgo LOW): un
@@ -773,6 +773,20 @@ pub fn generate_wrap_nonce() -> Result<[u8; WRAP_NONCE_LEN]> {
 pub fn wrap_key(master: &[u8; 32], data_key: &[u8; 32], nonce_bytes: [u8; WRAP_NONCE_LEN])
     -> Result<[u8; WRAPPED_KEY_LEN]>
 {
+    wrap_key_with_ad(master, data_key, nonce_bytes, &[])
+}
+
+/// `wrap_key` con datos asociados. El esquema simétrico usa datos asociados
+/// vacíos (`wrap_key`) porque es el único que va en la meta; el de
+/// destinatarios (`pq`) ata aquí su identificador de esquema y el `db_id`
+/// de la base, como pide `docs/criptografia.md` §4.2.
+#[cfg(feature = "encryption")]
+pub(crate) fn wrap_key_with_ad(
+    master: &[u8; 32],
+    data_key: &[u8; 32],
+    nonce_bytes: [u8; WRAP_NONCE_LEN],
+    ad: &[u8],
+) -> Result<[u8; WRAPPED_KEY_LEN]> {
     use chacha20poly1305::aead::{AeadInPlace, KeyInit};
     let mut out = [0u8; WRAPPED_KEY_LEN];
     out[..WRAP_NONCE_LEN].copy_from_slice(&nonce_bytes);
@@ -781,7 +795,7 @@ pub fn wrap_key(master: &[u8; 32], data_key: &[u8; 32], nonce_bytes: [u8; WRAP_N
     let tag = cipher
         .encrypt_in_place_detached(
             (&nonce_bytes).into(),
-            &[],
+            ad,
             &mut out[WRAP_NONCE_LEN..WRAP_NONCE_LEN + 32],
         )
         .map_err(|_| Error::Decrypt { page: 0 })?;
@@ -791,6 +805,16 @@ pub fn wrap_key(master: &[u8; 32], data_key: &[u8; 32], nonce_bytes: [u8; WRAP_N
 
 #[cfg(feature = "encryption")]
 pub fn unwrap_key(master: &[u8; 32], wrapped: &[u8; WRAPPED_KEY_LEN]) -> Result<[u8; 32]> {
+    unwrap_key_with_ad(master, wrapped, &[])
+}
+
+/// La otra mitad de `wrap_key_with_ad`.
+#[cfg(feature = "encryption")]
+pub(crate) fn unwrap_key_with_ad(
+    master: &[u8; 32],
+    wrapped: &[u8; WRAPPED_KEY_LEN],
+    ad: &[u8],
+) -> Result<[u8; 32]> {
     use chacha20poly1305::aead::{AeadInPlace, KeyInit};
     let mut nonce_bytes = [0u8; WRAP_NONCE_LEN];
     nonce_bytes.copy_from_slice(&wrapped[..WRAP_NONCE_LEN]);
@@ -801,7 +825,7 @@ pub fn unwrap_key(master: &[u8; 32], wrapped: &[u8; WRAPPED_KEY_LEN]) -> Result<
 
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(master.into());
     cipher
-        .decrypt_in_place_detached((&nonce_bytes).into(), &[], &mut buf, (&tag).into())
+        .decrypt_in_place_detached((&nonce_bytes).into(), ad, &mut buf, (&tag).into())
         .map_err(|_| Error::Decrypt { page: 0 })?;
     Ok(buf)
 }
@@ -852,7 +876,8 @@ const META_AAD_LEN: usize =
 ///
 /// Y el `payload`: los bytes 0..`META_AUTH_END` TAL COMO ESTÁN EN EL PLATO,
 /// no una recodificación de los campos decodificados. La diferencia importa
-/// en los dos huecos reservados a cero (32..40 y 100..108): recodificar los
+/// en los dos huecos reservados a cero (33..40 y 100..108) y en el byte de
+/// esquema `key_wrap` (32): recodificarlos los
 /// pondría a cero antes de calcular el tag, así que un atacante podría
 /// meter lo que quisiera ahí, recalcular el CRC, y el tag seguiría
 /// validando. Sobre los bytes crudos no.

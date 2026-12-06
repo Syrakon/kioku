@@ -64,6 +64,11 @@ pub(crate) mod freelist;
 // `kioku::WriteTxn` con los métodos que de verdad pertenecen al contrato.
 #[cfg(feature = "std")]
 pub(crate) mod tx;
+// Envoltorio post-cuántico de la clave de datos (feature `pq`). Público:
+// `PublicKey`, `SecretKey` y el trait `Decapsulator` son el API con el que se
+// crean y se abren las bases con destinatarios.
+#[cfg(feature = "pq")]
+pub mod pq;
 // `tree` es el árbol crudo: `put`/`delete`/`delete_range`/`get` aquí no
 // saben nada de índices ni de espacios de claves con significado — son las
 // funciones que `WriteTxn::put`/`delete`/`delete_range` envuelven
@@ -105,6 +110,10 @@ pub mod collection;
 pub mod profile;
 #[cfg(all(feature = "std", not(feature = "profile")))]
 pub(crate) mod profile;
+// Esquema tipado y lenguaje de consulta sobre el núcleo clave-valor
+// (`docs/ojime.md`). Tras su propia feature, apagada por defecto.
+#[cfg(feature = "ojime")]
+pub mod ojime;
 
 pub use error::{CorruptKind, Error, IoError, Result};
 #[cfg(feature = "std")]

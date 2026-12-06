@@ -3,7 +3,8 @@
 Corto a propósito: quien lea esto debería poder retenerlo entero en la cabeza.
 Para los bytes, ver `formato-en-disco.md`; para las reglas, `invariantes.md`;
 para qué hacer cuando algo falla, `runbook.md`; para la capa vectorial que
-vive encima del motor, `diseno-vectorial.md`.
+vive encima del motor, `diseno-vectorial.md`; para la criptografía y la
+transición post-cuántica, `criptografia.md`.
 
 `kioku` nace como fork de inro: debajo es su motor de clave-valor empotrado con B+tree de **copia al escribir**,
 **un solo escritor** y **lectores sin bloqueos**. Cero dependencias de ejecución

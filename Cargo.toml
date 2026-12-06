@@ -11,7 +11,7 @@ categories = ["database-implementations", "database", "embedded", "no-std"]
 # Lista blanca, no lista negra: el paquete publicado en crates.io lleva solo el
 # stub, la licencia y el README. El diseño en `docs/` no se publica mientras el
 # repositorio siga siendo privado.
-include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 # Prohibido en todo el crate, no solo en lib.rs: así cubre también tests,
 # benches y ejemplos.
@@ -91,6 +91,27 @@ unsafe_code = "forbid"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
 aes-gcm-siv = { version = "0.11", default-features = false, features = ["alloc", "aes"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+# `x-wing` (feature `pq`): envoltorio híbrido X25519 + ML-KEM-768 de la
+# clave de datos a claves públicas (ver `docs/criptografia.md` §4.3). Es el
+# de RustCrypto, que implementa el borrador 06 del IETF; del 06 al 11 no
+# cambia ni un byte de clave, texto cifrado ni secreto compartido. Prohíbe
+# `unsafe` en su propio código (`unsafe_code = "deny"`). Sin features por
+# defecto: `hazmat` expone `encapsulate_deterministic`, que deja sortear la
+# aleatoriedad de `/dev/urandom` como el resto del crate en vez de arrastrar
+# `getrandom` (ver `crypto::read_random`); `zeroize` borra las claves
+# secretas de X-Wing al soltarlas.
+x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "zeroize"], optional = true }
+# Ya llega con `x-wing`; directa solo para borrar la semilla que sortea
+# `pq::SecretKey::generate`.
+zeroize = { version = "1.9.0", default-features = false, optional = true }
+# Firma del creador de las bases con destinatarios (`pq::sign`): Ed25519 +
+# ML-DSA-65, las dos obligatorias. `ml-dsa` (RustCrypto, FIPS 204) prohíbe
+# `unsafe` en su código y no está auditado; Ed25519 es la mitad clásica, por si
+# falla. `rand_core` solo para pasarle `/dev/urandom` a la firma con
+# aleatoriedad (`sign::Urandom`), sin `getrandom`. `ed25519-dalek` comparte
+# `curve25519-dalek` con `x-wing`.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["rand_core", "zeroize"], optional = true }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
 
 # Solo para pruebas (tarea 19): las dependencias de desarrollo no cuentan
 # contra la regla de cero dependencias de runtime — no viajan al binario del
@@ -105,6 +126,12 @@ default = ["std", "audit"]
 std = []
 encryption = ["dep:chacha20poly1305"]
 aes = ["encryption", "dep:aes-gcm-siv"]
+# Envoltorio post-cuántico de la clave de datos a claves públicas X-Wing
+# (`Db::create_for_recipients`, `Db::open_with_decapsulator`), con la firma
+# del creador (Ed25519 + ML-DSA-65). Necesita `std`
+# porque `Db` solo existe con `std` y la encapsulación sortea de
+# `/dev/urandom`. Sin esta feature no se enlaza nada de X-Wing ni de las firmas.
+pq = ["encryption", "std", "dep:x-wing", "dep:zeroize", "dep:ml-dsa", "dep:ed25519-dalek"]
 # Comparativa de la tarea 21 contra SQLite (`tests/size.rs`,
 # `compare_against_sqlite_on_the_same_workload`). Ver el comentario de
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en
@@ -114,6 +141,10 @@ bench-sqlite = ["dep:rusqlite"]
 # `search` de `examples/medidas.rs`. Mide con `Instant`, así que necesita
 # `std`; apagada, las marcas se compilan a nada.
 profile = ["std"]
+# Typed schema and query language over the key-value core (`kioku::ojime`).
+# Written by hand like the rest of the crate: zero dependencies. Off by
+# default so the core keeps its footprint; see `src/ojime/mod.rs`.
+ojime = ["std"]
 # `Db::audit_pages` (tarea 19): recorre TODO el fichero — árbol, cadenas de
 # overflow y lista de libres — para comprobar que cada página tiene
 # exactamente un dueño. Coste O(n_pages), nada que ver con el camino
@@ -132,3 +163,9 @@ profile = ["std"]
 # `std`, no al revés: pedir `audit` sin más ya activa `std`, porque
 # `audit_pages` vive en `tx.rs`, que no existe sin esa feature.
 audit = ["std"]
+
+# docs.rs compila solo con las features por defecto. Se activan las de
+# cifrado para que `kioku::pq` y los métodos con clave salgan en la
+# documentación. `bench-sqlite` queda fuera: solo sirve a `tests/size.rs`.
+[package.metadata.docs.rs]
+features = ["aes", "pq", "ojime"]
