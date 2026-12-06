@@ -78,6 +78,16 @@ Se descarta «varias colecciones en un fichero» por tres razones:
   D = 768: bits del código, id y factores precalculados (12,4 MiB con
   100.000 vectores; 7,3 MiB a D = 384 y 15,7 MiB a D = 1024). Una
   base de tema con 3.000 vectores retiene ~0,4 MB tras buscar en ella.
+- **Y la caché de páginas** (§12): `Collection::create` y `open` usan
+  `DEFAULT_CACHE_PAGES` = 1.024 páginas en vez de las 4 del motor, hasta
+  4 MiB por base con páginas de 4 KB y 8 MiB con las de 8 KB. Solo se llena
+  con lo que se lee, así que una base pequeña no pasa de su propio tamaño.
+  Medido a D = 768 con 64 bases de 2.000 vectores: ~40 KiB recién abierta,
+  como antes, y tras buscar 1,1 MiB en IVF y 2,1 MiB en plana, frente a los
+  ~32 KiB con 4 páginas. Mil bases así ya consultadas son 1–2 GB: el
+  presupuesto global de RAM entre bases, pendiente, tiene que contar la
+  caché además del índice. Quien no quiera pagarla pasa otra cifra con
+  `create_with`/`open_with`.
   `Collection::hot_bytes` lo mide y `Collection::drop_hot` lo suelta. Choca
   con el requisito 1 si se dejan abiertas muchas bases ya consultadas: falta
   un presupuesto global de RAM entre bases.
@@ -566,8 +576,17 @@ Sin `profile`, con la caché O(1):
 
 El recall no cambia. La caché cuesta `cache_pages` páginas por base
 abierta: 1.024 páginas son 4 MiB con páginas de 4 KB (D ≤ 768) y 8 MiB con
-las de 8 KB (D = 1024). `Options::default()` sigue en `cache_pages: 4`, la
-cifra de la RAM por base de §3.
+las de 8 KB (D = 1024). `Options::default()` sigue en `cache_pages: 4`;
+las colecciones usan `DEFAULT_CACHE_PAGES` = 1.024 (ver la RAM en §3). Con
+ese valor por defecto:
+
+| D | p50 | consultas/s por hilo | lecturas por consulta | recall@10 exacto |
+|---|---|---|---|---|
+| 384 | 0,65 ms | 1.515 | 66 | 0,991 |
+| 768 | 0,84 ms | 1.169 | 50 | 0,992 |
+| 1024 | 1,10 ms | 896 | 41 | 0,994 |
+
+D = 1024 sigue por debajo del objetivo de 1.000 consultas/s.
 
 Lo que esto dice para la fase 5:
 

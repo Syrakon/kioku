@@ -152,6 +152,17 @@ pub struct Stats {
     pub n_at_last_train: u64,
 }
 
+/// Páginas de caché por base abierta con [`Collection::create`] y
+/// [`Collection::open`]. El motor usa 4 por defecto para que una base
+/// abierta cueste ~32 KiB; una colección las sube porque la búsqueda lee
+/// el int8 y los payloads con `get` sueltos, y con 1.024 páginas la caché
+/// sirve la mayoría: a D = 768 y 100.000 vectores, 50 lecturas al
+/// almacenamiento por consulta en vez de 122 y 1.199 consultas/s por hilo
+/// en vez de 929 (`diseno-vectorial.md` §12). Cuesta 4 MiB por base con
+/// páginas de 4 KB (D ≤ 768) y 8 MiB con las de 8 KB. Quien quiera otra
+/// cifra la da con `create_with`/`open_with`.
+pub const DEFAULT_CACHE_PAGES: usize = 1024;
+
 /// Tamaño de página mínimo que guarda en línea el int8 de `dim`: la menor
 /// potencia de dos ≥ 4 KB con `n + 4 ≤ (página − holgura) / 4`.
 pub fn required_page_size(dim: u32) -> u32 {
@@ -206,10 +217,11 @@ fn metric_from(b: u8) -> Result<Metric> {
 }
 
 impl Collection {
-    /// Crea una colección con las opciones de motor por defecto y el tamaño
-    /// de página que pide la dimensión ([`required_page_size`]).
+    /// Crea una colección con las opciones de motor por defecto, el tamaño
+    /// de página que pide la dimensión ([`required_page_size`]) y
+    /// [`DEFAULT_CACHE_PAGES`] páginas de caché.
     pub fn create(storage: Box<dyn Storage>, opts: CollectionOpts) -> Result<Self> {
-        let engine = Options { page_size: required_page_size(opts.dim), ..Options::default() };
+        let engine = Options { page_size: required_page_size(opts.dim), cache_pages: DEFAULT_CACHE_PAGES, ..Options::default() };
         Self::create_with(storage, opts, engine)
     }
 
@@ -259,8 +271,10 @@ impl Collection {
         Ok(Self { db, info, rot, hot: hot::Hot::default() })
     }
 
+    /// Abre una colección con las opciones de motor por defecto y
+    /// [`DEFAULT_CACHE_PAGES`] páginas de caché.
     pub fn open(storage: Box<dyn Storage>) -> Result<Self> {
-        Self::open_with(storage, Options::default())
+        Self::open_with(storage, Options { cache_pages: DEFAULT_CACHE_PAGES, ..Options::default() })
     }
 
     pub fn open_with(storage: Box<dyn Storage>, engine: Options) -> Result<Self> {

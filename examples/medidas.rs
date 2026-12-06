@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kioku::collection::ivf::default_nprobe;
-use kioku::collection::required_page_size;
+use kioku::collection::{required_page_size, DEFAULT_CACHE_PAGES};
 use kioku::storage::FileStorage;
 use kioku::{Chunk, Collection, CollectionOpts, Metric, Options, SearchOpts, SourceRef, Storage, Sync, TrainOpts};
 
@@ -198,8 +198,13 @@ impl Storage for Counting {
 fn engine(dim: usize) -> Options {
     // Sin fsync al construir: el tamaño del fichero y lo que se lee luego no
     // dependen de la sincronización, y con `Commit` el banco tarda minutos
-    // en esperar al disco.
-    Options { page_size: required_page_size(dim as u32), sync: Sync::Never, ..Options::default() }
+    // en esperar al disco. La caché, la misma que da `Collection::create`.
+    Options {
+        page_size: required_page_size(dim as u32),
+        sync: Sync::Never,
+        cache_pages: DEFAULT_CACHE_PAGES,
+        ..Options::default()
+    }
 }
 
 fn fresh_file(path: &Path) -> R<FileStorage> {
