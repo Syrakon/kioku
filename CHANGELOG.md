@@ -24,6 +24,9 @@
 - `Error::BadSignature`: la firma del creador no verifica con la clave dada,
   o el `pq::Signer` devolvió al crear una firma que no verifica con su propia
   clave.
+- `Error::SigningFailed`: `pq::SigningKey` no pudo calcular la firma
+  ML-DSA-65 (probabilidad despreciable; reintentar sortea otra
+  aleatoriedad).
 
 ### Formato
 

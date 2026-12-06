@@ -198,6 +198,11 @@ pub enum Error {
     /// devuelve una firma que no verifica con su propia clave de
     /// verificación. En ese caso no se escribe nada.
     BadSignature,
+    /// `pq::SigningKey` no pudo calcular la firma ML-DSA-65: el muestreo de
+    /// rechazo de FIPS 204 agotó sus intentos. La probabilidad es
+    /// despreciable; volver a intentarlo sortea otra aleatoriedad. Al crear,
+    /// no se escribe nada.
+    SigningFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

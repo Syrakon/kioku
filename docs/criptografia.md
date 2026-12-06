@@ -27,7 +27,7 @@ post-cuántico desde el principio (sección 4.3).
 | Envoltorio de la clave de datos | ChaCha20-Poly1305, nonce de 12 B | 256 bits (clave maestra) | `crypto::wrap_key`/`unwrap_key` | Resiste |
 | Envoltorio a claves públicas (`--features pq`) | X-Wing: X25519 + ML-KEM-768, combinados con SHA3-256 | Pública de 1216 B, privada de 32 B | `pq::seal_blob`/`open_blob` | Resiste mientras ML-KEM-768 resista (sección 4.3) |
 | Envoltorio de la clave de datos bajo el secreto X-Wing (`--features pq`) | ChaCha20-Poly1305, nonce de 12 B | 256 bits (secreto compartido) | `crypto::wrap_key_with_ad` | Resiste |
-| Firma del creador (`--features pq`) | Ed25519 + ML-DSA-65, las dos obligatorias | Verificación de 1984 B, firma de 64 B (dos semillas de 32) | `pq::sign` | Resiste mientras ML-DSA-65 resista (sección 4.3) |
+| Firma del creador (`--features pq`) | Ed25519 + ML-DSA-65, las dos obligatorias | Clave de verificación de 1984 B, clave de firma de 64 B (dos semillas de 32), firma de 3373 B | `pq::sign` | Resiste mientras ML-DSA-65 resista (sección 4.3) |
 | Sellado de la meta (MAC) | El algoritmo de página, texto plano vacío | 256 bits (clave de datos) | `crypto::seal_meta`/`verify_meta` | Resiste |
 | Clave de datos y prefijos de nonce | `/dev/urandom` bajo `std`; el llamante bajo `no_std` | — | `crypto::read_random` | No aplica |
 | Detección de escrituras desgarradas | CRC-32 IEEE | — | `crc32.rs` | No es criptografía: no protege frente a nadie |

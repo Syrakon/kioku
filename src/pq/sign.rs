@@ -189,7 +189,9 @@ impl SigningKey {
     pub fn to_bytes(&self) -> [u8; SIGNING_KEY_LEN] {
         let mut out = [0u8; SIGNING_KEY_LEN];
         out[..ed25519_dalek::SECRET_KEY_LENGTH].copy_from_slice(self.ed.as_bytes());
-        out[ed25519_dalek::SECRET_KEY_LENGTH..].copy_from_slice(&self.ml.to_seed());
+        // `as_seed` y no `to_seed`: este devolvería una copia por valor que
+        // se soltaría sin borrar.
+        out[ed25519_dalek::SECRET_KEY_LENGTH..].copy_from_slice(self.ml.as_seed());
         out
     }
 }
@@ -240,7 +242,10 @@ impl Signer for SigningKey {
         if let Some(e) = rng.failed {
             return Err(e);
         }
-        let sig = sig.map_err(|_| Error::BadSignature)?;
+        // Con el contexto vacío y la aleatoriedad ya comprobada, el único
+        // fallo que queda es agotar el muestreo de rechazo, que FIPS 204 da
+        // por imposible en la práctica. No es una firma que no verifique.
+        let sig = sig.map_err(|_| Error::SigningFailed)?;
         out[ED25519_SIGNATURE_LEN..].copy_from_slice(&sig.encode());
         Ok(out)
     }

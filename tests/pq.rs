@@ -225,18 +225,66 @@ fn a_tampered_blob_with_a_fixed_crc_fails_the_signature() {
     }
 }
 
+/// Detrás de la firma, el tag de la meta sigue autenticando la referencia a
+/// los envoltorios (bytes 40..52). Se simula a quien tiene la clave de
+/// creador: cambia la entrada de A, vuelve a firmar el bloque y arregla el
+/// CRC del bloque en las dos ranuras. La firma verifica; B desenvuelve su
+/// clave, pero el tag ya no cuadra (`MetaAuth`). A no puede desenvolver su
+/// entrada (`Decrypt`).
+#[test]
+fn behind_the_signature_the_meta_tag_authenticates_the_reference() {
+    let (a, b) = (key(1), key(2));
+    let s = create_with(512, &[&a, &b]);
+    let mut bytes = s.snapshot();
+    let blob_len = 1 + 2 * 1180 + SIGNATURE_LEN;
+    let mut blob = read_blob(&bytes, blob_len);
+    blob[10] ^= 1;
+    let unsigned = blob_len - SIGNATURE_LEN;
+    let mut message = inro::pq::SIGNATURE_LABEL.to_vec();
+    message.push(1);
+    message.extend_from_slice(&bytes[16..32]);
+    message.extend_from_slice(&blob[..unsigned]);
+    let signature = creator().sign(&message).unwrap();
+    blob[unsigned..].copy_from_slice(&signature);
+    write_blob(&mut bytes, &blob);
+    let new_crc = inro_crc(&blob);
+    let meta_b = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
+    for slot_page in [1usize, meta_b] {
+        let off = slot_page * 512;
+        bytes[off + 48..off + 52].copy_from_slice(&new_crc.to_le_bytes());
+        let end = off + inro::meta::META_SIZE;
+        let crc = inro_crc(&bytes[off..end - 4]);
+        bytes[end - 4..end].copy_from_slice(&crc.to_le_bytes());
+    }
+    s.restore(bytes);
+    let r = Db::open_with_decapsulator(Box::new(s.clone()), opts(512), ALG, &b, &vk());
+    assert!(matches!(r, Err(Error::Corrupt { kind: CorruptKind::MetaAuth, .. })), "{:?}", r.err());
+    let r = Db::open_with_decapsulator(Box::new(s), opts(512), ALG, &a, &vk());
+    assert!(matches!(r, Err(Error::Decrypt { page: 0 })), "{:?}", r.err());
+}
+
+/// Las páginas de 512 B que ocupa el bloque de envoltorios: consecutivas
+/// desde la 3, saltando la 8 (la posición definitiva de la meta B), como
+/// `tx::recipient_pages`.
+fn blob_pages(len: usize) -> Vec<usize> {
+    (3usize..).filter(|&p| p != 8).take(len.div_ceil(512)).collect()
+}
+
+fn write_blob(bytes: &mut [u8], blob: &[u8]) {
+    for (i, p) in blob_pages(blob.len()).into_iter().enumerate() {
+        let chunk = &blob[i * 512..core::cmp::min(blob.len(), (i + 1) * 512)];
+        bytes[p * 512..p * 512 + chunk.len()].copy_from_slice(chunk);
+    }
+}
+
 /// El bloque de envoltorios de un fichero con páginas de 512 B: páginas
 /// consecutivas desde la 3, saltando la 8 (la posición definitiva de la meta
 /// B), como `tx::recipient_pages`.
 fn read_blob(bytes: &[u8], len: usize) -> Vec<u8> {
     let mut blob = Vec::with_capacity(len);
-    let mut page = 3usize;
-    while blob.len() < len {
-        if page != 8 {
-            let take = core::cmp::min(512, len - blob.len());
-            blob.extend_from_slice(&bytes[page * 512..page * 512 + take]);
-        }
-        page += 1;
+    for p in blob_pages(len) {
+        let take = core::cmp::min(512, len - blob.len());
+        blob.extend_from_slice(&bytes[p * 512..p * 512 + take]);
     }
     blob
 }
