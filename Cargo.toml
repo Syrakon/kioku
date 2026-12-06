@@ -137,6 +137,10 @@ pq = ["encryption", "std", "dep:x-wing", "dep:zeroize", "dep:ml-dsa", "dep:ed255
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en
 # `[dev-dependencies]` como pedía el brief literalmente.
 bench-sqlite = ["dep:rusqlite"]
+# Typed schema and query language over the key-value core (`inro::ql`).
+# Written by hand like the rest of the crate: zero dependencies. Off by
+# default so the core keeps its footprint; see `src/ql/mod.rs`.
+ql = ["std"]
 # `Db::audit_pages` (tarea 19): recorre TODO el fichero — árbol, cadenas de
 # overflow y lista de libres — para comprobar que cada página tiene
 # exactamente un dueño. Coste O(n_pages), nada que ver con el camino
@@ -179,4 +183,4 @@ rollup = []
 # cifrado para que `inro::pq` y los métodos con clave salgan en la
 # documentación. `bench-sqlite` queda fuera: solo sirve a `tests/size.rs`.
 [package.metadata.docs.rs]
-features = ["aes", "pq"]
+features = ["aes", "pq", "ql"]

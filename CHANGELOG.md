@@ -1,5 +1,19 @@
 # Changelog
 
+## Sin publicar
+
+### Añadido
+
+- Feature `ql`, desactivada por defecto y sin dependencias: un esquema tipado y
+  un lenguaje de consultas pequeño sobre el núcleo clave-valor
+  (`inro::ql::{Schema, Statement, Row, Value}`). Cada sentencia se compila una
+  vez a una sola primitiva (`get`, `scan`, el scan de un índice, `put` o
+  `delete_range`), y lo que tendría que leer fuera de un rango de clave solo
+  compila si se escribe `filter` o `all`. Las filas se guardan sin ninguna
+  sobrecarga por fila, y el esquema vive en el programa, no en el fichero. Los
+  índices declarados en el esquema se mantienen en la misma transacción.
+  Diseño y medidas en `docs/ql.md`.
+
 ## 0.7.1
 
 ### Documentación

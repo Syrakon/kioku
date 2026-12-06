@@ -1433,6 +1433,12 @@ impl<'db> ReadTxn<'db> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
     }
 
+    /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
+    #[cfg(feature = "ql")]
+    pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
+        crate::tree::Cursor::new_open(self, self.meta.root, ns, from, to)
+    }
+
     /// Claves primarias cuyas entradas de índice caen en `[from, to)`
     /// (tarea 16). `from`/`to` se comparan contra el valor indexado: en un
     /// índice no único eso es solo el prefijo de la entrada, nunca la clave
@@ -1485,6 +1491,18 @@ pub(crate) fn scoped(ns: u8, key: &[u8]) -> Vec<u8> {
     k.push(ns);
     k.extend_from_slice(key);
     k
+}
+
+/// Exclusive upper bound for a range of `ns`: `to` inside the namespace, or
+/// the start of `ns + 1` when `to` is `None`. Only the `ql` layer uses the
+/// open form; the user namespaces it scans are below `INDEX_NS_BASE`, so
+/// `ns + 1` never overflows, but the check stays rather than trusting that.
+#[cfg(feature = "ql")]
+pub(crate) fn scoped_end(ns: u8, to: Option<&[u8]>) -> Result<Vec<u8>> {
+    match to {
+        Some(to) => Ok(scoped(ns, to)),
+        None => Ok(alloc::vec![ns.checked_add(1).ok_or(Error::ReservedNamespace { ns })?]),
+    }
 }
 
 /// Acceso a páginas común a lectores y escritores, para que el árbol se
@@ -2698,6 +2716,22 @@ impl<'db> WriteTxn<'db> {
         self.delete_raw(ns, key)
     }
 
+    /// `delete_range` with an optional upper bound; `None` runs to the end of
+    /// `ns`. Same checks, same subtree unlink.
+    #[cfg(feature = "ql")]
+    pub(crate) fn delete_range_open(&mut self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<()> {
+        if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
+            return Err(Error::ReservedNamespace { ns });
+        }
+        if !self.db.indexes_for(ns).is_empty() || self.catalog_indexes_namespace(ns)? {
+            return Err(Error::DeleteRangeIndexed { ns });
+        }
+        let (a, b) = (scoped(ns, from), scoped_end(ns, to)?);
+        let root = self.with_reserve(|tx| crate::tree::delete_range(tx, tx.meta.root, &a, &b))?;
+        self.meta.root = root;
+        Ok(())
+    }
+
     /// Borra todas las claves de `[from, to)` dentro del espacio `ns`.
     ///
     /// Es la operación que hace viable la poda diaria por retención: los
@@ -2815,6 +2849,12 @@ impl<'db> WriteTxn<'db> {
     /// con corrupción, y un `.expect` ahí sería un pánico de la API pública.
     pub fn scan(&self, ns: u8, from: &[u8], to: &[u8]) -> Result<crate::tree::Cursor<'_, Self>> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
+    }
+
+    /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
+    #[cfg(feature = "ql")]
+    pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
+        crate::tree::Cursor::new_open(self, self.meta.root, ns, from, to)
     }
 
     /// Traslada la meta B a su posición definitiva (tarea 18). No hace nada
