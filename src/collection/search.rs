@@ -24,7 +24,8 @@ use super::hot::{self, List};
 use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
 use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
-use crate::quant::rabitq::{code_len, Code, Query};
+use crate::quant::padded_dim;
+use crate::quant::rabitq::{Code, Query};
 use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
@@ -82,12 +83,13 @@ struct Candidate {
 /// Lee del árbol los códigos de un tramo, para el índice en RAM. Valida
 /// cada clave y la longitud de cada código aquí, una vez, al cargar.
 fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize) -> Result<List> {
-    let mut list = List { ids: Vec::new(), codes: Vec::new() };
+    let mut list = List { ids: Vec::new(), bits: Vec::new(), factors: Vec::new() };
     r.scan(NS_CODES, &seg.from, &seg.to)?.for_each(|key, val| {
         let (_, id) = parse_code_key(key)?;
-        Code::parse(val, dim)?;
+        let code = Code::parse(val, dim)?;
         list.ids.push(id);
-        list.codes.extend_from_slice(val);
+        list.bits.extend_from_slice(code.bit_bytes());
+        list.factors.push(code.factors());
         Ok(())
     })?;
     Ok(list)
@@ -156,11 +158,11 @@ impl Collection {
             let list = self.hot.list(r.txn_id(), seg.key, || load_list(r, seg, dim))?;
             clk.lap(Phase::Cursor);
             codes += list.ids.len() as u64;
-            for (&id, bytes) in list.ids.iter().zip(list.codes.chunks_exact(code_len(dim))) {
-                let code = Code::parse(bytes, dim)?;
-                let est = if l2 { -q.estimate_l2(&code) } else { q.estimate(&code) + add };
+            let stride = padded_dim(dim) / 8;
+            for ((&id, bits), f) in list.ids.iter().zip(list.bits.chunks_exact(stride)).zip(&list.factors) {
+                let est = if l2 { -q.estimate_l2_scan(bits, f) } else { q.estimate_scan(bits, f) + add };
                 if self.info.rerank {
-                    let bound = bound_scale * q.error_bound_eps(&code, RERANK_EPS);
+                    let bound = bound_scale * q.error_bound_scan(f, RERANK_EPS);
                     lower.push(est - bound);
                     if est + bound >= lower.kth() {
                         cands.push(Candidate { id, est, bound });

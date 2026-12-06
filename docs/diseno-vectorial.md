@@ -74,8 +74,9 @@ Se descarta «varias colecciones en un fichero» por tres razones:
   con las de 8 KB (D = 1024). Mil bases abiertas y ya consultadas son unos
   32 MB, igual en plano que en IVF.
 - **Desde la fase 5, a eso se suma el índice en RAM** (§5.3): los códigos
-  y centroides que han recorrido las búsquedas, hasta ~120 B por vector a
-  D = 768 (11,6 MiB con 100.000 vectores y todas las listas tocadas). Una
+  y centroides que han recorrido las búsquedas, hasta ~130 B por vector a
+  D = 768: bits del código, id y factores precalculados (12,4 MiB con
+  100.000 vectores; 7,3 MiB a D = 384 y 15,7 MiB a D = 1024). Una
   base de tema con 3.000 vectores retiene ~0,4 MB tras buscar en ella.
   `Collection::hot_bytes` lo mide y `Collection::drop_hot` lo suelta. Choca
   con el requisito 1 si se dejan abiertas muchas bases ya consultadas: falta
@@ -512,11 +513,34 @@ pero sí a cualquier actualización masiva. Es candidato a mirar en la fase 5.
 | Punto de partida | 5,15 ms | 191 | — |
 | `Cursor::for_each` | 3,96 ms | 250 | una lectura de página por hoja y no por entrada, sin asignar por entrada |
 | Índice en RAM | 1,62 ms | 614 | centroides y listas en memoria; 122 lecturas por consulta en vez de 675 |
+| Estimación por tabla | 1,05 ms | 937 | factores por código precalculados al cargar la lista; tabla de 256 entradas por byte en vez de popcount |
 
-Recall@10 frente al top-k exacto en f32: 0,992 en los tres. Tras el índice
-en RAM, el desglose por consulta es: estimación RaBitQ 1.111 µs (68 %),
-lectura del int8 para re-rank 308 µs, lectura de PAYLOAD y SOURCES 140 µs,
-centroides 42 µs. Lo siguiente es la estimación: ~86 ns por código.
+Recall@10 frente al top-k exacto en f32: 0,992 en todos los pasos. Con los
+cuatro pasos, a las tres dimensiones:
+
+| D | p50 | consultas/s por hilo | recall@10 exacto | índice en RAM |
+|---|---|---|---|---|
+| 384 | 0,93 ms | 1.057 | 0,991 | 7,3 MiB |
+| 768 | 1,06 ms | 925 | 0,992 | 12,4 MiB |
+| 1024 | 1,48 ms | 667 | 0,994 | 15,7 MiB |
+
+**Estimación.** Costaba ~86 ns por código a D = 768: 54 de popcount, que
+sin la instrucción POPCNT (el x86-64 base para el que compila Rust por
+defecto) se hace por software, y 22 de la cota, por las dos raíces de
+`fmath::sqrt`, que son Newton con seis divisiones. Ahora `Code::factors`
+precalcula al cargar la lista lo que no depende de la consulta, y
+`Query::estimate_scan` suma `Σ u_i` con una tabla por consulta de 256
+entradas por byte del código: 34 ns por código, la mitad, con el mismo
+valor que `estimate`. Bajar más pide SIMD (búsqueda en tabla de 16 entradas
+por registro, como FastScan), y en Rust estable eso es `unsafe`.
+
+**Lo que queda, D = 768:** estimación 540 µs, lectura del int8 para re-rank
+306 µs (43 `get` por consulta), PAYLOAD y SOURCES 139 µs (20 `get`). Cada
+`get` cuesta ~6,5 µs con 4 páginas de caché: dos fallos de ~3,3 µs, de los
+que ~2,2 son el CRC de la página de 4 KB y 0,7 el `pread`. Una caché mayor
+no ayuda tal como está: `Cache::lookup` es lineal y `fill` desaloja con
+otro recorrido, así que con 1.024 páginas el `get` baja a 0,96 fallos pero
+sube a 8,8 µs.
 
 Lo que esto dice para la fase 5:
 

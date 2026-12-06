@@ -138,6 +138,50 @@ impl<'a> Code<'a> {
     fn words(&self) -> usize {
         self.bits.len()
     }
+
+    /// Los bits, como bytes: lo que guarda el índice en RAM para
+    /// [`Query::estimate_scan`].
+    pub fn bit_bytes(&self) -> &'a [u8] {
+        self.bits.as_flattened()
+    }
+
+    /// Lo que el escaneo necesita de este código y no depende de la
+    /// consulta. Calcularlo cuesta dos raíces y dos divisiones; se hace una
+    /// vez por código al cargarlo, no una por consulta.
+    pub fn factors(&self) -> Factors {
+        let ones = (0..self.words()).map(|w| self.word(w).count_ones()).sum();
+        if self.ipo.is_nan() || self.ipo <= 0.0 {
+            // Lo mismo que devuelven `scale` y `error_bound_eps` en ese caso:
+            // estimación 0 y cota infinita.
+            return Factors {
+                ones,
+                rnorm: self.rnorm,
+                scale: 0.0,
+                spread: f32::INFINITY,
+            };
+        }
+        let ipo = self.ipo.min(1.0);
+        let spread = fmath::sqrt((1.0 - ipo * ipo) / (ipo * ipo));
+        Factors {
+            ones,
+            rnorm: self.rnorm,
+            scale: self.rnorm / self.ipo,
+            spread: self.rnorm * spread,
+        }
+    }
+}
+
+/// Factores de un código precalculados para [`Query::estimate_scan`] y
+/// [`Query::error_bound_scan`]. Salen de [`Code::factors`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Factors {
+    /// Bits a 1 del código.
+    ones: u32,
+    rnorm: f32,
+    /// `rnorm / ipo`, o 0 con un `ipo` no válido.
+    scale: f32,
+    /// `rnorm · √((1 − ipo²) / ipo²)`, o ∞ con un `ipo` no válido.
+    spread: f32,
 }
 
 /// Consulta preparada para estimar contra códigos de una rotación dada.
@@ -163,6 +207,15 @@ pub struct Query {
     /// `‖q‖²`, para L2.
     norm_sq: f32,
     inv_sqrt_n: f32,
+    /// `‖q‖ / √(n − 1)`, la parte de la cota que solo depende de la
+    /// consulta; ∞ con n < 2.
+    bound_q: f32,
+    /// Tabla del escaneo: para el byte `p` del código y su valor `b`, la
+    /// suma de `u_i` de los bits a 1 de `b` (`lut[p][b]`, máximo 8 · 15).
+    /// Con ella, `Σ u_i` sobre los bits del código son `n / 8` lecturas en
+    /// vez de cinco popcount por palabra, que sin la instrucción POPCNT
+    /// (x86-64 base) son lentos.
+    lut: Vec<[u8; 256]>,
 }
 
 impl Query {
@@ -192,16 +245,32 @@ impl Query {
         let delta = (hi - lo) / levels;
         let inv = if delta > 0.0 { 1.0 / delta } else { 0.0 };
         let mut planes = alloc::vec![0u64; (n / 64) * QUERY_BITS];
+        let mut us = alloc::vec![0u8; n];
         let mut sum_u = 0u64;
         for (w, chunk) in rotated[..n].chunks(64).enumerate() {
             for (b, &v) in chunk.iter().enumerate() {
                 let u = fmath::round_i32((v - lo) * inv).clamp(0, levels as i32) as u64;
+                us[w * 64 + b] = u as u8;
                 sum_u += u;
                 for j in 0..QUERY_BITS {
                     planes[w * QUERY_BITS + j] |= ((u >> j) & 1) << b;
                 }
             }
         }
+        // Bit `k` del byte `p` es la coordenada `8p + k`: los bytes de una
+        // palabra u64 LE van del bit 0 al 63.
+        let lut = us
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|u8s| {
+                let mut row = [0u8; 256];
+                for b in 1..256usize {
+                    row[b] = row[b & (b - 1)] + u8s[b.trailing_zeros() as usize];
+                }
+                row
+            })
+            .collect();
         let sum_quant = (f64::from(lo) * n as f64 + f64::from(delta) * sum_u as f64) as f32;
         let inv_sqrt_n = if n > 0 { 1.0 / fmath::sqrt(n as f32) } else { 0.0 };
         Self {
@@ -214,7 +283,41 @@ impl Query {
             norm: fmath::sqrt_f64(norm_sq) as f32,
             norm_sq: norm_sq as f32,
             inv_sqrt_n,
+            bound_q: if n < 2 {
+                f32::INFINITY
+            } else {
+                (fmath::sqrt_f64(norm_sq) as f32) / fmath::sqrt((n - 1) as f32)
+            },
+            lut,
         }
+    }
+
+    /// [`estimate`](Self::estimate) para el escaneo: `bits` son los de
+    /// [`Code::bit_bytes`] y `f` sus [`Code::factors`]. Da el mismo valor
+    /// sin popcount ni divisiones: idéntico bit a bit salvo con un `ipo` no
+    /// válido, donde puede dar −0 en vez de 0.
+    pub fn estimate_scan(&self, bits: &[u8], f: &Factors) -> f32 {
+        let mut weighted = 0u32;
+        for (row, &b) in self.lut.iter().zip(bits) {
+            weighted += u32::from(row[usize::from(b)]);
+        }
+        let s = self.lo * f.ones as f32 + self.delta * weighted as f32;
+        f.scale * (2.0 * s - self.sum_quant) * self.inv_sqrt_n
+    }
+
+    /// [`estimate_l2`](Self::estimate_l2) para el escaneo.
+    pub fn estimate_l2_scan(&self, bits: &[u8], f: &Factors) -> f32 {
+        (f.rnorm * f.rnorm + self.norm_sq - 2.0 * self.estimate_scan(bits, f)).max(0.0)
+    }
+
+    /// [`error_bound_eps`](Self::error_bound_eps) para el escaneo, sin
+    /// raíces ni divisiones. Puede diferir en el último bit: el producto se
+    /// asocia de otra forma.
+    pub fn error_bound_scan(&self, f: &Factors, eps: f32) -> f32 {
+        if f.spread.is_infinite() || self.bound_q.is_infinite() {
+            return f32::INFINITY;
+        }
+        f.spread * self.bound_q * eps
     }
 
     /// `‖q‖²` de la consulta tal como se preparó.
@@ -326,6 +429,52 @@ mod tests {
             Code::parse(&bytes, 768).unwrap_err(),
             Error::CodeLength { expected: 104, found: 103 }
         );
+    }
+
+    /// El camino del escaneo (tabla y factores precalculados) da la misma
+    /// estimación que `estimate` y la misma cota salvo el último bit, en varias dimensiones y con residuos nulos y códigos de
+    /// `ipo` no válido.
+    #[test]
+    fn the_scan_path_matches_estimate_and_bound() {
+        for dim in [1usize, 63, 64, 100, 384, 768, 1024] {
+            let rot = Rotation::new(dim, 0x5CA7).unwrap();
+            let mut r = SplitMix64::new(dim as u64);
+            let mut codes: Vec<Vec<u8>> = (0..60)
+                .map(|_| encode(&rot, &gaussianish(dim, &mut r)).unwrap())
+                .collect();
+            codes.push(encode(&rot, &vec![0.0; dim]).unwrap());
+            for ipo in [0.0f32, -1.0, f32::NAN] {
+                let mut c = codes[0].clone();
+                let at = c.len() - 4;
+                c[at..].copy_from_slice(&ipo.to_le_bytes());
+                codes.push(c);
+            }
+            for _ in 0..5 {
+                let q = Query::new(&rot, &gaussianish(dim, &mut r)).unwrap();
+                for bytes in &codes {
+                    let c = Code::parse(bytes, dim).unwrap();
+                    let f = c.factors();
+                    // Por valor: con un `ipo` no válido uno da 0 y otro −0.
+                    // Fuera de los ceros, `==` entre f32 es igualdad de bits.
+                    assert_eq!(
+                        q.estimate_scan(c.bit_bytes(), &f),
+                        q.estimate(&c),
+                        "D={dim}"
+                    );
+                    assert_eq!(
+                        q.estimate_l2_scan(c.bit_bytes(), &f),
+                        q.estimate_l2(&c),
+                        "D={dim}"
+                    );
+                    let (a, b) = (q.error_bound_scan(&f, 3.0), q.error_bound_eps(&c, 3.0));
+                    if b.is_infinite() {
+                        assert!(a.is_infinite(), "D={dim}: {a} frente a {b}");
+                    } else {
+                        assert!((a - b).abs() <= b.abs() * 1e-6, "D={dim}: {a} frente a {b}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

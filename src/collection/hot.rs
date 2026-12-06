@@ -19,9 +19,9 @@
 //!
 //! # RAM
 //!
-//! Proporcional a lo recorrido: como mucho, todos los códigos (~110 B por
-//! vector a D = 768) más los ids (8 B) y los centroides en f32. Con 100.000
-//! vectores a D = 768, ~13 MB. Se libera al cerrar la base o con
+//! Proporcional a lo recorrido: como mucho, por vector, los bits del código
+//! (96 B a D = 768), su id (8 B) y sus factores (16 B), más los centroides
+//! en f32. Con 100.000 vectores a D = 768, ~12,6 MiB. Se libera al cerrar la base o con
 //! [`Collection::drop_hot`](super::Collection::drop_hot).
 
 use std::collections::HashMap;
@@ -30,15 +30,19 @@ use std::vec::Vec;
 
 use super::ivf::Centroids;
 use crate::TxnId;
+use crate::quant::rabitq::Factors;
 
 /// Tramo de CODES que recorre una búsqueda plana: todo el espacio.
 pub(crate) const FLAT: u32 = u32::MAX;
 
-/// Los códigos de un tramo, en el orden de sus claves: `codes` es la
-/// concatenación de los de cada id, todos de la misma longitud.
+/// Los códigos de un tramo, en el orden de sus claves, ya preparados para
+/// el escaneo: `bits` es la concatenación de los bits de cada id
+/// ([`Code::bit_bytes`](crate::quant::rabitq::Code::bit_bytes), todos de la
+/// misma longitud) y `factors` lo que no depende de la consulta.
 pub(crate) struct List {
     pub(crate) ids: Vec<u64>,
-    pub(crate) codes: Vec<u8>,
+    pub(crate) bits: Vec<u8>,
+    pub(crate) factors: Vec<Factors>,
 }
 
 #[derive(Default)]
@@ -113,7 +117,7 @@ impl Hot {
     /// Bytes de vectores guardados ahora mismo: códigos, ids y centroides.
     pub(crate) fn bytes(&self) -> usize {
         let st = self.lock();
-        let lists: usize = st.lists.values().map(|l| l.codes.len() + l.ids.len() * 8).sum();
+        let lists: usize = st.lists.values().map(|l| l.bits.len() + l.ids.len() * 8 + l.factors.len() * core::mem::size_of::<Factors>()).sum();
         lists + st.centroids.as_ref().map_or(0, |c| c.bytes())
     }
 
@@ -127,7 +131,7 @@ mod tests {
     use super::*;
 
     fn list(id: u64) -> List {
-        List { ids: vec![id], codes: Vec::new() }
+        List { ids: vec![id], bits: Vec::new(), factors: Vec::new() }
     }
 
     fn cached(h: &Hot, txn: TxnId, key: u32) -> Option<u64> {
