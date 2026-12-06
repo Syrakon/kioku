@@ -11,7 +11,7 @@
 //! ## Dos implementaciones, una salida
 //!
 //! Producen el MISMO CRC byte a byte —lo comprueba
-//! `slice_by_eight_matches_the_byte_at_a_time_oracle` contra el bucle byte
+//! `slice_by_n_matches_the_byte_at_a_time_oracle` contra el bucle byte
 //! a byte original, sobre muchas longitudes y muchos troceados—; lo único
 //! que cambia es cuánta tabla estática se paga por cuánta velocidad.
 //!
@@ -23,7 +23,21 @@
 //! |---|---:|---:|---:|---:|---:|
 //! | byte a byte | 1 KB | 2,38 | 9,72 | 421 | 1,0× |
 //! | slice-by-4 | 4 KB | 0,80 | 3,28 | 1 249 | 3,0× |
-//! | **slice-by-8** | **8 KB** | **0,53** | **2,17** | **1 888** | **4,5×** |
+//! | slice-by-8 | 8 KB | 0,53 | 2,17 | 1 888 | 4,5× |
+//!
+//! Slice-by-16 (16 KB) se añadió después, en la fase de búsqueda vectorial,
+//! medido sobre otra máquina (AMD Ryzen 7 3700X, `--release`, mejor de
+//! cinco tandas de 20 000 páginas):
+//!
+//! | Implementación | Tabla | ns/byte | µs/página de 4092 | µs/página de 8188 |
+//! |---|---:|---:|---:|---:|
+//! | slice-by-8 | 8 KB | 0,44 | 1,80 | 3,57 |
+//! | **slice-by-16** | **16 KB** | **0,34** | **1,40** | **2,79** |
+//!
+//! 1,29×, y no más: leer los doce bytes que no llevan el estado `c`
+//! directamente del slice, sin desplazar ni enmascarar, da lo mismo
+//! (0,339 ns/byte). De punta a punta, en la búsqueda IVF a D = 1024 (41
+//! páginas de 8 KB leídas por consulta), son ~20 µs por consulta, un 2 %.
 //!
 //! De punta a punta, sobre una base de 300 000 entradas con la forma de una
 //! serie temporal por nodo (páginas de 4096 B, árbol de profundidad 3):
@@ -41,9 +55,9 @@
 //!
 //! ## Por qué el reparto va atado a `std`, y no es una excusa para no elegir
 //!
-//! Los 8 KB de tablas NO son gratis en un microcontrolador: son 8 KB de
+//! Los 16 KB de tablas NO son gratis en un microcontrolador: son 16 KB de
 //! `.rodata` —flash, no RAM: el consumo de RAM no se mueve— que en una
-//! pieza de 64 KB son el 12 % del presupuesto entero. Pagarlos en todas
+//! pieza de 64 KB son la cuarta parte del presupuesto entero. Pagarlos en todas
 //! partes contradiría el criterio dominante del crate. Pero el reparto de
 //! coste y beneficio no es simétrico, y por eso la línea cae donde cae:
 //!
@@ -55,7 +69,7 @@
 //!   número de cargas por byte, pero solapables. Eso lo cobra un núcleo
 //!   fuera de orden con caché de datos —exactamente la máquina que tiene
 //!   `std`—; un Cortex-M en orden y sin caché no puede solapar nada y se
-//!   queda con una fracción de la mejora, pagando los 8 KB enteros.
+//!   queda con una fracción de la mejora, pagando las tablas enteras.
 //! - **Dónde está el volumen.** Sin `std` no hay `pager`, ni `tree`, ni
 //!   transacciones (ver `lib.rs`): la compilación `no_std` es la capa de
 //!   formato pura, donde quien integra parsea páginas sueltas a mano. Los
@@ -69,10 +83,10 @@
 //! microcontrolador que menos partido les saca. Repartir el coste rinde
 //! más que promediarlo.
 
-/// Tablas de 256 entradas: ocho con `std` (slice-by-8), una sin `std`
+/// Tablas de 256 entradas: dieciséis con `std` (slice-by-16), una sin `std`
 /// (byte a byte). Ver la nota del módulo para el porqué del reparto.
 #[cfg(feature = "std")]
-const N_TABLES: usize = 8;
+const N_TABLES: usize = 16;
 #[cfg(not(feature = "std"))]
 const N_TABLES: usize = 1;
 
@@ -94,10 +108,10 @@ const fn make_table() -> [u32; 256] {
 
 /// `TABLES[0]` es la tabla de siempre: el CRC de un byte suelto.
 /// `TABLES[n][i]` es el de ese mismo byte seguido de `n` ceros, que es lo
-/// que deja avanzar ocho bytes de una vez — cada byte del bloque aporta su
-/// contribución ya desplazada hasta el final del bloque, y las ocho se
+/// que deja avanzar dieciséis bytes de una vez — cada byte del bloque aporta su
+/// contribución ya desplazada hasta el final del bloque, y las dieciséis se
 /// combinan con XOR. Se deriva de la anterior con un paso del mismo bucle
-/// byte a byte, así que las ocho salen de una sola definición del
+/// byte a byte, así que las dieciséis salen de una sola definición del
 /// polinomio: `make_table`.
 const fn make_tables() -> [[u32; 256]; N_TABLES] {
     let mut t = [[0u32; 256]; N_TABLES];
@@ -127,36 +141,50 @@ impl Hasher {
         Self(0xFFFF_FFFF)
     }
 
-    /// Slice-by-8: consume ocho bytes por vuelta y termina el resto byte a
-    /// byte.
+    /// Slice-by-16: consume dieciséis bytes por vuelta y termina el resto
+    /// byte a byte.
     ///
     /// **El resto se maneja por llamada, no por mensaje, y tiene que ser
     /// así**: `update` recibe trozos de longitud arbitraria (una página
     /// llega en dos, `..8` y `12..`), y el estado de un CRC es solo `c`, así
     /// que cortar en cualquier sitio y seguir da el mismo resultado. Un
     /// trozo de 3 bytes se procesa entero byte a byte y el siguiente vuelve
-    /// a arrancar el bucle de ocho: los bloques de ocho NO tienen que estar
+    /// a arrancar el bucle de dieciséis: los bloques NO tienen que estar
     /// alineados con el principio del mensaje.
     ///
     /// `from_le_bytes` sobre bytes ya extraídos del slice, y no una lectura
     /// de `u64` del buffer, es lo que hace esto independiente del orden de
     /// bytes de la máquina: el índice de cada tabla sale de la POSICIÓN del
     /// byte en el flujo, que es la misma en little y en big endian.
+    ///
+    /// El byte en la posición `j` del bloque usa `TABLES[15 - j]`: su
+    /// contribución avanzada los `15 - j` bytes que le quedan por delante.
+    /// Solo los cuatro primeros llevan mezclado el estado `c`.
     #[cfg(feature = "std")]
     pub fn update(&mut self, data: &[u8]) {
         let mut c = self.0;
-        let mut blocks = data.chunks_exact(8);
+        let mut blocks = data.chunks_exact(16);
         for w in blocks.by_ref() {
-            let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
-            let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
-            c = TABLES[7][(lo & 0xff) as usize]
-                ^ TABLES[6][((lo >> 8) & 0xff) as usize]
-                ^ TABLES[5][((lo >> 16) & 0xff) as usize]
-                ^ TABLES[4][(lo >> 24) as usize]
-                ^ TABLES[3][(hi & 0xff) as usize]
-                ^ TABLES[2][((hi >> 8) & 0xff) as usize]
-                ^ TABLES[1][((hi >> 16) & 0xff) as usize]
-                ^ TABLES[0][(hi >> 24) as usize];
+            let a = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
+            let b = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+            let d = u32::from_le_bytes([w[8], w[9], w[10], w[11]]);
+            let e = u32::from_le_bytes([w[12], w[13], w[14], w[15]]);
+            c = TABLES[15][(a & 0xff) as usize]
+                ^ TABLES[14][((a >> 8) & 0xff) as usize]
+                ^ TABLES[13][((a >> 16) & 0xff) as usize]
+                ^ TABLES[12][(a >> 24) as usize]
+                ^ TABLES[11][(b & 0xff) as usize]
+                ^ TABLES[10][((b >> 8) & 0xff) as usize]
+                ^ TABLES[9][((b >> 16) & 0xff) as usize]
+                ^ TABLES[8][(b >> 24) as usize]
+                ^ TABLES[7][(d & 0xff) as usize]
+                ^ TABLES[6][((d >> 8) & 0xff) as usize]
+                ^ TABLES[5][((d >> 16) & 0xff) as usize]
+                ^ TABLES[4][(d >> 24) as usize]
+                ^ TABLES[3][(e & 0xff) as usize]
+                ^ TABLES[2][((e >> 8) & 0xff) as usize]
+                ^ TABLES[1][((e >> 16) & 0xff) as usize]
+                ^ TABLES[0][(e >> 24) as usize];
         }
         for &byte in blocks.remainder() {
             c = TABLES[0][((c ^ byte as u32) & 0xff) as usize] ^ (c >> 8);
@@ -165,7 +193,7 @@ impl Hasher {
     }
 
     /// Byte a byte contra una sola tabla de 1 KB. Ver la nota del módulo:
-    /// sin `std` no hay motor que amortice ocho tablas, y el núcleo que las
+    /// sin `std` no hay motor que amortice dieciséis tablas, y el núcleo que las
     /// pagaría no puede solapar sus cargas.
     #[cfg(not(feature = "std"))]
     pub fn update(&mut self, data: &[u8]) {
@@ -233,7 +261,7 @@ mod tests {
     /// El oráculo no vale de nada si la tabla de la que tira está mal, así
     /// que la tabla se contrasta a su vez contra el polinomio bit a bit,
     /// sin ninguna tabla de por medio. Cierra el círculo: polinomio →
-    /// `TABLES[0]` → oráculo → slice-by-8.
+    /// `TABLES[0]` → oráculo → slice-by-16.
     #[test]
     fn table_zero_matches_the_bitwise_polynomial() {
         for i in 0..256u32 {
@@ -246,7 +274,7 @@ mod tests {
     }
 
     /// Cada tabla derivada tiene que ser "el byte de la anterior, avanzado
-    /// un puesto más": si `TABLES[n]` se genera mal, slice-by-8 falla solo
+    /// un puesto más": si `TABLES[n]` se genera mal, slice-by-16 falla solo
     /// para algunos bytes de algunas posiciones, que es justo el error que
     /// los vectores conocidos no ven.
     #[cfg(feature = "std")]
@@ -266,12 +294,12 @@ mod tests {
     }
 
     /// El caso que los vectores conocidos no cubren: longitudes que no son
-    /// múltiplo de 8 y troceados que parten un bloque de ocho por la mitad.
+    /// múltiplo de 8 y troceados que parten un bloque de dieciséis por la mitad.
     /// `update` se llama con trozos arbitrarios en producción —el CRC de
     /// una página son dos llamadas, `..8` y `12..`— así que el resto no
     /// puede depender de dónde empiece el mensaje.
     #[test]
-    fn slice_by_eight_matches_the_byte_at_a_time_oracle() {
+    fn slice_by_n_matches_the_byte_at_a_time_oracle() {
         // Longitudes: todas de 0 a 129 (cubre 0, <8, exactamente 8, y todos
         // los restos posibles varias veces), más tamaños de página reales.
         let lens: Vec<usize> = (0..=129).chain([255, 256, 511, 512, 4084, 4092, 4096]).collect();
@@ -282,7 +310,7 @@ mod tests {
             assert_eq!(checksum(&data), expected, "una sola llamada, longitud {len}");
 
             // 1) Todos los cortes en dos posibles. Para len >= 8 esto parte
-            //    un bloque de ocho por la mitad en la mayoría de los casos.
+            //    un bloque de dieciséis por la mitad en la mayoría de los casos.
             for split in 0..=len {
                 let mut h = Hasher::new();
                 h.update(&data[..split]);
@@ -292,7 +320,7 @@ mod tests {
 
             // 2) Troceados en muchos trozos de tamaño irregular, incluidos
             //    trozos vacíos y trozos de 1..=9 bytes (nunca alineados con
-            //    el bloque de ocho).
+            //    el bloque de dieciséis).
             for pattern in [
                 &[1usize, 2, 3, 4, 5, 6, 7][..],
                 &[3, 5, 9, 1, 7][..],
