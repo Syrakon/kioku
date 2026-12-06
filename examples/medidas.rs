@@ -25,6 +25,20 @@
 //! máquina. `KIOKU_THREAD_MODES=compartida` (o `una`) mide solo uno de
 //! los dos, para perfilarlo aparte.
 //!
+//! El modo `muchas` (D = 384 por defecto) mide el patrón de griu: 1.000
+//! bases de 2.000 vectores (`KIOKU_BASES`, `KIOKU_BASE_N`), guardadas en
+//! `target/kioku-fixtures/muchas-D-N`, abiertas a la vez en un `Budget` y
+//! consultadas con acceso de Zipf (`KIOKU_ZIPF`, 1,0 por defecto). Mide
+//! primero sin límite y luego con límites en % de lo que entonces retienen
+//! (`KIOKU_BUDGET_PCT=100,50,25,10,5`), o con `KIOKU_BUDGET_MIB=43,216`
+//! solo esos límites, sin la fase sin límite, para que el `VmRSS` sea el
+//! de ese límite y no el pico que el asignador ya no devuelve.
+//!
+//! ```text
+//! cargo run --release --example medidas -- muchas [D...]
+//! KIOKU_BUDGET_MIB=64 cargo run --release --example medidas -- muchas
+//! ```
+//!
 //! Para cada dimensión mide:
 //!
 //! - **Disco**: bytes de fichero por vector, con y sin re-rank, sin texto.
@@ -53,7 +67,7 @@ use std::time::{Duration, Instant};
 use kioku::collection::ivf::default_nprobe;
 use kioku::collection::{required_page_size, DEFAULT_CACHE_PAGES};
 use kioku::storage::FileStorage;
-use kioku::{Chunk, Collection, CollectionOpts, Metric, Options, SearchOpts, SourceRef, Storage, Sync, TrainOpts};
+use kioku::{Budget, Chunk, Collection, CollectionOpts, Metric, Options, SearchOpts, SourceRef, Storage, Sync, TrainOpts};
 
 /// Vectores de la base grande. 100.000 es el tamaño del criterio de la
 /// fase 3 y el orden de magnitud de una base de proyecto de griu.
@@ -905,6 +919,287 @@ fn measure_dim(work: &Path, dim: usize, n: usize) -> R<()> {
     Ok(())
 }
 
+// --- Muchas bases bajo un presupuesto ------------------------------------
+
+/// Bases, vectores por base y consultas medidas del modo `muchas`: el
+/// patrón de griu, muchas bases pequeñas por proyecto y tema.
+const MANY_BASES: usize = 1000;
+const MANY_N: usize = 2000;
+const MANY_QUERIES: usize = 20_000;
+/// Exponente de Zipf del acceso: con 1,0 la base más consultada recibe
+/// ~13 % de las consultas entre 1.000 y la mitad se lleva ~75 %.
+const MANY_ZIPF: f64 = 1.0;
+/// Límites medidos, en % de lo que retienen las bases sin límite al acabar
+/// la misma secuencia de consultas.
+const MANY_PCTS: &[usize] = &[100, 50, 25, 10, 5];
+
+fn env_f64(name: &str) -> R<Option<f64>> {
+    match std::env::var(name) {
+        Ok(v) => v.parse().map(Some).map_err(|_| Fail::Msg(format!("{name} no es un número: {v}"))),
+        Err(_) => Ok(None),
+    }
+}
+
+fn env_list(name: &str) -> R<Option<Vec<usize>>> {
+    match std::env::var(name) {
+        Ok(v) => v
+            .split(',')
+            .map(|s| s.trim().parse().map_err(|_| Fail::Msg(format!("{name}: valor no válido: {s}"))))
+            .collect::<R<_>>()
+            .map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Construye las bases que falten en `dir`. Cada una deja al terminar una
+/// marca `.ok`, para que una corrida cortada no reutilice una a medias.
+/// Todas comparten racimos y proyección, cada una con su secuencia de
+/// puntos: las consultas de `queries_for` caen en la distribución de todas.
+fn many_fixture(dir: &Path, dim: usize, bases: usize, n: usize) -> R<()> {
+    std::fs::create_dir_all(dir)?;
+    let rerank = CollectionOpts::new("sintetico", dim as u32, Metric::Cosine).rerank;
+    let t = Instant::now();
+    let mut built = 0;
+    for b in 0..bases {
+        let path = dir.join(format!("{b:05}.kioku"));
+        let ok = path.with_extension("ok");
+        if ok.exists() {
+            continue;
+        }
+        let mut data = LowRank::other_stream(dim, 7, 0xBA5E_0000 + b as u64);
+        build(&path, dim, n, rerank, &mut data)?;
+        std::fs::write(&ok, "")?;
+        built += 1;
+        if built % 100 == 0 {
+            println!("  construidas {built} bases ({:.0} s)", t.elapsed().as_secs_f64());
+        }
+    }
+    if built > 0 {
+        println!("  {built} bases construidas en {:.0} s", t.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+/// Distribución de Zipf sobre `n` rangos, por su función de distribución.
+struct Zipf {
+    cdf: Vec<f64>,
+}
+
+impl Zipf {
+    fn new(n: usize, s: f64) -> Self {
+        let mut acc = 0.0;
+        let mut cdf: Vec<f64> = (1..=n)
+            .map(|r| {
+                acc += 1.0 / (r as f64).powf(s);
+                acc
+            })
+            .collect();
+        for c in &mut cdf {
+            *c /= acc;
+        }
+        Self { cdf }
+    }
+
+    fn sample(&self, g: &mut Gen) -> usize {
+        let u = g.uniform();
+        self.cdf.partition_point(|&c| c < u).min(self.cdf.len() - 1)
+    }
+}
+
+/// Secuencia de `len` bases a consultar: Zipf sobre los rangos, con los
+/// rangos repartidos al azar entre las bases para que las más consultadas
+/// no sean las primeras del directorio.
+fn many_order(bases: usize, s: f64, len: usize) -> Vec<usize> {
+    let mut g = Gen(0x21FF);
+    let mut perm: Vec<usize> = (0..bases).collect();
+    for i in (1..bases).rev() {
+        let j = (g.uniform() * (i + 1) as f64) as usize % (i + 1);
+        perm.swap(i, j);
+    }
+    let zipf = Zipf::new(bases, s);
+    (0..len).map(|_| perm[zipf.sample(&mut g)]).collect()
+}
+
+struct ManyRun {
+    qps: f64,
+    p50: Duration,
+    p99: Duration,
+    /// Fracción de consultas que encontraron la base vacía (desalojada o
+    /// aún sin consultar).
+    cold: f64,
+    /// p99 de las consultas a bases vacías.
+    cold_p99: Option<Duration>,
+    reads: f64,
+    kib: f64,
+    used_max: usize,
+    rss: Option<u64>,
+}
+
+/// Una fase: une todas las bases a `budget` vacías, calienta con la
+/// primera cuarta parte de `order` y mide el resto.
+fn many_phase(bases: Vec<Collection>, counters: &[Arc<Counting>], budget: &Budget, queries: &[Vec<f32>], order: &[usize]) -> R<(Vec<Collection>, ManyRun)> {
+    let bases: Vec<Collection> = bases.into_iter().map(|c| c.with_budget(budget)).collect();
+    for c in &bases {
+        c.drop_caches();
+    }
+    let opts = SearchOpts { k: K, min_score: None, nprobe: None };
+    let warm = order.len() / 4;
+    for (i, &b) in order[..warm].iter().enumerate() {
+        bases[b].search(&queries[i % queries.len()], &opts)?;
+    }
+    let snap = |cs: &[Arc<Counting>]| cs.iter().fold((0, 0), |(r, b), c| {
+        let (r1, b1) = c.snapshot();
+        (r + r1, b + b1)
+    });
+    let (r0, b0) = snap(counters);
+    let measured = &order[warm..];
+    let mut times = Vec::with_capacity(measured.len());
+    let mut cold_times = Vec::new();
+    let mut used_max = budget.used();
+    let mut busy = Duration::ZERO;
+    for (i, &b) in measured.iter().enumerate() {
+        let cold = bases[b].ram_bytes() == 0;
+        let t = Instant::now();
+        bases[b].search(&queries[(warm + i) % queries.len()], &opts)?;
+        let d = t.elapsed();
+        busy += d;
+        times.push(d);
+        if cold {
+            cold_times.push(d);
+        }
+        if i % 64 == 0 {
+            used_max = used_max.max(budget.used());
+        }
+    }
+    used_max = used_max.max(budget.used());
+    let (r1, b1) = snap(counters);
+    let n = measured.len() as f64;
+    times.sort();
+    cold_times.sort();
+    let pct = |t: &[Duration], p: f64| t[((t.len() as f64 * p) as usize).min(t.len() - 1)];
+    let run = ManyRun {
+        qps: n / busy.as_secs_f64(),
+        p50: pct(&times, 0.50),
+        p99: pct(&times, 0.99),
+        cold: cold_times.len() as f64 / n,
+        cold_p99: (!cold_times.is_empty()).then(|| pct(&cold_times, 0.99)),
+        reads: (r1 - r0) as f64 / n,
+        kib: (b1 - b0) as f64 / n / 1024.0,
+        used_max,
+        rss: rss_bytes(),
+    };
+    Ok((bases, run))
+}
+
+fn mib(b: f64) -> f64 {
+    b / (1024.0 * 1024.0)
+}
+
+fn us(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e6
+}
+
+/// Modo `muchas`: `KIOKU_BASES` bases de `KIOKU_BASE_N` vectores abiertas
+/// a la vez en un [`Budget`], consultadas con acceso de Zipf
+/// (`KIOKU_ZIPF`) bajo cada límite de `KIOKU_BUDGET_PCT`, o de
+/// `KIOKU_BUDGET_MIB` en MiB sin la fase sin límite.
+fn measure_many(dim: usize) -> R<()> {
+    let bases_n = env_usize("KIOKU_BASES")?.unwrap_or(MANY_BASES);
+    let n = env_usize("KIOKU_BASE_N")?.unwrap_or(MANY_N);
+    let total = env_usize("KIOKU_MANY_QUERIES")?.unwrap_or(MANY_QUERIES);
+    let s = env_f64("KIOKU_ZIPF")?.unwrap_or(MANY_ZIPF);
+    let pcts = env_list("KIOKU_BUDGET_PCT")?.unwrap_or_else(|| MANY_PCTS.to_vec());
+    if bases_n == 0 || n == 0 || total < 4 {
+        return Err(Fail::Msg("KIOKU_BASES, KIOKU_BASE_N y KIOKU_MANY_QUERIES (≥ 4) deben ser positivos".into()));
+    }
+    println!("\n=== muchas bases: D = {dim}, {bases_n} bases × {n} vectores, Zipf s = {s}, {total} consultas (¼ de calentamiento) ===");
+    let dir = fixtures_dir().join(format!("muchas-{dim}-{n}"));
+    many_fixture(&dir, dim, bases_n, n)?;
+
+    let rss0 = rss_bytes();
+    let t = Instant::now();
+    let mut counters = Vec::with_capacity(bases_n);
+    let mut bases = Vec::with_capacity(bases_n);
+    for b in 0..bases_n {
+        let counter = Arc::new(Counting::new(FileStorage::open(&dir.join(format!("{b:05}.kioku")))?));
+        bases.push(Collection::open_with(Box::new(counter.clone()), engine(dim))?);
+        counters.push(counter);
+    }
+    let open = t.elapsed();
+    let rss_open = rss_bytes();
+    let fixed = match (rss0, rss_open) {
+        (Some(a), Some(b)) => format!(", {:.1} KiB de VmRSS por base", (b.saturating_sub(a)) as f64 / bases_n as f64 / 1024.0),
+        _ => String::new(),
+    };
+    println!("  apertura: {:.0} µs por base{fixed}", us(open) / bases_n as f64);
+
+    let unlimited = Budget::new(usize::MAX);
+    let queries = queries_for(dim);
+
+    let order = many_order(bases_n, s, total);
+    let distinct = {
+        let mut seen = vec![false; bases_n];
+        order[total / 4..].iter().for_each(|&b| seen[b] = true);
+        seen.iter().filter(|&&x| x).count()
+    };
+    println!("  bases distintas en la parte medida: {distinct}");
+    println!(
+        "\n  {:>10} {:>9} {:>8} {:>8} {:>7} {:>11} {:>9} {:>9} {:>13} {:>10}",
+        "límite", "cons/s", "p50 µs", "p99 µs", "frías", "p99 fría µs", "lect/c", "KiB/c", "retenido máx", "VmRSS"
+    );
+    let mut bases = bases;
+    let row = |label: String, r: &ManyRun| {
+        println!(
+            "  {:>10} {:>9.0} {:>8.0} {:>8.0} {:>6.1}% {:>11} {:>9.2} {:>9.1} {:>9.1} MiB {:>6} MiB",
+            label,
+            r.qps,
+            us(r.p50),
+            us(r.p99),
+            r.cold * 100.0,
+            r.cold_p99.map_or_else(|| "-".to_string(), |d| format!("{:.0}", us(d))),
+            r.reads,
+            r.kib,
+            mib(r.used_max as f64),
+            r.rss.map_or_else(|| "?".to_string(), |b| format!("{:.0}", mib(b as f64)))
+        );
+    };
+    // Con límites absolutos no hay fase sin límite: en el mismo proceso el
+    // asignador no devuelve lo que esa fase reservó y el VmRSS de las
+    // siguientes no diría nada.
+    if let Some(limits) = env_list("KIOKU_BUDGET_MIB")? {
+        for m in limits {
+            let budget = Budget::new(m << 20);
+            let (b, r) = many_phase(bases, &counters, &budget, &queries, &order)?;
+            bases = b;
+            row(format!("{m} MiB"), &r);
+        }
+        return Ok(());
+    }
+    // Sin límite, y la RAM que retienen entonces todas las bases en
+    // régimen es la referencia de los límites: una sola búsqueda por base
+    // se queda corta, porque el re-rank sigue trayendo páginas.
+    let (b, r) = many_phase(bases, &counters, &unlimited, &queries, &order)?;
+    bases = b;
+    row("sin límite".into(), &r);
+    let all = unlimited.used();
+    let hot: usize = bases.iter().map(Collection::hot_bytes).sum();
+    println!(
+        "  {:>10} {:.0} KiB por base: {:.0} % índice en RAM, {:.0} % caché de páginas",
+        "",
+        all as f64 / bases_n as f64 / 1024.0,
+        hot as f64 * 100.0 / all.max(1) as f64,
+        (all - hot.min(all)) as f64 * 100.0 / all.max(1) as f64
+    );
+    for &p in &pcts {
+        let budget = Budget::new(all / 100 * p);
+        let (b, r) = many_phase(bases, &counters, &budget, &queries, &order)?;
+        bases = b;
+        row(format!("{p} %"), &r);
+    }
+    drop(bases);
+    Ok(())
+}
+
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -921,6 +1216,12 @@ fn run() -> R<()> {
         let dir = args.get(2).ok_or_else(|| Fail::Msg("falta el directorio".into()))?;
         let dim = args.get(3).and_then(|d| d.parse().ok()).ok_or_else(|| Fail::Msg("falta D".into()))?;
         return ram_child(Path::new(dir), dim);
+    }
+
+    if args.get(1).map(String::as_str) == Some("muchas") {
+        let dims: Vec<usize> = args[2..].iter().map(|a| a.parse().map_err(|_| Fail::Msg(format!("D no válida: {a}")))).collect::<R<_>>()?;
+        let dims = if dims.is_empty() { vec![384] } else { dims };
+        return dims.iter().try_for_each(|&dim| measure_many(dim));
     }
 
     let n = env_usize("KIOKU_N")?.unwrap_or(DEFAULT_N);
