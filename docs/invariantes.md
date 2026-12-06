@@ -678,6 +678,14 @@ recordar páginas que ya no están en la caché, un mapa sin tope en un motor qu
 promete RAM constante. Su precio es que un lector que falla mientras el
 escritor vuelca su commit devuelve la página sin cachearla.
 
+**Con la caché partida en shards** (`pager::Shards`) hay un `epoch` y un
+cerrojo por shard, y todo lo anterior vale shard a shard. Una página cae
+siempre en el mismo shard, así que su entrada única y su relleno solo
+dependen de ese shard: `write` sube el `epoch` del shard de su página, que es
+el que compara el relleno de esa página; `truncate` sube el de todos, en las
+dos pasadas. Un shard envenenado por un pánico se vacía antes de volver a
+usarse, porque su lista y su mapa pueden haber quedado a medias.
+
 **Por qué `truncate` necesita las dos pasadas.** Con solo la de antes queda un
 hueco: un hilo que falle entre la limpieza de la caché y el recorte del medio
 anota el `epoch` ya subido, lee la página todavía entera y su relleno entra —
@@ -1087,7 +1095,7 @@ acabar su sentencia.
 | `Db::indexes` | Temporales (`indexes_for`, `scan_index`); `define_index` lo toma después de su propio commit, con la transacción ya consumida | Nada | Hoja |
 | `Db::last_sync` | `maybe_sync` (`Sync::Interval`), bajo `write_lock` | `Storage::sync` a través de `sync_upto` (`durable` es un atómico, no un candado) | Lo de debajo es el medio, que no conoce `Db` |
 | `Pager::pending` | `read` (sostiene durante el `parse` de una página aparcada), `with_pending_mut` (durante un cierre puro), resto temporales | Nada | Hoja |
-| `Pager::cache` | Temporales; `read` lo **suelta** durante el I/O (§16) | Nada | Hoja |
+| `Pager::cache` (un cerrojo por shard) | Temporales; `read` lo **suelta** durante el I/O (§16); `truncate`, `clear` y los recuentos los toman de uno en uno | Nada: nunca dos shards a la vez | Hoja |
 | `Pager::geometry` | Temporales (`geometry()` devuelve una copia) | Nada | Hoja |
 | Candados del medio (`MemStorage::data`, `FaultStorage::fault`, el registro `OPEN_FILES` de `FileStorage`) | Dentro de cada llamada a `Storage` | Nada | Hojas: no conocen el motor |
 

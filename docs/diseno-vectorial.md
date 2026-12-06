@@ -600,6 +600,37 @@ ese valor por defecto:
 
 D = 1024 sigue por debajo del objetivo de 1.000 consultas/s.
 
+**Varios hilos.** `KIOKU_THREADS=1,2,4,8,16` en el modo `search` de
+`examples/medidas.rs` mide el escalado de dos maneras: todos los hilos sobre
+una misma `Collection` («compartida») y cada uno sobre su propia base, una
+copia del mismo fichero («una por hilo»), que es el caso de griu. Con una
+sola `Mutex<Cache>` por base, a 8 hilos la compartida se atascaba a D = 384:
+5.961 consultas/s, menos que con 4 hilos. Perfilada, ~15 % del tiempo de
+los hilos era esperar ese cerrojo, que toma toda lectura de página, también
+un acierto (mueve la página en la LRU).
+
+La caché va ahora partida en shards por número de página (`pager::Shards`):
+hasta 16, de al menos 64 páginas, cada uno con su cerrojo, su LRU y su parte
+del presupuesto. Las dos invariantes de la caché valen por shard (ver
+`docs/invariantes.md` §16), y una caché de menos de 128 páginas se queda en
+un shard, con la LRU exacta. De paso, una lectura ya no toma el `Mutex` de
+las páginas aparcadas si no hay ninguna (`Pager::staged`), ni el `RwLock`
+de la geometría (el tamaño de página se copia al abrir), y el contador de
+lecturas va por shard. Ryzen 7 3700X (8 núcleos, 16 hilos), 100.000
+vectores, nprobe 40, caché de 1.024 páginas, consultas/s totales con 8 hilos:
+
+| D | compartida, antes → shards | una por hilo | 1 hilo |
+|---|---|---|---|
+| 384 | 5.961 → 10.748 | 11.122 | 1.826 |
+| 768 | 6.707 → 8.824 | 8.735 | 1.397 |
+| 1024 | 5.336 → 6.896 | 6.299 | 1.032 |
+
+Hasta 4 hilos el escalado es casi lineal (3,4–3,7×), y con 8 queda en
+5,9–7,6×, igual en los dos modos: el límite ya es la máquina, no la base.
+Con 16 (SMT) la compartida aún gana algo y la latencia se dobla. Con un
+solo hilo no cambia nada fuera del ruido. Las cifras a varios hilos varían
+±10 % entre corridas.
+
 Lo que esto dice para la fase 5:
 
 - Con 20.000 vectores el IVF ya es 4–5 veces más rápido que la plana, con
@@ -614,8 +645,8 @@ a los segundos que tarda en generar. El caso exigente es la ingesta, si
 cada inserción busca duplicados. Por eso el objetivo es 1.000 consultas/s
 por hilo, no cifras de servidor. Se descartó perseguir ~500.000 QPS: a
 100.000 vectores no lo da ningún índice en una máquina de 8 núcleos, y
-exigiría un grafo en RAM, contrario a §1 y a §5.2. Las lecturas sin candado
-dejan escalar con los núcleos. Si hiciera falta más, la vía es una
+exigiría un grafo en RAM, contrario a §1 y a §5.2. Las búsquedas escalan con
+los núcleos, también sobre una misma base (ver «Varios hilos», arriba). Si hiciera falta más, la vía es una
 búsqueda por lotes, no cambiar el índice.
 
 **Pregunta de la fase 4, resuelta con el esquema 2**: la lista salió de VECS

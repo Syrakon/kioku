@@ -2,10 +2,10 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use crate::crypto::Encryption;
 use crate::header::Geometry;
@@ -72,10 +72,16 @@ pub struct Pager {
     /// no una referencia) y el coste de esa copia es irrelevante frente a
     /// una lectura de página.
     geometry: RwLock<Geometry>,
-    /// En `Arc` para que [`PageCache`] la alcance desde fuera del `Db`: el
-    /// presupuesto de RAM entre bases (`collection::budget`) vacía la caché
-    /// de una base ociosa sin pasar por ella.
-    cache: Arc<Mutex<Cache>>,
+    /// `geometry().page_size`, que no cambia nunca (ver `set_geometry`),
+    /// copiado aquí para que una lectura no tome el `RwLock` de la
+    /// geometría: con varios hilos leyendo a la vez, hasta un cerrojo de
+    /// lectura hace rebotar su línea de caché entre núcleos.
+    page_size: u32,
+    /// La caché, partida en [`Shards`]. En `Arc` para que [`PageCache`] la
+    /// alcance desde fuera del `Db`: el presupuesto de RAM entre bases
+    /// (`collection::budget`) vacía la caché de una base ociosa sin pasar
+    /// por ella.
+    cache: Arc<Shards>,
     /// Páginas escritas por la transacción en curso y todavía NO en el medio.
     ///
     /// Vive aquí y no en `WriteTxn` porque aquí es donde pasa toda lectura:
@@ -90,6 +96,18 @@ pub struct Pager {
     /// referencia una página pendiente. Un lector con un snapshot antiguo no
     /// tiene forma de nombrarlas.
     pending: Mutex<alloc::collections::BTreeMap<PageNo, Arc<[u8]>>>,
+    /// Si `pending` puede tener algo. Lo pone `stage` y lo quitan
+    /// `take_pending` y `drop_pending`, siempre con el cerrojo de `pending`
+    /// tomado. `read` lo mira antes de tomar ese cerrojo: sin transacción
+    /// de escritura en curso, que es lo normal en una búsqueda, la lectura
+    /// no toca el `Mutex` de `pending`, que era uno más compartido por
+    /// todos los hilos.
+    ///
+    /// Un `false` leído aquí solo puede saltarse páginas que este hilo no
+    /// necesita: las aparcadas solo las nombra la transacción que las
+    /// aparcó (ver el comentario de `pending`), y esa transacción las
+    /// aparcó antes, en su mismo hilo, así que ve su propio `true`.
+    staged: AtomicBool,
     /// Número de llamadas a `read` desde la creación del `Pager`. Cuenta
     /// TODA llamada, acierto de caché o no: lo que la tarea 15 necesita
     /// medir es cuántas veces el código del árbol PIDE una página durante
@@ -98,7 +116,10 @@ pub struct Pager {
     /// tuvieron que llegar de verdad al medio de almacenamiento — eso ya lo
     /// mide `MemStorage::read_count`, a una capa de distancia, y con otro
     /// propósito (el coste de `Db::open` en `tx.rs`).
-    reads: AtomicU64,
+    ///
+    /// Repartido por shards (`Shard::reads`) y sumado en `pages_read`: un
+    /// contador único era otra línea de caché que todos los hilos escribían
+    /// en cada lectura.
     /// Cifrado por página activo, si la base se abrió con una clave de datos
     /// ya desenvuelta (tarea 17). Existe siempre — no solo bajo la feature
     /// `encryption` — porque `Encryption` en sí es un tipo simple sin
@@ -155,10 +176,11 @@ impl Pager {
     pub fn new(storage: Box<dyn Storage>, geometry: Geometry, cache_pages: usize) -> Self {
         Self {
             storage,
+            page_size: geometry.page_size,
             geometry: RwLock::new(geometry),
             pending: Mutex::new(Default::default()),
-            cache: Arc::new(Mutex::new(Cache::new(cache_pages))),
-            reads: AtomicU64::new(0),
+            staged: AtomicBool::new(false),
+            cache: Arc::new(Shards::new(cache_pages)),
             encryption: None,
         }
     }
@@ -202,8 +224,8 @@ impl Pager {
     /// no puede depender de un dato que el fichero no contiene.
     pub fn logical_page_size(&self) -> u32 {
         match &self.encryption {
-            Some(_) => self.geometry().page_size - crate::crypto::CIPHER_PREFIX as u32,
-            None => self.geometry().page_size,
+            Some(_) => self.page_size - crate::crypto::CIPHER_PREFIX as u32,
+            None => self.page_size,
         }
     }
 
@@ -230,7 +252,7 @@ impl Pager {
     }
 
     fn offset(&self, page_no: PageNo) -> u64 {
-        page_no as u64 * self.geometry().page_size as u64
+        page_no as u64 * self.page_size as u64
     }
 
     /// `read` libera el cerrojo de la caché entre comprobar el fallo y
@@ -313,26 +335,24 @@ impl Pager {
     /// que hay que evitar no es "validar demasiado pronto", es "no
     /// invalidar", y de eso no se ha tocado nada.
     pub fn read(&self, page_no: PageNo) -> Result<ValidPage> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        let shard = self.cache.of(page_no);
+        shard.reads.fetch_add(1, Ordering::Relaxed);
         // Lo pendiente manda sobre el medio y sobre la caché: es la versión
         // más reciente de esa página y todavía no ha salido de la RAM.
-        if let Some(bytes) = self.pending.lock().unwrap().get(&page_no) {
+        if self.staged.load(Ordering::Acquire)
+            && let Some(bytes) = self.pending.lock().unwrap().get(&page_no)
+        {
             return ValidPage::parse(Arc::clone(bytes), page_no);
         }
-        // El fallo anota el `epoch` de la caché: el relleno de más abajo
-        // solo entra si ninguna escritura lo ha movido mientras este hilo
-        // leía del medio sin el cerrojo tomado. Ver `Cache::fill`.
-        let seen = match self.cache.lock().unwrap().lookup(page_no) {
+        // El fallo anota el `epoch` del shard: el relleno de más abajo solo
+        // entra si ninguna escritura lo ha movido mientras este hilo leía
+        // del medio sin el cerrojo tomado. Ver `Cache::fill`.
+        let seen = match shard.lock().lookup(page_no) {
             Ok(page) => return Ok(page),
             Err(epoch) => epoch,
         };
 
-        // Una sola lectura de la geometría para toda la llamada, en vez de
-        // volver a tomar el cerrojo por cada campo que hace falta: barato de
-        // sobra (una copia de 48 bytes), pero no hay motivo para pagarlo dos
-        // veces.
-        let page_size = self.geometry().page_size;
-        let mut buf = vec![0u8; page_size as usize];
+        let mut buf = vec![0u8; self.page_size as usize];
         self.storage.read_at(self.offset(page_no), &mut buf)?;
 
         // Descifrar, si procede, ANTES de cachear: la caché guarda texto
@@ -355,7 +375,7 @@ impl Pager {
         // en la caché — así que no ocupa sitio ni se le vuelve a preguntar.
         let page = ValidPage::parse(bytes, page_no)?;
 
-        self.cache.lock().unwrap().fill(page_no, seen, page.clone());
+        shard.lock().fill(page_no, seen, page.clone());
         Ok(page)
     }
 
@@ -371,8 +391,7 @@ impl Pager {
     /// invariante es justo la contraria.
     #[cfg(test)]
     pub fn read_bytes(&self, page_no: PageNo) -> Result<Arc<[u8]>> {
-        let page_size = self.geometry().page_size;
-        let mut buf = vec![0u8; page_size as usize];
+        let mut buf = vec![0u8; self.page_size as usize];
         self.storage.read_at(self.offset(page_no), &mut buf)?;
         Ok(match &self.encryption {
             None => Arc::from(buf.into_boxed_slice()),
@@ -415,7 +434,7 @@ impl Pager {
     /// lectores —, no `Pager`, que no la comprueba. De ella depende que
     /// `read` (ver su documentación) nunca publique una entrada obsoleta.
     pub fn write(&self, page_no: PageNo, bytes: &[u8]) -> Result<()> {
-        debug_assert_eq!(bytes.len(), self.geometry().page_size as usize);
+        debug_assert_eq!(bytes.len(), self.page_size as usize);
         self.storage.write_at(self.offset(page_no), bytes)?;
         // Invalidar en vez de actualizar: una página reescrita puede además
         // haber cambiado de dueño tras pasar por la lista de libres, y servir
@@ -426,7 +445,7 @@ impl Pager {
         // quien falló antes anotó un `epoch` que esta línea deja viejo, así
         // que su relleno —con los bytes que fueran— no entra. Ver
         // `Cache::fill` para el entrelazado entero.
-        self.cache.lock().unwrap().invalidate(page_no);
+        self.cache.of(page_no).lock().invalidate(page_no);
         Ok(())
     }
 
@@ -457,7 +476,9 @@ impl Pager {
     /// Aparca una página escrita por la transacción en curso. Sale al medio
     /// en `take_pending`, al cerrar el commit — ver el campo `pending`.
     pub fn stage(&self, page_no: PageNo, bytes: &[u8]) {
-        self.pending.lock().unwrap().insert(page_no, Arc::from(bytes));
+        let mut pending = self.pending.lock().unwrap();
+        pending.insert(page_no, Arc::from(bytes));
+        self.staged.store(true, Ordering::Release);
     }
 
     /// Muta EN EL SITIO una página que esta transacción ya tiene aparcada,
@@ -494,13 +515,17 @@ impl Pager {
     /// fichero—. El sellado no puede hacerse aquí: la clave de nonce vive en
     /// el estado del escritor, así que quien vacía es `WriteTxn::flush_dirty`.
     pub fn take_pending(&self) -> alloc::vec::Vec<(PageNo, Arc<[u8]>)> {
-        core::mem::take(&mut *self.pending.lock().unwrap()).into_iter().collect()
+        let mut pending = self.pending.lock().unwrap();
+        self.staged.store(false, Ordering::Release);
+        core::mem::take(&mut *pending).into_iter().collect()
     }
 
     /// Descarta lo aparcado sin escribirlo: una transacción abandonada no deja
     /// rastro, que es lo que el contrato de `WriteTxn` promete.
     pub fn drop_pending(&self) {
-        self.pending.lock().unwrap().clear();
+        let mut pending = self.pending.lock().unwrap();
+        self.staged.store(false, Ordering::Release);
+        pending.clear();
     }
 
     pub fn write_encrypted(
@@ -524,7 +549,7 @@ impl Pager {
         page_no: PageNo,
         plain: &[u8],
     ) -> Result<()> {
-        let mut raw = vec![0u8; self.geometry().page_size as usize];
+        let mut raw = vec![0u8; self.page_size as usize];
         crate::crypto::seal(enc, stream, page_no, plain, &mut raw)?;
         self.write(page_no, &raw)
     }
@@ -581,8 +606,8 @@ impl Pager {
     /// entradas— sino un corte por encima del cual no queda nada. Esto
     /// cuesta O(entradas en caché), no O(páginas recortadas).
     pub fn truncate(&self, pages: PageNo) -> Result<()> {
-        let len = pages as u64 * self.geometry().page_size as u64;
-        self.cache.lock().unwrap().truncate(pages);
+        let len = pages as u64 * self.page_size as u64;
+        self.cache.truncate(pages);
         self.cut_storage(pages, len)
     }
 
@@ -592,7 +617,7 @@ impl Pager {
     /// mitades, que es el hueco que esta pasada existe para cerrar.
     fn cut_storage(&self, pages: PageNo, len: u64) -> Result<()> {
         let cut = self.storage.truncate(len);
-        self.cache.lock().unwrap().truncate(pages);
+        self.cache.truncate(pages);
         cut
     }
 
@@ -612,7 +637,7 @@ impl Pager {
     /// decir de un fichero que no cabe en el espacio de numeración.
     pub fn file_pages(&self) -> Result<u32> {
         let len = self.storage.len()?;
-        Ok((len / self.geometry().page_size as u64).min(u32::MAX as u64) as u32)
+        Ok((len / self.page_size as u64).min(u32::MAX as u64) as u32)
     }
 
     /// Acceso directo al medio, sin pasar por la caché ni la geometría
@@ -636,6 +661,7 @@ impl Pager {
     /// (ver `WriteTxn::page_size`) — así que la caché, que no depende de él
     /// más que a través de esta misma geometría, sigue siendo válida.
     pub fn set_geometry(&self, geometry: Geometry) {
+        debug_assert_eq!(geometry.page_size, self.page_size, "el tamaño de página no cambia nunca");
         *self.geometry.write().unwrap() = geometry;
     }
 
@@ -648,12 +674,12 @@ impl Pager {
 
     /// Handle de la caché de páginas, para medirla y vaciarla desde fuera.
     pub(crate) fn page_cache(&self) -> PageCache {
-        PageCache { cache: Arc::clone(&self.cache), page_size: self.geometry().page_size as usize }
+        PageCache { cache: Arc::clone(&self.cache), page_size: self.page_size as usize }
     }
 
     #[cfg(test)]
     pub fn cached_pages(&self) -> usize {
-        self.cache.lock().unwrap().map.len()
+        self.cache.shards.iter().map(|s| s.lock().map.len()).sum()
     }
 
     /// Cuenta de páginas leídas expuesta a `Db::pages_read` (`tx.rs`), para
@@ -667,7 +693,7 @@ impl Pager {
     /// que `cargo test` esté ejecutando la prueba — la propia
     /// `pages_in_use` de `tx.rs` tiene la misma nota, con el mismo motivo.
     pub fn pages_read(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
+        self.cache.shards.iter().map(|s| s.reads.load(Ordering::Relaxed)).sum()
     }
 
     /// Solo para pruebas: si no se pudiera espiar qué páginas concretas
@@ -675,7 +701,7 @@ impl Pager {
     /// de uno que simplemente tira una entrada cualquiera.
     #[cfg(test)]
     pub fn is_cached(&self, page_no: PageNo) -> bool {
-        self.cache.lock().unwrap().map.contains_key(&page_no)
+        self.cache.of(page_no).lock().map.contains_key(&page_no)
     }
 }
 
@@ -684,7 +710,7 @@ impl Pager {
 /// (`collection::budget`) para vaciar la caché de una base que nadie está
 /// usando.
 pub(crate) struct PageCache {
-    cache: Arc<Mutex<Cache>>,
+    cache: Arc<Shards>,
     /// Fijo al crear la base: la geometría puede cambiar (meta B), el
     /// tamaño de página no.
     page_size: usize,
@@ -696,12 +722,120 @@ impl PageCache {
     /// relleno la pise (ver `Cache::release`). No cuenta el mapa ni la
     /// lista de huecos, reservados al abrir y fijos.
     pub(crate) fn bytes(&self) -> usize {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).slots.len() * self.page_size
+        self.cache.shards.iter().map(|s| s.lock().slots.len()).sum::<usize>() * self.page_size
     }
 
-    /// Suelta todas las páginas. Ver `Cache::clear`.
+    /// Suelta todas las páginas, shard a shard. Ver `Cache::clear`.
     pub(crate) fn clear(&self) {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        for s in self.cache.shards.iter() {
+            s.lock().clear();
+        }
+    }
+}
+
+/// Shards como máximo. Con el `DEFAULT_CACHE_PAGES` de las colecciones
+/// (1.024) salen 16 de 64 páginas: más que núcleos en una máquina de
+/// escritorio, para que dos hilos rara vez pidan el mismo cerrojo.
+const MAX_SHARDS: usize = 16;
+/// Páginas por shard como mínimo. Por debajo, la LRU de cada shard es tan
+/// corta que deja de parecerse a la global: una caché pequeña (las 4
+/// páginas de `Options::default()`) se queda en un solo shard, con la LRU
+/// exacta de siempre.
+const MIN_SHARD_PAGES: usize = 64;
+
+/// La caché de páginas partida en trozos independientes, cada uno con su
+/// cerrojo, su LRU y su parte del presupuesto. Una página cae siempre en el
+/// mismo shard, elegido por su número.
+///
+/// Con un solo `Mutex<Cache>`, cada lectura de página —también un acierto,
+/// que mueve la página en la lista LRU— tomaba el mismo cerrojo, y con
+/// varios hilos buscando en una misma base ese cerrojo era el cuello: a
+/// D = 384 con 8 hilos, ~15 % del tiempo de los hilos se iba en esperarlo,
+/// y daban menos consultas por segundo que con 4 (`docs/diseno-vectorial.md`
+/// §12).
+///
+/// **Las dos invariantes de `Cache` siguen valiendo, por shard.** Una
+/// página tiene un único shard, así que «una entrada por página» y «ninguna
+/// entrada más vieja que la última escritura de su página» solo dependen de
+/// lo que pasa en él: `write` invalida y sube el `epoch` del shard de su
+/// página, que es el que su relleno compara. `truncate` sube el de todos.
+///
+/// **Lo que se pierde es la LRU global exacta**: cada shard echa su página
+/// menos reciente, no la menos reciente de la caché. Con 64 páginas por
+/// shard y páginas repartidas por un hash, la diferencia es la de una LRU
+/// con asociatividad 64.
+///
+/// **Nunca se toman dos cerrojos de shard a la vez**: `truncate`, `clear`,
+/// `bytes` y los recuentos los recorren uno detrás de otro.
+pub(crate) struct Shards {
+    shards: Box<[Shard]>,
+    /// `log2` del número de shards; 0 con uno solo.
+    bits: u32,
+}
+
+/// Un shard, alineado a 128 bytes para que el cerrojo de uno no comparta
+/// línea de caché con el de su vecino (128 y no 64 por el prefetcher de
+/// pares de líneas de los x86 actuales).
+#[repr(align(128))]
+struct Shard {
+    cache: Mutex<Cache>,
+    /// Llamadas a `Pager::read` de páginas de este shard. Ver `pages_read`.
+    reads: AtomicU64,
+}
+
+impl Shards {
+    fn new(budget: usize) -> Self {
+        let n = (budget / MIN_SHARD_PAGES).clamp(1, MAX_SHARDS);
+        // Potencia de dos, para elegir shard con un desplazamiento.
+        let n = 1usize << n.ilog2();
+        let shards = (0..n)
+            .map(|i| Shard {
+                // El presupuesto entero, repartido: los primeros shards se
+                // llevan el resto de la división.
+                cache: Mutex::new(Cache::new(budget / n + usize::from(i < budget % n))),
+                reads: AtomicU64::new(0),
+            })
+            .collect();
+        Self { shards, bits: n.ilog2() }
+    }
+
+    /// El shard de `page_no`: los bits altos de un hash multiplicativo, que
+    /// reparte las páginas consecutivas de una lista o de un nodo del árbol
+    /// por shards distintos.
+    fn of(&self, page_no: PageNo) -> &Shard {
+        let i = match self.bits {
+            0 => 0,
+            b => (page_no.wrapping_mul(0x9E37_79B1) >> (32 - b)) as usize,
+        };
+        &self.shards[i]
+    }
+
+    fn truncate(&self, pages: PageNo) {
+        for s in self.shards.iter() {
+            s.lock().truncate(pages);
+        }
+    }
+}
+
+impl Shard {
+    /// El cerrojo del shard. Si otro hilo entró en pánico con él tomado, la
+    /// lista y el mapa pueden haber quedado a medias —un mapa que apunta a
+    /// un hueco con otra página serviría la página equivocada—, así que en
+    /// vez de seguir con ellos o propagar el pánico se vacía el shard: lo
+    /// que se pierde es solo caché, y las dos invariantes se cumplen
+    /// trivialmente con el shard vacío. Vaciar no sube `epoch` (ver
+    /// `Cache::clear`), y no hace falta: el pánico no pudo dejar en el medio
+    /// nada que un relleno en curso no deba ver.
+    fn lock(&self) -> MutexGuard<'_, Cache> {
+        match self.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.clear();
+                self.cache.clear_poison();
+                guard
+            }
+        }
     }
 }
 
@@ -1021,12 +1155,12 @@ mod tests {
         p.write(3, &marked_page(1)).unwrap();
         let old = p.read_valid_uncached(3);
         let (a, b) = {
-            let mut c = p.cache.lock().unwrap();
+            let mut c = p.cache.of(3).lock();
             (c.lookup(3).unwrap_err(), c.lookup(3).unwrap_err())
         };
-        p.cache.lock().unwrap().fill(3, a, old.clone());
-        p.cache.lock().unwrap().fill(3, b, old);
-        assert_eq!(p.cache.lock().unwrap().live().iter().filter(|&&n| n == 3).count(), 1);
+        p.cache.of(3).lock().fill(3, a, old.clone());
+        p.cache.of(3).lock().fill(3, b, old);
+        assert_eq!(p.cache.of(3).lock().live().iter().filter(|&&n| n == 3).count(), 1);
 
         p.write(3, &marked_page(2)).unwrap();
         assert!(!p.is_cached(3), "una sola invalidacion tiene que dejar la pagina fuera");
@@ -1042,10 +1176,10 @@ mod tests {
     fn a_fill_that_started_before_a_write_is_dropped() {
         let p = pager(4);
         p.write(3, &marked_page(1)).unwrap();
-        let seen = p.cache.lock().unwrap().lookup(3).unwrap_err();
+        let seen = p.cache.of(3).lock().lookup(3).unwrap_err();
         let old = p.read_valid_uncached(3);
         p.write(3, &marked_page(2)).unwrap();
-        p.cache.lock().unwrap().fill(3, seen, old);
+        p.cache.of(3).lock().fill(3, seen, old);
         assert!(!p.is_cached(3), "un relleno anterior a la escritura no puede entrar");
         assert_eq!(p.read(3).unwrap().page().extra(), 2);
         assert!(p.is_cached(3), "el relleno posterior a la escritura sí entra");
@@ -1057,10 +1191,10 @@ mod tests {
     fn a_fill_that_started_before_a_truncate_is_dropped() {
         let p = pager(4);
         p.write(3, &marked_page(1)).unwrap();
-        let seen = p.cache.lock().unwrap().lookup(3).unwrap_err();
+        let seen = p.cache.of(3).lock().lookup(3).unwrap_err();
         let old = p.read_valid_uncached(3);
         p.truncate(3).unwrap();
-        p.cache.lock().unwrap().fill(3, seen, old);
+        p.cache.of(3).lock().fill(3, seen, old);
         assert!(!p.is_cached(3));
     }
 
@@ -1073,10 +1207,10 @@ mod tests {
     fn a_fill_between_the_cache_cut_and_the_storage_cut_does_not_survive() {
         let p = pager(4);
         p.write(3, &marked_page(1)).unwrap();
-        p.cache.lock().unwrap().truncate(3);
-        let seen = p.cache.lock().unwrap().lookup(3).unwrap_err();
+        p.cache.of(3).lock().truncate(3);
+        let seen = p.cache.of(3).lock().lookup(3).unwrap_err();
         let old = p.read_valid_uncached(3);
-        p.cache.lock().unwrap().fill(3, seen, old);
+        p.cache.of(3).lock().fill(3, seen, old);
         assert!(p.is_cached(3), "el hueco existe: el relleno entra antes del corte del medio");
         p.cut_storage(3, 3 * 512).unwrap();
         assert!(!p.is_cached(3), "la pasada posterior al corte tiene que echar la página cortada");
@@ -1212,6 +1346,88 @@ mod tests {
         assert!(p.is_cached(2));
         assert_eq!(handle.bytes(), 512);
         assert_eq!(p.pages_read(), before + 1);
+    }
+
+    /// El presupuesto se reparte entero entre los shards, sin perder ni
+    /// sumar páginas, y una caché pequeña se queda en un solo shard: la LRU
+    /// exacta de siempre, que es lo que comprueban las pruebas de arriba.
+    #[test]
+    fn shards_split_the_budget_exactly() {
+        for (budget, shards) in [(0, 1), (1, 1), (4, 1), (127, 1), (128, 2), (1000, 8), (1024, 16), (5000, 16)] {
+            let c = Shards::new(budget);
+            assert_eq!(c.shards.len(), shards, "presupuesto {budget}");
+            let total: usize = c.shards.iter().map(|s| s.lock().budget).sum();
+            assert_eq!(total, budget);
+        }
+    }
+
+    /// Con varios shards la caché tampoco pasa de su presupuesto, ni en
+    /// total ni en ningún shard, las páginas se reparten por todos, y una
+    /// reescritura invalida la entrada en el shard que toca: ninguna
+    /// lectura posterior ve el contenido viejo.
+    #[test]
+    fn a_sharded_cache_stays_within_budget_and_invalidates_the_right_shard() {
+        let p = pager(256);
+        assert_eq!(p.cache.shards.len(), 4);
+        for n in 0..2_000 {
+            p.write(n, &marked_page(n)).unwrap();
+            p.read(n).unwrap();
+        }
+        assert!(p.cached_pages() <= 256);
+        for s in p.cache.shards.iter() {
+            let c = s.lock();
+            assert!(c.map.len() <= c.budget);
+            assert!(c.map.len() > c.budget / 2, "las páginas se reparten por todos los shards");
+        }
+        assert_eq!(p.pages_read(), 2_000);
+
+        let cached: alloc::vec::Vec<PageNo> = (0..2_000).filter(|&n| p.is_cached(n)).collect();
+        assert!(cached.len() > 200);
+        for &n in &cached {
+            p.write(n, &marked_page(n + 10_000)).unwrap();
+            assert!(!p.is_cached(n));
+            assert_eq!(p.read(n).unwrap().page().extra(), n + 10_000);
+        }
+    }
+
+    /// Un pánico con el cerrojo de un shard tomado no deja la caché
+    /// inservible ni a medias: el shard se vacía y la lectura siguiente va
+    /// al medio y devuelve la página correcta.
+    #[test]
+    fn a_poisoned_shard_is_emptied_and_keeps_working() {
+        let p = pager(4);
+        p.write(3, &marked_page(3)).unwrap();
+        p.read(3).unwrap();
+        assert!(p.is_cached(3));
+        let poisoned = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = p.cache.of(3).lock();
+                panic!("pánico a propósito con el cerrojo del shard tomado");
+            })
+            .join()
+        });
+        assert!(poisoned.is_err());
+        assert!(!p.is_cached(3), "el shard envenenado se vacía");
+        assert_eq!(p.read(3).unwrap().page().extra(), 3);
+        assert!(p.is_cached(3), "y vuelve a cachear");
+    }
+
+    /// Una página aparcada manda sobre el medio y sobre la caché mientras
+    /// esté aparcada, y deja de hacerlo en cuanto se descarta: el atajo de
+    /// `staged` no puede saltársela ni dejarla visible después.
+    #[test]
+    fn a_staged_page_shadows_the_medium_only_while_staged() {
+        let p = pager(4);
+        p.write(5, &marked_page(1)).unwrap();
+        assert_eq!(p.read(5).unwrap().page().extra(), 1);
+        p.stage(5, &marked_page(2));
+        assert_eq!(p.read(5).unwrap().page().extra(), 2);
+        p.drop_pending();
+        assert_eq!(p.read(5).unwrap().page().extra(), 1);
+        p.stage(5, &marked_page(3));
+        assert_eq!(p.read(5).unwrap().page().extra(), 3);
+        assert_eq!(p.take_pending().len(), 1);
+        assert_eq!(p.read(5).unwrap().page().extra(), 1);
     }
 
     #[test]

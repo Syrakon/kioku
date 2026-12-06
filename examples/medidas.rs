@@ -18,7 +18,12 @@
 //! la feature `profile` añade el desglose por fase de `kioku::profile`, sin
 //! el coste de las marcas. Cada cifra se compara con la corrida anterior
 //! de la misma configuración. `KIOKU_NPROBE` y `KIOKU_PASSES` (5 pasadas por
-//! defecto sobre las 200 consultas) cambian la medida.
+//! defecto sobre las 200 consultas) cambian la medida. Con
+//! `KIOKU_THREADS=1,2,4,8` mide además el escalado con varios hilos: todos
+//! sobre la misma `Collection` y cada uno con la suya sobre el mismo
+//! fichero, para separar la contención dentro de la base del límite de la
+//! máquina. `KIOKU_THREAD_MODES=compartida` (o `una`) mide solo uno de
+//! los dos, para perfilarlo aparte.
 //!
 //! Para cada dimensión mide:
 //!
@@ -730,8 +735,141 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
         Run::new()
     };
 
-    let run: Run = base_run.into_iter().chain(phases).collect();
+    let base = fixtures_dir().join(format!("{dim}-{n}.kioku"));
+    let threads = measure_threads(&c, &base, &read, &queries, &opts, passes, prev.as_ref())?;
+    let run: Run = base_run.into_iter().chain(phases).chain(threads).collect();
     save_run(&last_path, &run)
+}
+
+/// Una medida con varios hilos: consultas/s totales y latencias de todas
+/// las consultas de todos los hilos.
+struct Parallel {
+    qps: f64,
+    p50: f64,
+    p99: f64,
+}
+
+/// Cada hilo hace `passes` pasadas sobre las consultas, empezando cada uno
+/// en un punto distinto para que no pidan a la vez las mismas listas. Se
+/// arrancan juntos con una barrera y el tiempo es el del más lento.
+fn run_parallel(bases: &[&Collection], queries: &[Vec<f32>], opts: &SearchOpts, passes: usize) -> R<Parallel> {
+    let threads = bases.len();
+    let barrier = std::sync::Barrier::new(threads);
+    let per_thread: Vec<R<(Duration, Vec<Duration>)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = bases
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let barrier = &barrier;
+                s.spawn(move || -> R<(Duration, Vec<Duration>)> {
+                    let start = i * queries.len() / threads;
+                    let mut times = Vec::with_capacity(queries.len() * passes);
+                    barrier.wait();
+                    let t0 = Instant::now();
+                    for _ in 0..passes {
+                        for j in 0..queries.len() {
+                            let q = &queries[(start + j) % queries.len()];
+                            let t = Instant::now();
+                            c.search(q, opts)?;
+                            times.push(t.elapsed());
+                        }
+                    }
+                    Ok((t0.elapsed(), times))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(Fail::Msg("un hilo de búsqueda entró en pánico".into()))))
+            .collect()
+    });
+    let mut wall = Duration::ZERO;
+    let mut times = Vec::new();
+    for r in per_thread {
+        let (w, t) = r?;
+        wall = wall.max(w);
+        times.extend(t);
+    }
+    let total = times.len() as f64;
+    times.sort();
+    let pct = |p: f64| times[((total * p) as usize).min(times.len() - 1)].as_secs_f64() * 1000.0;
+    Ok(Parallel { qps: total / wall.as_secs_f64(), p50: pct(0.50), p99: pct(0.99) })
+}
+
+/// Escalado con `KIOKU_THREADS` hilos: sobre la `Collection` compartida
+/// `shared` y con una `Collection` por hilo abierta sobre `path`, ya
+/// calentada. Devuelve las cifras para compararlas con la corrida anterior.
+fn measure_threads(shared: &Collection, path: &Path, read: &Options, queries: &[Vec<f32>], opts: &SearchOpts, passes: usize, prev: Option<&Run>) -> R<Run> {
+    let Some(list) = std::env::var("KIOKU_THREADS").ok() else {
+        return Ok(Run::new());
+    };
+    let counts: Vec<usize> = list
+        .split(',')
+        .map(|t| t.trim().parse().ok().filter(|&n: &usize| n > 0).ok_or_else(|| Fail::Msg(format!("KIOKU_THREADS no válido: {t}"))))
+        .collect::<R<_>>()?;
+    // Un fichero no se abre dos veces en el mismo proceso (`AlreadyOpen`):
+    // cada hilo propio busca en una copia, que es además el caso de griu,
+    // con bases distintas en cada hilo.
+    let modes = std::env::var("KIOKU_THREAD_MODES").unwrap_or_else(|_| "compartida,una".into());
+    let (want_shared, want_own) = (modes.contains("compartida"), modes.contains("una"));
+    if !want_shared && !want_own {
+        return Err(Fail::Msg(format!("KIOKU_THREAD_MODES no válido: {modes}")));
+    }
+    let most = if want_own { counts.iter().copied().max().unwrap_or(1) } else { 0 };
+    let dir = fixtures_dir().join(format!("hilos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let result = (|| -> R<Run> {
+        let own: Vec<Collection> = (0..most)
+            .map(|i| -> R<Collection> {
+                let copy = dir.join(format!("{i}.kioku"));
+                std::fs::copy(path, &copy)?;
+                let c = Collection::open_with(Box::new(FileStorage::open(&copy)?), *read)?;
+                for q in queries {
+                    c.search(q, opts)?;
+                }
+                Ok(c)
+            })
+            .collect::<R<_>>()?;
+        let d = |key: &str, v: f64| delta(prev, key, v);
+        let mut run = Run::new();
+        let mut base_qps = [0.0f64; 2];
+        println!("  hilos  modo        consultas/s  por hilo  ×1 hilo   p50 ms   p99 ms");
+        for &t in &counts {
+            for (m, (mode, bases)) in [
+                ("compartida", vec![shared; t]),
+                ("una/hilo", own.iter().take(t).collect::<Vec<_>>()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if (m == 0 && !want_shared) || (m == 1 && !want_own) {
+                    continue;
+                }
+                let p = run_parallel(&bases, queries, opts, passes)?;
+                if base_qps[m] == 0.0 {
+                    base_qps[m] = p.qps / t as f64;
+                }
+                let key = format!("qps_t{t}_{}", if m == 0 { "shared" } else { "own" });
+                println!(
+                    "  {t:>5}  {mode:<10} {:>12.0} {:>9.0} {:>8.2} {:>8.3} {:>8.3}{}",
+                    p.qps,
+                    p.qps / t as f64,
+                    p.qps / base_qps[m],
+                    p.p50,
+                    p.p99,
+                    d(&key, p.qps)
+                );
+                run.push((key, p.qps));
+            }
+        }
+        Ok(run)
+    })();
+    // Se borran las copias también si la medida falló; el error que importa
+    // es el de la medida.
+    let cleanup = std::fs::remove_dir_all(&dir);
+    let run = result?;
+    cleanup?;
+    Ok(run)
 }
 
 // --- Principal -------------------------------------------------------------
