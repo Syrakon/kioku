@@ -42,6 +42,10 @@ creator signs the wrapped keys with Ed25519 + ML-DSA-65, so a database forged
 with a recipient's public key does not open. See
 [`docs/criptografia.md`](docs/criptografia.md) §4.3.
 
+**`pq` is experimental.** X-Wing is still an IETF draft and the `ml-kem` and
+`ml-dsa` crates have not been audited. On-disk format 4, used only by databases
+with recipients, may change in a future release with no migration path.
+
 Measured, not estimated — a million synthetic rows with the exact shape of a
 real request log, 4 KB pages:
 

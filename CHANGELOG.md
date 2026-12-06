@@ -1,6 +1,11 @@
 # Changelog
 
-## Sin publicar
+## 0.7.0
+
+> **`pq` es experimental.** X-Wing sigue siendo un borrador del IETF y
+> `ml-kem` y `ml-dsa` no tienen auditoría. El formato 4 puede cambiar en una
+> versión futura sin camino de migración. Las bases simétricas y sin cifrar
+> (formato 3) no se ven afectadas.
 
 ### Añadido
 
