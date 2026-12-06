@@ -109,8 +109,8 @@ pub mod index;
 // el espacio de claves `0x02`, que este motor documenta como datos de usuario.
 #[cfg(feature = "rollup")]
 pub mod rollup;
-#[cfg(feature = "ql")]
-pub mod ql;
+#[cfg(feature = "ojime")]
+pub mod ojime;
 
 pub use error::{CorruptKind, Error, IoError, Result};
 pub use storage::Storage;

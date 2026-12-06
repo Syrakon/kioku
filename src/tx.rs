@@ -318,10 +318,10 @@ pub struct Db {
     /// tiene que salir: la ESCRITURA que necesitaba saberlo falla, y este
     /// campo se queda en `None` para que la siguiente lo reintente.
     catalog_indexes: Mutex<Option<Catalog>>,
-    /// Tablas de `ql` que `Schema::attach` ha verificado contra el catálogo
+    /// Tablas de `ojime` que `Schema::attach` ha verificado contra el catálogo
     /// en esta apertura: su `ns` y el registro que las describe. Una
     /// sentencia solo se ejecuta si su tabla está aquí con el mismo registro.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     ql_tables: Mutex<Vec<(u8, Vec<u8>)>>,
 }
 
@@ -1070,7 +1070,7 @@ impl Db {
             // `catalog_indexes` corrige — ver su comentario. Ni `create` ni
             // `open` tocan el catálogo: se lee en la primera escritura.
             catalog_indexes: Mutex::new(None),
-            #[cfg(feature = "ql")]
+            #[cfg(feature = "ojime")]
             ql_tables: Mutex::new(Vec::new()),
         }
     }
@@ -1441,13 +1441,13 @@ impl<'db> ReadTxn<'db> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
     }
 
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn db(&self) -> &'db Db {
         self.db
     }
 
     /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
         crate::tree::Cursor::new_open(self, self.meta.root, ns, from, to)
     }
@@ -1507,10 +1507,10 @@ pub(crate) fn scoped(ns: u8, key: &[u8]) -> Vec<u8> {
 }
 
 /// Exclusive upper bound for a range of `ns`: `to` inside the namespace, or
-/// the start of `ns + 1` when `to` is `None`. Only the `ql` layer uses the
+/// the start of `ns + 1` when `to` is `None`. Only the `ojime` layer uses the
 /// open form; the user namespaces it scans are below `INDEX_NS_BASE`, so
 /// `ns + 1` never overflows, but the check stays rather than trusting that.
-#[cfg(feature = "ql")]
+#[cfg(feature = "ojime")]
 pub(crate) fn scoped_end(ns: u8, to: Option<&[u8]>) -> Result<Vec<u8>> {
     match to {
         Some(to) => Ok(scoped(ns, to)),
@@ -2654,7 +2654,7 @@ impl<'db> WriteTxn<'db> {
     /// `put` para la capa que reclama `ns` en el catálogo: mismas
     /// comprobaciones y mismo mantenimiento de índices del núcleo, salvo el
     /// rechazo de `Error::NamespaceOwned`.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn put_owned(&mut self, ns: u8, key: &[u8], value: &[u8]) -> Result<()> {
         self.put_as(ns, key, value, true)
     }
@@ -2773,7 +2773,7 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// `delete` para la capa que reclama `ns`. Ver `put_owned`.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn delete_owned(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
         self.delete_as(ns, key, true)
     }
@@ -2803,7 +2803,7 @@ impl<'db> WriteTxn<'db> {
     /// `delete_range` with an optional upper bound; `None` runs to the end of
     /// `ns`. Same checks, same subtree unlink, but called by the layer that
     /// owns `ns`, so `Error::NamespaceOwned` does not apply.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn delete_range_open(&mut self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<()> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
@@ -2932,13 +2932,13 @@ impl<'db> WriteTxn<'db> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
     }
 
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn db(&self) -> &'db Db {
         self.db
     }
 
     /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
         crate::tree::Cursor::new_open(self, self.meta.root, ns, from, to)
     }
@@ -3806,17 +3806,17 @@ impl Db {
     }
 
     /// Descarta la copia del catálogo para que la siguiente escritura lo
-    /// vuelva a leer. Lo llama `ql` tras confirmar una transacción que
+    /// vuelva a leer. Lo llama `ojime` tras confirmar una transacción que
     /// reclama espacios de claves: sin esto, esta misma apertura seguiría
     /// dejando pasar escrituras crudas sobre ellos hasta reabrir.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn forget_catalog(&self) {
         *self.catalog_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Ver `Db::ql_tables`. Un candado envenenado no deja la lista a medias
     /// (cada cambio es un `push` o una sustitución), así que se recupera.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn ql_tables(&self) -> MutexGuard<'_, Vec<(u8, Vec<u8>)>> {
         self.ql_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

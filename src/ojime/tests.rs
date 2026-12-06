@@ -1,4 +1,4 @@
-//! Tests of the `ql` layer.
+//! Tests of the `ojime` layer.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -295,7 +295,7 @@ fn a_row_that_does_not_match_the_schema_is_a_decode_error() {
     let mut tx = db.begin_write().unwrap();
     let mut key = 5u64.to_be_bytes().to_vec();
     key.extend_from_slice(&0u16.to_be_bytes());
-    // The raw `put` refuses a namespace ql owns; a damaged page is the only
+    // The raw `put` refuses a namespace ojime owns; a damaged page is the only
     // way such a row gets there, and `put_owned` stands in for it.
     tx.put_owned(1, &key, &[0, 0x80]).unwrap(); // lat varint never ends
     tx.commit().unwrap();
@@ -496,7 +496,7 @@ fn the_claim_survives_reopening_without_attaching() {
         let db = Db::create(Box::new(alloc::sync::Arc::clone(&mem)), Options::default()).unwrap();
         sc.attach(&db).unwrap();
     }
-    // A process that never heard of ql, or that skips `attach`.
+    // A process that never heard of ojime, or that skips `attach`.
     let db = Db::open(Box::new(mem), Options::default()).unwrap();
     let mut tx = db.begin_write().unwrap();
     is_owned(tx.put(1, b"k", b"v"), 1);

@@ -1,4 +1,4 @@
-//! `ql`: a typed schema and a small query language over the key-value core.
+//! `ojime`: a typed schema and a small query language over the key-value core.
 //!
 //! The design rule is that **the cost of a statement is visible in its text**.
 //! Every statement compiles, once, to exactly one of the core primitives —
@@ -22,7 +22,7 @@
 //! - The core refuses raw `put`, `delete` and `delete_range` on a claimed
 //!   namespace ([`crate::Error::NamespaceOwned`]), even in a process that
 //!   never attached, so a table and its indexes only change together.
-//! - Secondary indexes declared in the schema are maintained by `ql` itself
+//! - Secondary indexes declared in the schema are maintained by `ojime` itself
 //!   in their own namespace, inside the same write transaction. A table with
 //!   indexes cannot be pruned with a range `delete`, for the same reason the
 //!   core refuses `delete_range` on an indexed namespace: the index entries
@@ -157,7 +157,7 @@ impl<'a> From<&'a [u8]> for Value<'a> {
     }
 }
 
-/// Errors of the `ql` layer. The core's own errors pass through as `Db`.
+/// Errors of the `ojime` layer. The core's own errors pass through as `Db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The text does not parse. `pos` is a byte offset into it.
@@ -174,7 +174,7 @@ pub enum Error {
     Decode(&'static str),
     /// The schema does not match the database: a table or index declared
     /// differently from how the database stores it, a namespace that holds
-    /// rows `ql` did not write, or a statement on a table that was never
+    /// rows `ojime` did not write, or a statement on a table that was never
     /// attached with [`Schema::attach`].
     Schema(String),
     Db(crate::Error),

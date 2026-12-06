@@ -1,23 +1,27 @@
 # Changelog
 
-## Sin publicar
+## 0.8.0
+
+> **`ojime` es experimental.** Su API puede cambiar en una versión menor. El
+> formato de las filas y de los registros del catálogo queda descrito en
+> `docs/ojime.md` §4 y §5.
 
 ### Añadido
 
-- Feature `ql`, desactivada por defecto y sin dependencias: un esquema tipado y
+- Feature `ojime`, desactivada por defecto y sin dependencias: un esquema tipado y
   un lenguaje de consultas pequeño sobre el núcleo clave-valor
-  (`inro::ql::{Schema, Statement, Row, Value}`). Cada sentencia se compila una
+  (`inro::ojime::{Schema, Statement, Row, Value}`). Cada sentencia se compila una
   vez a una sola primitiva (`get`, `scan`, el scan de un índice, `put` o
   `delete_range`), y lo que tendría que leer fuera de un rango de clave solo
   compila si se escribe `filter` o `all`. Las filas se guardan sin ninguna
   sobrecarga por fila. `Schema::attach` guarda en el catálogo un registro por
   tabla y por índice y, en cada apertura, comprueba que el esquema declarado
   coincide con el guardado. Los índices declarados en el esquema se mantienen
-  en la misma transacción. Diseño y medidas en `docs/ql.md`.
+  en la misma transacción. Diseño y medidas en `docs/ojime.md`.
 - `Error::NamespaceOwned`: `put`, `delete` y `delete_range` crudos fallan
-  sobre un espacio de claves que una capa superior (hoy, `ql`) reclama en el
+  sobre un espacio de claves que una capa superior (hoy, `ojime`) reclama en el
   catálogo. Leer sigue permitido. Así una escritura cruda no puede dejar
-  desfasados los índices de `ql`.
+  desfasados los índices de `ojime`.
 
 ## 0.7.1
 

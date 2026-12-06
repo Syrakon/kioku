@@ -1,9 +1,9 @@
-//! What the `ql` layer costs against the same work written by hand.
+//! What the `ojime` layer costs against the same work written by hand.
 //!
 //! The workload is the one of `tests/size.rs`: synthetic request-log rows
 //! with the real column distribution, keyed by `(ts u64, shard u16)`,
 //! written in batches of 1000 to a file with 4 KB pages. Each measurement
-//! runs the hand-written version against the raw API and the `ql` version
+//! runs the hand-written version against the raw API and the `ojime` version
 //! of the same operation, on their own files, and prints both.
 //!
 //! - Bytes per row on disk, after writing everything.
@@ -21,13 +21,13 @@
 //! prune, which change the file), in `--release`:
 //!
 //! ```text
-//! cargo test --release --features ql --test ql_bench -- --ignored --nocapture
+//! cargo test --release --features ojime --test ojime_bench -- --ignored --nocapture
 //! ```
 //!
-//! `INRO_QL_N` changes the row count (default 1 000 000).
-#![cfg(feature = "ql")]
+//! `INRO_OJIME_N` changes the row count (default 1 000 000).
+#![cfg(feature = "ojime")]
 
-use inro::ql::{Schema, Value};
+use inro::ojime::{Schema, Value};
 use inro::storage::FileStorage;
 use inro::{Db, IndexDef, Options, Sync};
 use std::hint::black_box;
@@ -98,7 +98,7 @@ fn hand_row(i: u32) -> (Vec<u8>, Vec<u8>) {
     (key, v)
 }
 
-/// The same row as `ql` parameters.
+/// The same row as `ojime` parameters.
 fn ql_row(i: u32) -> [Value<'static>; 16] {
     [
         Value::Uint(ts_of(i)),
@@ -152,7 +152,7 @@ struct Bench {
 
 impl Bench {
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("inro-ql-bench-{name}.inro"))
+        self.dir.join(format!("inro-ojime-bench-{name}.inro"))
     }
 
     fn create(&self, name: &str) -> Db {
@@ -172,7 +172,7 @@ impl Bench {
     }
 
     fn cleanup(&self) {
-        for name in ["hand", "ql", "ql-raw", "hand-ix", "ql-ix", "prune"] {
+        for name in ["hand", "ojime", "ojime-raw", "hand-ix", "ojime-ix", "prune"] {
             let p = self.path(name);
             if p.exists() {
                 std::fs::remove_file(&p).unwrap();
@@ -193,9 +193,9 @@ fn best<T>(mut f: impl FnMut() -> T) -> Duration {
         .unwrap()
 }
 
-fn line(what: &str, unit: &str, hand: f64, ql: f64) {
-    let delta = (ql / hand - 1.0) * 100.0;
-    println!("| {what} | {hand:.2} {unit} | {ql:.2} {unit} | {delta:+.1}% |");
+fn line(what: &str, unit: &str, hand: f64, ojime: f64) {
+    let delta = (ojime / hand - 1.0) * 100.0;
+    println!("| {what} | {hand:.2} {unit} | {ojime:.2} {unit} | {delta:+.1}% |");
 }
 
 fn ns_per(d: Duration, n: u64) -> f64 {
@@ -204,15 +204,15 @@ fn ns_per(d: Duration, n: u64) -> f64 {
 
 #[test]
 #[ignore]
-fn ql_against_the_raw_api() {
-    let n: u32 = std::env::var("INRO_QL_N").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+fn ojime_against_the_raw_api() {
+    let n: u32 = std::env::var("INRO_OJIME_N").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
     let b = Bench { n, dir: std::env::temp_dir() };
     let sc = Schema::parse(SCHEMA).unwrap();
     let ins = sc.prepare(&format!("insert req ({})", (1..=16).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "))).unwrap();
     let ins_ix = sc.prepare(&format!("insert req_ix ({})", (1..=16).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "))).unwrap();
 
     println!("\nql vs raw API, {} rows, 4 KB pages, best of 3\n", b.n);
-    println!("| operation | raw API | ql | ql vs raw |");
+    println!("| operation | raw API | ojime | ojime vs raw |");
     println!("|---|---|---|---|");
 
     // ---- write and size -------------------------------------------------
@@ -226,7 +226,7 @@ fn ql_against_the_raw_api() {
             tx.commit().unwrap();
         }
     };
-    let write_ql = |db: &Db, st: &inro::ql::Statement| {
+    let write_ql = |db: &Db, st: &inro::ojime::Statement| {
         sc.attach(db).unwrap();
         for chunk in (0..b.n).collect::<Vec<_>>().chunks(1000) {
             let mut tx = db.begin_write().unwrap();
@@ -237,9 +237,9 @@ fn ql_against_the_raw_api() {
         }
     };
     let t_hand = best(|| write_hand(&b.create("hand"), 1));
-    let t_ql = best(|| write_ql(&b.create("ql"), &ins));
+    let t_ql = best(|| write_ql(&b.create("ojime"), &ins));
     line("write, per row", "ns", ns_per(t_hand, b.n as u64), ns_per(t_ql, b.n as u64));
-    let (s_hand, s_ql) = (b.size("hand"), b.size("ql"));
+    let (s_hand, s_ql) = (b.size("hand"), b.size("ojime"));
     line("file size, per row", "B", s_hand as f64 / b.n as f64, s_ql as f64 / b.n as f64);
 
     let open = |name: &str| {
@@ -249,7 +249,7 @@ fn ql_against_the_raw_api() {
         )
         .unwrap()
     };
-    let (db_hand, db_ql) = (open("hand"), open("ql"));
+    let (db_hand, db_ql) = (open("hand"), open("ojime"));
     sc.attach(&db_ql).unwrap();
 
     // ---- point get ------------------------------------------------------
@@ -358,17 +358,17 @@ fn ql_against_the_raw_api() {
     // commit are timed.
     let half = b.n / 2;
     let del = sc.prepare("delete req where ts < $1").unwrap();
-    let prune = |src: &str, ql: bool| {
+    let prune = |src: &str, ojime: bool| {
         (0..3)
             .map(|_| {
                 std::fs::copy(b.path(src), b.path("prune")).unwrap();
                 let db = open("prune");
-                if ql {
+                if ojime {
                     sc.attach(&db).unwrap();
                 }
                 let t = Instant::now();
                 let mut tx = db.begin_write().unwrap();
-                if ql {
+                if ojime {
                     del.execute(&mut tx, &[Value::Uint(ts_of(half))]).unwrap();
                 } else {
                     tx.delete_range(1, &ts_of(0).to_be_bytes(), &ts_of(half).to_be_bytes()).unwrap();
@@ -380,16 +380,16 @@ fn ql_against_the_raw_api() {
             .unwrap()
     };
     let t_hand = prune("hand", false);
-    let t_ql = prune("ql", true);
+    let t_ql = prune("ojime", true);
     line("prune half (delete_range), total", "µs", t_hand.as_nanos() as f64 / 1e3, t_ql.as_nanos() as f64 / 1e3);
-    // The two files differ in shape (the ql one stores `client_ip` as a
-    // varint), so the raw call is also timed on a raw copy of the ql rows,
+    // The two files differ in shape (the ojime one stores `client_ip` as a
+    // varint), so the raw call is also timed on a raw copy of the ojime rows,
     // written in the same order and batches: that separates what the layer
     // costs from what the tree shape costs. The raw call cannot run on the
-    // ql file itself, which refuses raw writes.
+    // ojime file itself, which refuses raw writes.
     {
-        let src = open("ql");
-        let dst = b.create("ql-raw");
+        let src = open("ojime");
+        let dst = b.create("ojime-raw");
         let r = src.begin_read();
         let mut c = r.scan(1, &[], &[0xFF; 11]).unwrap();
         let mut done = false;
@@ -405,8 +405,8 @@ fn ql_against_the_raw_api() {
             tx.commit().unwrap();
         }
     }
-    let t_same = prune("ql-raw", false);
-    line("prune half, raw on a copy of the ql rows, total", "µs", t_same.as_nanos() as f64 / 1e3, t_ql.as_nanos() as f64 / 1e3);
+    let t_same = prune("ojime-raw", false);
+    line("prune half, raw on a copy of the ojime rows, total", "µs", t_same.as_nanos() as f64 / 1e3, t_ql.as_nanos() as f64 / 1e3);
 
     // ---- secondary index -------------------------------------------------
     // One run each: writing with an index is several times slower than
@@ -421,18 +421,18 @@ fn ql_against_the_raw_api() {
         db.define_index(PATH_INDEX).unwrap();
         write_hand(&db, 1);
     });
-    let t_ql = once(&mut || write_ql(&b.create("ql-ix"), &ins_ix));
+    let t_ql = once(&mut || write_ql(&b.create("ojime-ix"), &ins_ix));
     line("write with 1 index, per row", "ns", ns_per(t_hand, b.n as u64), ns_per(t_ql, b.n as u64));
     line(
         "file size with 1 index, per row",
         "B",
         b.size("hand-ix") as f64 / b.n as f64,
-        b.size("ql-ix") as f64 / b.n as f64,
+        b.size("ojime-ix") as f64 / b.n as f64,
     );
 
     let db_hand = open("hand-ix");
     db_hand.define_index(PATH_INDEX).unwrap();
-    let db_ql = open("ql-ix");
+    let db_ql = open("ojime-ix");
     sc.attach(&db_ql).unwrap();
     let lookups: Vec<u32> = (0..50).collect();
     let t_hand = best(|| {
@@ -466,12 +466,12 @@ fn ql_against_the_raw_api() {
 }
 
 /// Profiling aid, not a measurement: scans one file over and over with the
-/// raw API (`INRO_QL_PROFILE=hand`) or with `ql` (`INRO_QL_PROFILE=ql`), so
+/// raw API (`INRO_OJIME_PROFILE=hand`) or with `ojime` (`INRO_OJIME_PROFILE=ojime`), so
 /// `perf record` sees nothing but the scan loop.
 #[test]
 #[ignore]
 fn scan_loop_for_profiling() {
-    let Ok(mode) = std::env::var("INRO_QL_PROFILE") else { return };
+    let Ok(mode) = std::env::var("INRO_OJIME_PROFILE") else { return };
     let b = Bench { n: 200_000, dir: std::env::temp_dir() };
     let sc = Schema::parse(SCHEMA).unwrap();
     let db = b.create("profile");

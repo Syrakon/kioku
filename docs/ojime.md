@@ -1,8 +1,8 @@
-# `ql`: esquema tipado y lenguaje de consultas
+# `ojime`: esquema tipado y lenguaje de consultas
 
-Feature `ql`, desactivada por defecto. Sin dependencias: lexer, parser y
+Feature `ojime`, desactivada por defecto. Sin dependencias: lexer, parser y
 codificación están escritos a mano, como el resto del crate. El código está en
-`src/ql/`, y las medidas, en `tests/ql_bench.rs`.
+`src/ojime/`, y las medidas, en `tests/ojime_bench.rs`.
 
 ## 1. La regla
 
@@ -43,9 +43,9 @@ las anteriores), `prepare` falla y el mensaje dice que se mueva a `filter`.
 3. **Lecturas y escrituras.** `insert` es un upsert. `delete` con un rango usa
    `delete_range`, la operación que más rinde del núcleo.
 4. **Fuera del núcleo.** Sin la feature, el núcleo compila exactamente igual: los
-   tres ganchos que `ql` necesita (`scan_open`, `delete_range_open` y
+   tres ganchos que `ojime` necesita (`scan_open`, `delete_range_open` y
    `scoped_end`, para rangos con el extremo superior abierto) son `pub(crate)` y
-   van tras `#[cfg(feature = "ql")]`.
+   van tras `#[cfg(feature = "ojime")]`.
 
 ## 3. Sintaxis
 
@@ -111,8 +111,8 @@ describe la tabla: nombre, columnas con su tipo y su nombre, longitud de la
 clave e índices. La primera llamada escribe todas las reclamaciones en una
 sola transacción, y solo sobre espacios vacíos: así los índices cubren todas
 las filas desde el principio. Las siguientes las comparan y fallan con
-`ql::Error::Schema` ante cualquier diferencia: un tipo cambiado, una columna
-renombrada o un índice de más o de menos. `ql` no migra esquemas. Añadir una
+`ojime::Error::Schema` ante cualquier diferencia: un tipo cambiado, una columna
+renombrada o un índice de más o de menos. `ojime` no migra esquemas. Añadir una
 tabla nueva sí se puede: se reclama solo esa. Si todo está ya reclamado,
 `attach` solo lee, así que funciona también sobre una base que no se puede
 escribir.
@@ -127,10 +127,10 @@ sobre un espacio reclamado fallan con `inro::Error::NamespaceOwned`, tanto en
 el de una tabla como en el de uno de sus índices. Leer con la API cruda sigue
 permitido. El núcleo lo decide contra el catálogo en disco, igual que
 `IndexNotDeclared`, así que rige también en un proceso que no llama a `attach`
-o que se compiló sin la feature `ql`. La única excepción son versiones de
+o que se compiló sin la feature `ojime`. La única excepción son versiones de
 inro anteriores a este cambio, que no conocen esas claves.
 
-**Índices.** `ql` los mantiene dentro de la misma transacción de escritura: en
+**Índices.** `ojime` los mantiene dentro de la misma transacción de escritura: en
 cada `insert` lee la fila anterior, borra sus entradas de índice si han
 cambiado y escribe las nuevas. Como nada más puede escribir en esos espacios,
 las filas y sus entradas de índice solo cambian juntas. Una tabla con índices
@@ -141,13 +141,13 @@ explica.
 
 ## 6. Medidas
 
-Esquema de `tests/ql_bench.rs`: una tabla de peticiones HTTP con clave
+Esquema de `tests/ojime_bench.rs`: una tabla de peticiones HTTP con clave
 `(ts u64, shard u16)` y 14 columnas de valor, una de ellas `str`. Son 1 000 000
 de filas, con páginas de 4 KB, en `--release`. La «API directa» escribe y lee
 los mismos bytes a mano, con `put`, `get` y `scan`. Cada cifra es la mejor de
 tres pasadas.
 
-| Operación | API directa | `ql` | Diferencia |
+| Operación | API directa | `ojime` | Diferencia |
 |---|---|---|---|
 | escritura, por fila | 10,41 µs | 11,02 µs | +5,9 % |
 | tamaño del fichero, por fila | 34,14 B | 35,15 B | +3,0 % |
@@ -157,7 +157,7 @@ tres pasadas.
 | scan + `filter`, por fila recorrida | 128,2 ns | 148,4 ns | +15,7 % |
 | `prepare` de una sentencia | — | 1,22 µs | — |
 | borrar la mitad (`delete_range`), total | 1,17 ms | 1,72 ms | +47,3 % |
-| lo mismo, a mano sobre una copia de las filas de `ql` | 1,65 ms | 1,72 ms | +4,0 % |
+| lo mismo, a mano sobre una copia de las filas de `ojime` | 1,65 ms | 1,72 ms | +4,0 % |
 | escritura con 1 índice, por fila | 64,2 µs | 68,0 µs | +5,9 % |
 | tamaño con 1 índice, por fila | 83,04 B | 79,05 B | −4,8 % |
 | búsqueda por índice, por fila encontrada | 4,49 µs | 4,51 µs | +0,5 % |
@@ -165,7 +165,7 @@ tres pasadas.
 Medido con `Schema::attach` ya en vigor: la comprobación de la tabla adjunta
 se hace una vez por sentencia y no se nota en el `get`. Las cifras del scan
 varían unos puntos entre pasadas, sobre todo por el lado de la API directa:
-scan + `filter` dio +20,7 % en una pasada y +15,7 % en otra, con `ql` en
+scan + `filter` dio +20,7 % en una pasada y +15,7 % en otra, con `ojime` en
 157 y 148 ns.
 
 Lectura:
@@ -174,7 +174,7 @@ Lectura:
   desde `Value` y de comprobar los parámetros.
 - **El byte de más por fila no lo pone la capa, sino la codificación.**
   `client_ip` va en varint, y una IP ocupa casi siempre 5 bytes en lugar de 4.
-  Con un índice, `ql` ocupa menos que la versión a mano, porque su entrada de
+  Con un índice, `ojime` ocupa menos que la versión a mano, porque su entrada de
   índice no lleva valor.
 - **El scan cuesta entre un 11 y un 16 % más.** De esa diferencia, en torno a
   un 9 % es el propio recorrido: el resultado del cursor pasa a una `Row` y el
@@ -182,10 +182,10 @@ Lectura:
   que la versión a mano lee en un desplazamiento fijo. La mayor parte del
   tiempo de un scan se va en el núcleo: `PageRef::parse`, `crc32` y
   `Pager::read` vuelven a ejecutarse en cada `Cursor::next`. Ese es el sitio
-  donde mejorar, y la mejora alcanzaría a la API directa y a `ql` por igual.
+  donde mejorar, y la mejora alcanzaría a la API directa y a `ojime` por igual.
 - **El +47 % de la poda viene de la forma del árbol, no de la capa.** Con el
-  mismo `delete_range` a mano sobre una copia de las filas de `ql`, escrita en
+  mismo `delete_range` a mano sobre una copia de las filas de `ojime`, escrita en
   el mismo orden y por lotes iguales, la diferencia baja a +4 %. Ya no se
-  mide sobre el propio fichero de `ql`, porque ese rechaza la escritura cruda.
+  mide sobre el propio fichero de `ojime`, porque ese rechaza la escritura cruda.
 - **`prepare` cuesta 1,2 µs.** Se hace una vez por sentencia, nunca en cada
   ejecución.

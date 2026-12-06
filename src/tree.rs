@@ -2212,10 +2212,10 @@ impl<'a, S: PageSource> Cursor<'a, S> {
     }
 
     /// Like `new`, but `to: None` runs to the end of `ns` instead of taking
-    /// an exclusive bound inside it. The `ql` layer needs it for ranges whose
+    /// an exclusive bound inside it. The `ojime` layer needs it for ranges whose
     /// upper end is open: no key written inside `ns` can serve as a bound
     /// above every other key of `ns`, but the first key of `ns + 1` can.
-    #[cfg(feature = "ql")]
+    #[cfg(feature = "ojime")]
     pub(crate) fn new_open(src: &'a S, root: PageNo, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<Self> {
         let scoped_from = crate::tx::scoped(ns, from);
         let scoped_to = crate::tx::scoped_end(ns, to)?;

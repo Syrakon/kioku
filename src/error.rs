@@ -144,7 +144,7 @@ pub enum Error {
     ReservedNamespace { ns: u8 },
     /// Escritura por la API cruda (`put`, `delete`, `delete_range`) sobre un
     /// espacio de claves que el catálogo declara propiedad de una capa
-    /// superior — hoy, una tabla o un índice de `ql`. Esa capa mantiene
+    /// superior — hoy, una tabla o un índice de `ojime`. Esa capa mantiene
     /// invariantes que la API cruda no conoce: la forma de cada fila según su
     /// esquema y las entradas de sus índices, que viven en otro espacio.
     /// Una escritura cruda dejaría el índice divergiendo en silencio, el

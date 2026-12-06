@@ -1,6 +1,6 @@
 [package]
 name = "inro"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Minimum-footprint embedded key-value database engine, in pure Rust: copy-on-write B+tree, single-writer transactions with lock-free readers, and an optional rollup layer for time series."
@@ -137,10 +137,10 @@ pq = ["encryption", "std", "dep:x-wing", "dep:zeroize", "dep:ml-dsa", "dep:ed255
 # `rusqlite`, arriba en `[dependencies]`, sobre por qué vive ahí y no en
 # `[dev-dependencies]` como pedía el brief literalmente.
 bench-sqlite = ["dep:rusqlite"]
-# Typed schema and query language over the key-value core (`inro::ql`).
+# Typed schema and query language over the key-value core (`inro::ojime`).
 # Written by hand like the rest of the crate: zero dependencies. Off by
-# default so the core keeps its footprint; see `src/ql/mod.rs`.
-ql = ["std"]
+# default so the core keeps its footprint; see `src/ojime/mod.rs`.
+ojime = ["std"]
 # `Db::audit_pages` (tarea 19): recorre TODO el fichero — árbol, cadenas de
 # overflow y lista de libres — para comprobar que cada página tiene
 # exactamente un dueño. Coste O(n_pages), nada que ver con el camino
@@ -183,4 +183,4 @@ rollup = []
 # cifrado para que `inro::pq` y los métodos con clave salgan en la
 # documentación. `bench-sqlite` queda fuera: solo sirve a `tests/size.rs`.
 [package.metadata.docs.rs]
-features = ["aes", "pq", "ql"]
+features = ["aes", "pq", "ojime"]

@@ -447,13 +447,13 @@ impl Schema {
     /// first `attach` writes the claims, in one transaction, and only over
     /// empty namespaces, so the indexes cover every row from the start.
     /// Later ones compare them byte for byte and fail with
-    /// [`Error::Schema`] on any difference: `ql` does not migrate schemas,
+    /// [`Error::Schema`] on any difference: `ojime` does not migrate schemas,
     /// and reading rows with a schema that differs from the one they were
     /// written with returns wrong values without any error.
     ///
     /// A claimed namespace refuses the raw `put`, `delete` and
     /// `delete_range` with [`crate::Error::NamespaceOwned`], so the rows and
-    /// the index entries can only change together, through `ql`. Raw reads
+    /// the index entries can only change together, through `ojime`. Raw reads
     /// still work. Claims are never removed, and tables can be added to a
     /// schema later: an `attach` with a new table claims only that one.
     ///
@@ -482,8 +482,8 @@ impl Schema {
                     None => {
                         if tx.scan_open(*ns, &[], None)?.next()?.is_some() {
                             return Err(Error::Schema(format!(
-                                "ns {ns}, declared for {owner}, already holds rows that ql did not write; \
-                                 ql only claims an empty namespace, so that its indexes cover every row"
+                                "ns {ns}, declared for {owner}, already holds rows that ojime did not write; \
+                                 ojime only claims an empty namespace, so that its indexes cover every row"
                             )));
                         }
                         tx.put_raw(CATALOG_NS, &[OWNED_TAG, *ns], record)?;
@@ -713,7 +713,7 @@ fn describe_claim(record: &[u8]) -> String {
             Some(ix) => format!("index `{ix}` of the table in ns {table_ns}"),
             None => format!("an index of the table in ns {table_ns}"),
         },
-        _ => String::from("something that is not a ql table or index"),
+        _ => String::from("something that is not a ojime table or index"),
     }
 }
 
@@ -723,7 +723,7 @@ fn same_claim(ns: u8, owner: &str, stored: &[u8], record: &[u8]) -> Result<()> {
     }
     Err(Error::Schema(format!(
         "ns {ns} is declared for {owner}, but the database holds it for {}; \
-         ql does not migrate schemas, so open it with the schema it was written with",
+         ojime does not migrate schemas, so open it with the schema it was written with",
         describe_claim(stored)
     )))
 }

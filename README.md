@@ -46,6 +46,17 @@ with a recipient's public key does not open. See
 `ml-dsa` crates have not been audited. On-disk format 4, used only by databases
 with recipients, may change in a future release with no migration path.
 
+The optional `ojime` feature adds a typed schema and a small query language
+over the key-value core, with no dependencies. Every statement compiles to
+exactly one core primitive, so its cost shows in its text, and nothing that
+reads outside a key range compiles unless `filter` or `all` is written out.
+Rows carry no per-row overhead. The schema is checked against the database on
+every open, and the core refuses raw writes to the namespaces it owns, so its
+indexes cannot fall out of step with the rows. Against the raw API, 1M rows:
+writes +6 %, point reads +1 %, scans +11–16 %. See
+[`docs/ojime.md`](docs/ojime.md). **`ojime` is experimental**: its API may
+change in a minor release.
+
 Measured, not estimated — a million synthetic rows with the exact shape of a
 real request log, 4 KB pages:
 
