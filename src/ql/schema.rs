@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use super::lex::{Parser, Tok};
 use super::query::{self, Statement};
 use super::{Error, Result, Value};
+use crate::index::{CATALOG_NS, OWNED_TAG};
 use crate::varint;
 
 /// Column type.
@@ -60,6 +61,21 @@ impl Type {
             "bytes" => Type::Bytes,
             _ => return None,
         })
+    }
+
+    /// Tag stored in the catalog record. Fixed per type: changing one would
+    /// make every database written so far refuse its own schema.
+    fn tag(self) -> u8 {
+        match self {
+            Type::U8 => 1,
+            Type::U16 => 2,
+            Type::U32 => 3,
+            Type::U64 => 4,
+            Type::I64 => 5,
+            Type::Bool => 6,
+            Type::Str => 7,
+            Type::Bytes => 8,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -154,6 +170,10 @@ pub struct Table {
     /// Worked out once at parse time from the fixed-width columns in front,
     /// so a row only skips the variable-width columns before the one read.
     pub(crate) starts: Vec<(usize, usize)>,
+    /// The catalog record that claims `ns` for this table: its name, its
+    /// columns with their types, the key length and its indexes. See
+    /// [`Schema::attach`].
+    pub(crate) record: Vec<u8>,
 }
 
 impl Table {
@@ -418,6 +438,86 @@ impl Schema {
         self.tables.iter().map(|t| &**t)
     }
 
+    /// Checks this schema against the one stored in `db` and records that it
+    /// matched. Statements on a table run only after its schema is attached
+    /// to the database they run on; call this once after opening it.
+    ///
+    /// Each table and each index claims its namespace in the core catalog,
+    /// with a record that describes it: names, types, key and indexes. The
+    /// first `attach` writes the claims, in one transaction, and only over
+    /// empty namespaces, so the indexes cover every row from the start.
+    /// Later ones compare them byte for byte and fail with
+    /// [`Error::Schema`] on any difference: `ql` does not migrate schemas,
+    /// and reading rows with a schema that differs from the one they were
+    /// written with returns wrong values without any error.
+    ///
+    /// A claimed namespace refuses the raw `put`, `delete` and
+    /// `delete_range` with [`crate::Error::NamespaceOwned`], so the rows and
+    /// the index entries can only change together, through `ql`. Raw reads
+    /// still work. Claims are never removed, and tables can be added to a
+    /// schema later: an `attach` with a new table claims only that one.
+    ///
+    /// When every claim is already stored, `attach` only reads, so it also
+    /// works on a database that cannot be written.
+    pub fn attach(&self, db: &crate::Db) -> Result<()> {
+        let claims = self.claims();
+        let missing = {
+            let r = db.begin_read();
+            let mut missing = false;
+            for (ns, record, owner) in &claims {
+                match r.get(CATALOG_NS, &[OWNED_TAG, *ns])? {
+                    Some(stored) => same_claim(*ns, owner, &stored, record)?,
+                    None => missing = true,
+                }
+            }
+            missing
+        };
+        if missing {
+            // Checked again inside the write transaction: another writer may
+            // have claimed something since the read.
+            let mut tx = db.begin_write()?;
+            for (ns, record, owner) in &claims {
+                match tx.get(CATALOG_NS, &[OWNED_TAG, *ns])? {
+                    Some(stored) => same_claim(*ns, owner, &stored, record)?,
+                    None => {
+                        if tx.scan_open(*ns, &[], None)?.next()?.is_some() {
+                            return Err(Error::Schema(format!(
+                                "ns {ns}, declared for {owner}, already holds rows that ql did not write; \
+                                 ql only claims an empty namespace, so that its indexes cover every row"
+                            )));
+                        }
+                        tx.put_raw(CATALOG_NS, &[OWNED_TAG, *ns], record)?;
+                    }
+                }
+            }
+            tx.commit()?;
+            db.forget_catalog();
+        }
+        let mut attached = db.ql_tables();
+        for t in &self.tables {
+            match attached.iter_mut().find(|(ns, _)| *ns == t.ns) {
+                Some(slot) => slot.1 = t.record.clone(),
+                None => attached.push((t.ns, t.record.clone())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every namespace this schema uses, with the record that claims it and
+    /// a description for error messages.
+    fn claims(&self) -> Vec<(u8, Vec<u8>, String)> {
+        let mut out = Vec::new();
+        for t in &self.tables {
+            out.push((t.ns, t.record.clone(), format!("table `{}`", t.name)));
+            for ix in &t.indexes {
+                let mut record = alloc::vec![RECORD_INDEX, t.ns];
+                put_str(&mut record, &ix.name);
+                out.push((ix.ns, record, format!("index `{}.{}`", t.name, ix.name)));
+            }
+        }
+        out
+    }
+
     /// Parses and compiles one statement. The result can be run any number
     /// of times without parsing again.
     pub fn prepare(&self, src: &str) -> Result<Statement> {
@@ -552,5 +652,78 @@ fn parse_table(p: &mut Parser) -> Result<Table> {
         indexes.push(Index { name: iname, ns: ins, columns: positions });
     }
     let starts = starts_of(&columns, key_len);
-    Ok(Table { name, ns, columns, key_len, indexes, starts })
+    let record = table_record(&name, &columns, key_len, &indexes);
+    Ok(Table { name, ns, columns, key_len, indexes, starts, record })
+}
+
+/// First byte of a catalog record: what claimed the namespace.
+const RECORD_TABLE: u8 = 0;
+const RECORD_INDEX: u8 = 1;
+
+fn put_varint(out: &mut Vec<u8>, n: u64) {
+    let mut buf = [0u8; 10];
+    let len = varint::write(&mut buf, n);
+    out.extend_from_slice(&buf[..len]);
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_varint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// The catalog record of a table. Everything that changes how its rows or
+/// its index entries are encoded or read is in it, and the names too: a
+/// renamed column reads the same bytes, but every query written against the
+/// old name now means something else.
+fn table_record(name: &str, columns: &[Column], key_len: usize, indexes: &[Index]) -> Vec<u8> {
+    let mut r = alloc::vec![RECORD_TABLE];
+    put_str(&mut r, name);
+    put_varint(&mut r, key_len as u64);
+    put_varint(&mut r, columns.len() as u64);
+    for c in columns {
+        r.push(c.ty.tag());
+        put_str(&mut r, &c.name);
+    }
+    put_varint(&mut r, indexes.len() as u64);
+    for ix in indexes {
+        r.push(ix.ns);
+        put_str(&mut r, &ix.name);
+        put_varint(&mut r, ix.columns.len() as u64);
+        for &c in &ix.columns {
+            put_varint(&mut r, c as u64);
+        }
+    }
+    r
+}
+
+/// What a stored record claims `ns` for, as far as it can be read.
+fn describe_claim(record: &[u8]) -> String {
+    let name = |b: &[u8]| {
+        varint::read(b)
+            .and_then(|(len, n)| b.get(n..n.checked_add(usize::try_from(len).ok()?)?))
+            .and_then(|s| core::str::from_utf8(s).ok())
+            .map(String::from)
+    };
+    match record {
+        [RECORD_TABLE, rest @ ..] => match name(rest) {
+            Some(t) => format!("table `{t}`, declared differently"),
+            None => String::from("a table declared differently"),
+        },
+        [RECORD_INDEX, table_ns, rest @ ..] => match name(rest) {
+            Some(ix) => format!("index `{ix}` of the table in ns {table_ns}"),
+            None => format!("an index of the table in ns {table_ns}"),
+        },
+        _ => String::from("something that is not a ql table or index"),
+    }
+}
+
+fn same_claim(ns: u8, owner: &str, stored: &[u8], record: &[u8]) -> Result<()> {
+    if stored == record {
+        return Ok(());
+    }
+    Err(Error::Schema(format!(
+        "ns {ns} is declared for {owner}, but the database holds it for {}; \
+         ql does not migrate schemas, so open it with the schema it was written with",
+        describe_claim(stored)
+    )))
 }

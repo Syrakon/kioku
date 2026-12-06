@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::freelist::Freelist;
 use crate::header::{Geometry, FORMAT_MAJOR, MAX_PAGE_SIZE, MIN_PAGE_SIZE, FLAG_ENCRYPTED};
-use crate::index::{index_key, primary_of, IndexDef, CATALOG_NS, INDEX_NS_BASE};
+use crate::index::{index_key, primary_of, IndexDef, CATALOG_NS, INDEX_NS_BASE, OWNED_TAG};
 use crate::meta::{Meta, MetaSlot};
 use crate::page::ValidPage;
 use crate::pager::Pager;
@@ -266,8 +266,9 @@ pub struct Db {
     /// justo debajo.
     indexes: Mutex<Vec<IndexDef>>,
     /// Pares `(id, ns)` que el catálogo DURABLE declara, leídos del fichero
-    /// —no de `indexes`— la primera vez que alguien escribe. `None` mientras
-    /// no se hayan leído todavía.
+    /// —no de `indexes`— la primera vez que alguien escribe, junto con los
+    /// espacios de claves que una capa superior reclama (`Catalog::owned`).
+    /// `None` mientras no se hayan leído todavía.
     ///
     /// **Por qué existe.** `indexes` arranca vacío en CADA apertura y solo
     /// lo puebla `define_index`, que exige un `extract` que el fichero no
@@ -316,7 +317,12 @@ pub struct Db {
     /// leyendo), y si el catálogo no se deja leer, el error sale por donde
     /// tiene que salir: la ESCRITURA que necesitaba saberlo falla, y este
     /// campo se queda en `None` para que la siguiente lo reintente.
-    catalog_indexes: Mutex<Option<Vec<(u8, u8)>>>,
+    catalog_indexes: Mutex<Option<Catalog>>,
+    /// Tablas de `ql` que `Schema::attach` ha verificado contra el catálogo
+    /// en esta apertura: su `ns` y el registro que las describe. Una
+    /// sentencia solo se ejecuta si su tabla está aquí con el mismo registro.
+    #[cfg(feature = "ql")]
+    ql_tables: Mutex<Vec<(u8, Vec<u8>)>>,
 }
 
 /// Estado que sobrevive entre transacciones de escritura: la lista de libres
@@ -1064,6 +1070,8 @@ impl Db {
             // `catalog_indexes` corrige — ver su comentario. Ni `create` ni
             // `open` tocan el catálogo: se lee en la primera escritura.
             catalog_indexes: Mutex::new(None),
+            #[cfg(feature = "ql")]
+            ql_tables: Mutex::new(Vec::new()),
         }
     }
 
@@ -1433,6 +1441,11 @@ impl<'db> ReadTxn<'db> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
     }
 
+    #[cfg(feature = "ql")]
+    pub(crate) fn db(&self) -> &'db Db {
+        self.db
+    }
+
     /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
     #[cfg(feature = "ql")]
     pub(crate) fn scan_open(&self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<crate::tree::Cursor<'_, Self>> {
@@ -1584,14 +1597,45 @@ impl PageSource for WriteTxn<'_> {
 /// registro SIEMPRE mide 6 bytes o más (`IndexDef::encode`), así que nada
 /// fuera de esa forma describe un índice y saltárselo no puede perderse
 /// ninguno de verdad.
-fn read_catalog_indexes<S: PageSource>(src: &S, root: PageNo) -> Result<Vec<(u8, u8)>> {
-    let mut out = Vec::new();
+///
+/// Recorre después el rango `[OWNED_TAG, OWNED_TAG + 1)`, donde una capa
+/// superior reclama sus espacios de claves (ver `index::OWNED_TAG`), con el
+/// mismo criterio: solo una clave de dos bytes con un `ns` de usuario puede
+/// ser una reclamación, y lo demás se salta.
+fn read_catalog_indexes<S: PageSource>(src: &S, root: PageNo) -> Result<Catalog> {
+    let mut out = Catalog::default();
     let mut cursor = crate::tree::Cursor::new(src, root, CATALOG_NS, &[], &[INDEX_NS_BASE])?;
     while let Some((key, record)) = cursor.next()? {
         let (&[id], Some(ns)) = (&key[..], IndexDef::stored_ns(&record)) else { continue };
-        out.push((id, ns));
+        out.indexes.push((id, ns));
+    }
+    let mut cursor = crate::tree::Cursor::new(src, root, CATALOG_NS, &[OWNED_TAG], &[OWNED_TAG + 1])?;
+    while let Some((key, _)) = cursor.next()? {
+        if let &[OWNED_TAG, ns] = &key[..]
+            && ns != CATALOG_NS
+            && ns < INDEX_NS_BASE
+        {
+            out.owned |= 1u128 << ns;
+        }
     }
     Ok(out)
+}
+
+/// Lo que el catálogo declara y el motor necesita para negarse a escribir.
+/// Ver `Db::catalog_indexes`.
+#[derive(Default)]
+struct Catalog {
+    /// Pares `(id, ns)` de los índices del núcleo.
+    indexes: Vec<(u8, u8)>,
+    /// Espacios de claves que una capa superior reclama: el bit `ns`. Los
+    /// espacios de usuario van de 1 a 127, así que caben en 128 bits.
+    owned: u128,
+}
+
+impl Catalog {
+    fn owns(&self, ns: u8) -> bool {
+        ns < INDEX_NS_BASE && self.owned & (1u128 << ns) != 0
+    }
 }
 
 impl Drop for ReadTxn<'_> {
@@ -2413,7 +2457,7 @@ impl<'db> WriteTxn<'db> {
     /// candado durante la lectura evita que dos escrituras la hagan a la
     /// vez; no puede haber bloqueo mutuo, porque nada por debajo (`Pager`,
     /// `tree`) conoce este campo.
-    fn with_catalog<T>(&self, f: impl FnOnce(&[(u8, u8)]) -> Result<T>) -> Result<T> {
+    fn with_catalog<T>(&self, f: impl FnOnce(&Catalog) -> Result<T>) -> Result<T> {
         let mut slot = self.db.catalog_indexes.lock().unwrap();
         let catalog = match slot.take() {
             Some(c) => c,
@@ -2439,9 +2483,17 @@ impl<'db> WriteTxn<'db> {
     ///
     /// Una base sin índices no paga nada de esto más allá del recorrido
     /// único: el catálogo está vacío y el bucle no llega a ejecutarse.
-    fn refuse_undeclared(&self, ns: u8, declared: &[IndexDef]) -> Result<()> {
+    ///
+    /// Rechaza también, con `Error::NamespaceOwned`, un `ns` que una capa
+    /// superior reclama en el catálogo, salvo que escriba la propia capa
+    /// (`owner`). Va en la misma pasada para no tomar el candado dos veces
+    /// en cada escritura.
+    fn refuse_undeclared(&self, ns: u8, declared: &[IndexDef], owner: bool) -> Result<()> {
         self.with_catalog(|catalog| {
-            for (id, indexed_ns) in catalog {
+            if !owner && catalog.owns(ns) {
+                return Err(Error::NamespaceOwned { ns });
+            }
+            for (id, indexed_ns) in &catalog.indexes {
                 if *indexed_ns == ns && !declared.iter().any(|d| d.id == *id) {
                     return Err(Error::IndexNotDeclared { id: *id, ns });
                 }
@@ -2450,11 +2502,21 @@ impl<'db> WriteTxn<'db> {
         })
     }
 
-    /// ¿Declara el catálogo algún índice sobre `ns`, lo tenga registrado
-    /// esta apertura o no? Es la pregunta que necesita `delete_range`, que
-    /// rechaza igual en los dos casos — ver su comentario.
-    fn catalog_indexes_namespace(&self, ns: u8) -> Result<bool> {
-        self.with_catalog(|catalog| Ok(catalog.iter().any(|(_, n)| *n == ns)))
+    /// La comprobación de `delete_range`: rechaza `ns` si tiene algún índice,
+    /// registrado en esta apertura o solo declarado en el catálogo (ver su
+    /// comentario), y si una capa superior lo reclama y no es ella quien
+    /// borra (`owner`).
+    fn refuse_range(&self, ns: u8, owner: bool) -> Result<()> {
+        let registered = !self.db.indexes_for(ns).is_empty();
+        self.with_catalog(|catalog| {
+            if !owner && catalog.owns(ns) {
+                return Err(Error::NamespaceOwned { ns });
+            }
+            if registered || catalog.indexes.iter().any(|(_, n)| *n == ns) {
+                return Err(Error::DeleteRangeIndexed { ns });
+            }
+            Ok(())
+        })
     }
 
     /// Escritura sin mantenimiento de índices. `put` (más abajo) la envuelve
@@ -2481,7 +2543,7 @@ impl<'db> WriteTxn<'db> {
             return Err(Error::ReservedNamespace { ns });
         }
         let defs = self.db.indexes_for(ns);
-        self.refuse_undeclared(ns, &defs)?;
+        self.refuse_undeclared(ns, &defs, false)?;
         if !defs.is_empty() {
             return self.put(ns, key, value);
         }
@@ -2586,6 +2648,18 @@ impl<'db> WriteTxn<'db> {
     /// cosas un cambio de la forma pública de `Error` fuera del alcance de
     /// esta ronda.
     pub fn put(&mut self, ns: u8, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_as(ns, key, value, false)
+    }
+
+    /// `put` para la capa que reclama `ns` en el catálogo: mismas
+    /// comprobaciones y mismo mantenimiento de índices del núcleo, salvo el
+    /// rechazo de `Error::NamespaceOwned`.
+    #[cfg(feature = "ql")]
+    pub(crate) fn put_owned(&mut self, ns: u8, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_as(ns, key, value, true)
+    }
+
+    fn put_as(&mut self, ns: u8, key: &[u8], value: &[u8], owner: bool) -> Result<()> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
@@ -2594,7 +2668,7 @@ impl<'db> WriteTxn<'db> {
         // índices": esa lista vacía puede significar que esta apertura no
         // declaró los suyos, y entonces el atajo es justo el que guarda la
         // fila sin indexar. Ver `Db::catalog_indexes`.
-        self.refuse_undeclared(ns, &defs)?;
+        self.refuse_undeclared(ns, &defs, owner)?;
         if defs.is_empty() {
             return self.put_raw(ns, key, value);
         }
@@ -2695,6 +2769,16 @@ impl<'db> WriteTxn<'db> {
     /// dentro de la misma transacción. Mismo contrato de error que `put`:
     /// abandona la transacción si devuelve `Err`.
     pub fn delete(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
+        self.delete_as(ns, key, false)
+    }
+
+    /// `delete` para la capa que reclama `ns`. Ver `put_owned`.
+    #[cfg(feature = "ql")]
+    pub(crate) fn delete_owned(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
+        self.delete_as(ns, key, true)
+    }
+
+    fn delete_as(&mut self, ns: u8, key: &[u8], owner: bool) -> Result<bool> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
@@ -2703,7 +2787,7 @@ impl<'db> WriteTxn<'db> {
         // apertura que no declara sus índices borra la fila y deja su
         // entrada de índice apuntando a una clave primaria que ya no
         // existe. Ver `Db::catalog_indexes`.
-        self.refuse_undeclared(ns, &defs)?;
+        self.refuse_undeclared(ns, &defs, owner)?;
         if !defs.is_empty()
             && let Some(old) = self.get(ns, key)?
         {
@@ -2717,15 +2801,14 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// `delete_range` with an optional upper bound; `None` runs to the end of
-    /// `ns`. Same checks, same subtree unlink.
+    /// `ns`. Same checks, same subtree unlink, but called by the layer that
+    /// owns `ns`, so `Error::NamespaceOwned` does not apply.
     #[cfg(feature = "ql")]
     pub(crate) fn delete_range_open(&mut self, ns: u8, from: &[u8], to: Option<&[u8]>) -> Result<()> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
-        if !self.db.indexes_for(ns).is_empty() || self.catalog_indexes_namespace(ns)? {
-            return Err(Error::DeleteRangeIndexed { ns });
-        }
+        self.refuse_range(ns, true)?;
         let (a, b) = (scoped(ns, from), scoped_end(ns, to)?);
         let root = self.with_reserve(|tx| crate::tree::delete_range(tx, tx.meta.root, &a, &b))?;
         self.meta.root = root;
@@ -2809,9 +2892,7 @@ impl<'db> WriteTxn<'db> {
         if ns == CATALOG_NS || ns >= INDEX_NS_BASE {
             return Err(Error::ReservedNamespace { ns });
         }
-        if !self.db.indexes_for(ns).is_empty() || self.catalog_indexes_namespace(ns)? {
-            return Err(Error::DeleteRangeIndexed { ns });
-        }
+        self.refuse_range(ns, false)?;
         let (a, b) = (scoped(ns, from), scoped(ns, to));
         // Con la reserva abierta: desenganchar un subárbol reescribe el
         // camino hasta la raíz, así que esto ASIGNA aunque su efecto sea
@@ -2849,6 +2930,11 @@ impl<'db> WriteTxn<'db> {
     /// con corrupción, y un `.expect` ahí sería un pánico de la API pública.
     pub fn scan(&self, ns: u8, from: &[u8], to: &[u8]) -> Result<crate::tree::Cursor<'_, Self>> {
         crate::tree::Cursor::new(self, self.meta.root, ns, from, to)
+    }
+
+    #[cfg(feature = "ql")]
+    pub(crate) fn db(&self) -> &'db Db {
+        self.db
     }
 
     /// `scan` with an optional upper bound; `None` runs to the end of `ns`.
@@ -3717,6 +3803,22 @@ impl Db {
     /// que se definieron.
     fn indexes_for(&self, ns: u8) -> Vec<IndexDef> {
         self.indexes.lock().unwrap().iter().copied().filter(|d| d.ns == ns).collect()
+    }
+
+    /// Descarta la copia del catálogo para que la siguiente escritura lo
+    /// vuelva a leer. Lo llama `ql` tras confirmar una transacción que
+    /// reclama espacios de claves: sin esto, esta misma apertura seguiría
+    /// dejando pasar escrituras crudas sobre ellos hasta reabrir.
+    #[cfg(feature = "ql")]
+    pub(crate) fn forget_catalog(&self) {
+        *self.catalog_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Ver `Db::ql_tables`. Un candado envenenado no deja la lista a medias
+    /// (cada cambio es un `push` o una sustitución), así que se recupera.
+    #[cfg(feature = "ql")]
+    pub(crate) fn ql_tables(&self) -> MutexGuard<'_, Vec<(u8, Vec<u8>)>> {
+        self.ql_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

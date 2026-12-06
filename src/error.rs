@@ -142,6 +142,16 @@ pub enum Error {
     /// `delete_raw`, que no pasan por aquí, así que cerrar la puerta pública
     /// no le quita nada a él.
     ReservedNamespace { ns: u8 },
+    /// Escritura por la API cruda (`put`, `delete`, `delete_range`) sobre un
+    /// espacio de claves que el catálogo declara propiedad de una capa
+    /// superior — hoy, una tabla o un índice de `ql`. Esa capa mantiene
+    /// invariantes que la API cruda no conoce: la forma de cada fila según su
+    /// esquema y las entradas de sus índices, que viven en otro espacio.
+    /// Una escritura cruda dejaría el índice divergiendo en silencio, el
+    /// mismo defecto que `IndexNotDeclared` cierra para los índices del
+    /// núcleo. Leer sigue permitido. Se decide contra el catálogo en disco,
+    /// así que rige también en un proceso compilado sin la capa.
+    NamespaceOwned { ns: u8 },
     KeyTooLarge { len: u32, max: u32 },
     /// No queda espacio direccionable: el fichero alcanzó 2^32 páginas.
     Full,

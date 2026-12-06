@@ -27,8 +27,15 @@ const SCHEMA: &str = r#"
     }
 "#;
 
-fn db() -> Db {
+fn bare_db() -> Db {
     Db::create(Box::new(MemStorage::new()), Options::default()).unwrap()
+}
+
+/// A new database with `sc` attached.
+fn db(sc: &Schema) -> Db {
+    let db = bare_db();
+    sc.attach(&db).unwrap();
+    db
 }
 
 fn schema() -> Schema {
@@ -75,7 +82,7 @@ fn the_encoding_matches_the_hand_written_one() {
     // Key: ts u64 BE, shard u16 BE. Value: status raw byte, lat varint,
     // path length-prefixed. The same bytes a caller would write by hand.
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     insert_req(&db, &sc, [(0x0102, 7, 2, 300, "/a")]);
     let r = db.begin_read();
     let mut key = 0x0102u64.to_be_bytes().to_vec();
@@ -87,7 +94,7 @@ fn the_encoding_matches_the_hand_written_one() {
 #[test]
 fn a_full_key_is_a_get_and_returns_the_row() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     insert_req(&db, &sc, [(10, 1, 0, 5, "/x"), (10, 2, 2, 6, "/y")]);
     let q = sc.prepare("from req where ts = $1 and shard = 2").unwrap();
     assert_eq!(q.explain(), "get ns 1");
@@ -98,7 +105,7 @@ fn a_full_key_is_a_get_and_returns_the_row() {
 #[test]
 fn ranges_on_the_key_return_exactly_the_rows_inside() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     let rows: Vec<_> = (0..50u64).map(|i| (i * 10, i % 3, 0, i, "/")).collect();
     insert_req(&db, &sc, rows.clone());
     let ts = |q: &str, p: &[Value<'_>]| -> Vec<u64> {
@@ -121,7 +128,7 @@ fn ranges_on_the_key_return_exactly_the_rows_inside() {
 #[test]
 fn filter_tests_each_row_of_the_range() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     insert_req(&db, &sc, (0..20u64).map(|i| (i, 0, i % 4, i * 10, "/p")));
     let q = sc.prepare("from req where ts < 12 filter status = 2 or lat >= 110").unwrap();
     assert_eq!(q.explain(), "scan ns 1, bounded + filter on every row");
@@ -157,7 +164,7 @@ fn where_rejects_what_the_key_cannot_serve() {
 #[test]
 fn parameters_are_type_checked_at_run_time() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     let q = sc.prepare("from req where ts = $1 and shard = $2").unwrap();
     let r = db.begin_read();
     let bad = |p: &[Value<'_>]| match q.query(&r, p) {
@@ -174,7 +181,7 @@ fn parameters_are_type_checked_at_run_time() {
 #[test]
 fn string_and_signed_keys_keep_their_order() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     let ins = sc.prepare("insert users ($1, $2, 30, $3, false, x\"00ff\")").unwrap();
     let names = ["", "a", "a\0", "a\0b", "ab", "b", "\0"];
     let mut tx = db.begin_write().unwrap();
@@ -209,7 +216,7 @@ fn string_and_signed_keys_keep_their_order() {
 #[test]
 fn indexes_follow_updates_and_deletes() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     let ins = sc.prepare("insert users ($1, $2, $3, 0, false, x\"\")").unwrap();
     let del = sc.prepare("delete users where tenant = $1 and name = $2").unwrap();
     assert_eq!(del.explain(), "delete ns 3 + get ns 3 + 2 index entr(y/ies)");
@@ -250,7 +257,7 @@ fn indexes_follow_updates_and_deletes() {
 #[test]
 fn delete_with_a_range_unlinks_it() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     insert_req(&db, &sc, (0..100u64).map(|i| (i, 0, 0, 0, "")));
     let del = sc.prepare("delete req where ts < $1").unwrap();
     assert_eq!(del.explain(), "delete_range ns 1, bounded");
@@ -271,7 +278,7 @@ fn delete_with_a_range_unlinks_it() {
 #[test]
 fn reads_and_writes_go_through_the_right_entry_point() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     let r = db.begin_read();
     let ins = sc.prepare("insert req (1, 1, 1, 1, \"\")").unwrap();
     assert!(matches!(ins.query(&r, &[]), Err(Error::Invalid(_))));
@@ -284,11 +291,13 @@ fn reads_and_writes_go_through_the_right_entry_point() {
 #[test]
 fn a_row_that_does_not_match_the_schema_is_a_decode_error() {
     let sc = schema();
-    let db = db();
+    let db = db(&sc);
     let mut tx = db.begin_write().unwrap();
     let mut key = 5u64.to_be_bytes().to_vec();
     key.extend_from_slice(&0u16.to_be_bytes());
-    tx.put(1, &key, &[0, 0x80]).unwrap(); // lat varint never ends
+    // The raw `put` refuses a namespace ql owns; a damaged page is the only
+    // way such a row gets there, and `put_owned` stands in for it.
+    tx.put_owned(1, &key, &[0, 0x80]).unwrap(); // lat varint never ends
     tx.commit().unwrap();
     let q = sc.prepare("from req all filter lat = 1").unwrap();
     let r = db.begin_read();
@@ -322,7 +331,7 @@ fn random_ranges_match_a_sorted_model() {
         "table t ns 1 key (a u8, b str, c i64, d bytes) { v u8 }",
     )
     .unwrap();
-    let db = db();
+    let db = db(&sc);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = move |n: u64| {
         seed ^= seed << 13;
@@ -437,4 +446,136 @@ fn random_ranges_match_a_sorted_model() {
             .collect();
         assert_eq!(got, want, "{q} with {params:?}");
     }
+}
+
+fn schema_error(r: super::Result<()>) -> String {
+    match r {
+        Err(Error::Schema(m)) => m,
+        other => panic!("expected Error::Schema, got {other:?}"),
+    }
+}
+
+fn is_owned(r: crate::Result<impl core::fmt::Debug>, ns: u8) {
+    match r {
+        Err(crate::Error::NamespaceOwned { ns: got }) => assert_eq!(got, ns),
+        other => panic!("expected NamespaceOwned on ns {ns}, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_raw_api_cannot_write_where_ql_owns_the_namespace() {
+    let sc = schema();
+    let db = db(&sc);
+    let ins = sc.prepare("insert users ($1, $2, $3, $4, $5, $6)").unwrap();
+    let mut tx = db.begin_write().unwrap();
+    ins.execute(&mut tx, &[u(1), s("ana"), u(30), Value::Int(5), Value::Bool(false), Value::from(&b""[..])])
+        .unwrap();
+    // A table, one of its indexes, and a table without indexes.
+    for ns in [3, 4, 1] {
+        is_owned(tx.put(ns, b"k", b"v"), ns);
+        is_owned(tx.delete(ns, b"k"), ns);
+        is_owned(tx.delete_range(ns, b"", b"\xff"), ns);
+    }
+    // Namespaces nobody claimed are untouched.
+    tx.put(9, b"k", b"v").unwrap();
+    tx.commit().unwrap();
+    // Raw reads still work.
+    let r = db.begin_read();
+    for ns in [3, 4] {
+        let mut c = r.scan(ns, b"", b"\xff").unwrap();
+        assert!(c.next().unwrap().is_some());
+        assert!(c.next().unwrap().is_none());
+    }
+}
+
+#[test]
+fn the_claim_survives_reopening_without_attaching() {
+    let mem = alloc::sync::Arc::new(MemStorage::new());
+    let sc = schema();
+    {
+        let db = Db::create(Box::new(alloc::sync::Arc::clone(&mem)), Options::default()).unwrap();
+        sc.attach(&db).unwrap();
+    }
+    // A process that never heard of ql, or that skips `attach`.
+    let db = Db::open(Box::new(mem), Options::default()).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    is_owned(tx.put(1, b"k", b"v"), 1);
+    is_owned(tx.delete_range(5, b"", b"\xff"), 5);
+}
+
+#[test]
+fn attaching_takes_effect_on_a_catalog_already_read() {
+    let sc = schema();
+    let db = bare_db();
+    // The first write reads the catalog, before anything is claimed.
+    let mut tx = db.begin_write().unwrap();
+    tx.put(9, b"k", b"v").unwrap();
+    tx.commit().unwrap();
+    sc.attach(&db).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    is_owned(tx.put(1, b"k", b"v"), 1);
+}
+
+#[test]
+fn a_statement_needs_its_schema_attached() {
+    let sc = schema();
+    let db = bare_db();
+    let q = sc.prepare("from req all").unwrap();
+    let ins = sc.prepare("insert req (1, 2, 3, 4, \"/\")").unwrap();
+    let r = db.begin_read();
+    assert!(matches!(q.query(&r, &[]), Err(Error::Schema(_))));
+    drop(r);
+    let mut tx = db.begin_write().unwrap();
+    assert!(matches!(ins.execute(&mut tx, &[]), Err(Error::Schema(_))));
+}
+
+#[test]
+fn attaching_a_different_schema_fails() {
+    let sc = schema();
+    let db = db(&sc);
+    insert_req(&db, &sc, [(1, 1, 2, 3, "/a")]);
+    // Same shape, other type: `lat u32` becomes `lat u64`.
+    let retyped = Schema::parse(&SCHEMA.replace("lat    u32", "lat    u64")).unwrap();
+    let m = schema_error(retyped.attach(&db));
+    assert!(m.contains("ns 1") && m.contains("table `req`"), "{m}");
+    // A renamed column.
+    let renamed = Schema::parse(&SCHEMA.replace("path   str", "route  str")).unwrap();
+    schema_error(renamed.attach(&db));
+    // A table moved onto an index's namespace.
+    let moved = Schema::parse("table other ns 4 key (a u8) {}").unwrap();
+    let m = schema_error(moved.attach(&db));
+    assert!(m.contains("index `by_age`"), "{m}");
+    // A statement of a schema that failed to attach does not run, and the
+    // original still does.
+    let q = retyped.prepare("from req all").unwrap();
+    let r = db.begin_read();
+    assert!(matches!(q.query(&r, &[]), Err(Error::Schema(_))));
+    assert_eq!(run(&db, &sc.prepare("from req all").unwrap(), &[]).len(), 1);
+}
+
+#[test]
+fn attaching_again_and_adding_a_table_work() {
+    let sc = schema();
+    let db = db(&sc);
+    sc.attach(&db).unwrap();
+    let grown = Schema::parse(&alloc::format!("{SCHEMA} table extra ns 9 key (a u8) {{ b u8 }}")).unwrap();
+    grown.attach(&db).unwrap();
+    let ins = grown.prepare("insert extra (1, 2)").unwrap();
+    let mut tx = db.begin_write().unwrap();
+    ins.execute(&mut tx, &[]).unwrap();
+    is_owned(tx.put(9, b"k", b"v"), 9);
+}
+
+#[test]
+fn attaching_refuses_a_namespace_that_already_holds_rows() {
+    let sc = schema();
+    let db = bare_db();
+    let mut tx = db.begin_write().unwrap();
+    tx.put(4, b"stray", b"").unwrap(); // in what will be the index `by_age`
+    tx.commit().unwrap();
+    let m = schema_error(sc.attach(&db));
+    assert!(m.contains("ns 4") && m.contains("did not write"), "{m}");
+    // Nothing was claimed: the whole attach is one transaction.
+    let mut tx = db.begin_write().unwrap();
+    tx.put(1, b"k", b"v").unwrap();
 }

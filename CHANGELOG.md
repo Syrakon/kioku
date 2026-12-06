@@ -10,9 +10,14 @@
   vez a una sola primitiva (`get`, `scan`, el scan de un índice, `put` o
   `delete_range`), y lo que tendría que leer fuera de un rango de clave solo
   compila si se escribe `filter` o `all`. Las filas se guardan sin ninguna
-  sobrecarga por fila, y el esquema vive en el programa, no en el fichero. Los
-  índices declarados en el esquema se mantienen en la misma transacción.
-  Diseño y medidas en `docs/ql.md`.
+  sobrecarga por fila. `Schema::attach` guarda en el catálogo un registro por
+  tabla y por índice y, en cada apertura, comprueba que el esquema declarado
+  coincide con el guardado. Los índices declarados en el esquema se mantienen
+  en la misma transacción. Diseño y medidas en `docs/ql.md`.
+- `Error::NamespaceOwned`: `put`, `delete` y `delete_range` crudos fallan
+  sobre un espacio de claves que una capa superior (hoy, `ql`) reclama en el
+  catálogo. Leer sigue permitido. Así una escritura cruda no puede dejar
+  desfasados los índices de `ql`.
 
 ## 0.7.1
 

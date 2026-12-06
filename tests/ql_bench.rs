@@ -172,7 +172,7 @@ impl Bench {
     }
 
     fn cleanup(&self) {
-        for name in ["hand", "ql", "hand-ix", "ql-ix", "prune"] {
+        for name in ["hand", "ql", "ql-raw", "hand-ix", "ql-ix", "prune"] {
             let p = self.path(name);
             if p.exists() {
                 std::fs::remove_file(&p).unwrap();
@@ -227,6 +227,7 @@ fn ql_against_the_raw_api() {
         }
     };
     let write_ql = |db: &Db, st: &inro::ql::Statement| {
+        sc.attach(db).unwrap();
         for chunk in (0..b.n).collect::<Vec<_>>().chunks(1000) {
             let mut tx = db.begin_write().unwrap();
             for &i in chunk {
@@ -249,6 +250,7 @@ fn ql_against_the_raw_api() {
         .unwrap()
     };
     let (db_hand, db_ql) = (open("hand"), open("ql"));
+    sc.attach(&db_ql).unwrap();
 
     // ---- point get ------------------------------------------------------
     const GETS: u32 = 100_000;
@@ -361,6 +363,9 @@ fn ql_against_the_raw_api() {
             .map(|_| {
                 std::fs::copy(b.path(src), b.path("prune")).unwrap();
                 let db = open("prune");
+                if ql {
+                    sc.attach(&db).unwrap();
+                }
                 let t = Instant::now();
                 let mut tx = db.begin_write().unwrap();
                 if ql {
@@ -378,10 +383,30 @@ fn ql_against_the_raw_api() {
     let t_ql = prune("ql", true);
     line("prune half (delete_range), total", "µs", t_hand.as_nanos() as f64 / 1e3, t_ql.as_nanos() as f64 / 1e3);
     // The two files differ in shape (the ql one stores `client_ip` as a
-    // varint), so the raw call is also timed on the ql file: that separates
-    // what the layer costs from what the tree shape costs.
-    let t_same = prune("ql", false);
-    line("prune half, both on the ql file, total", "µs", t_same.as_nanos() as f64 / 1e3, t_ql.as_nanos() as f64 / 1e3);
+    // varint), so the raw call is also timed on a raw copy of the ql rows,
+    // written in the same order and batches: that separates what the layer
+    // costs from what the tree shape costs. The raw call cannot run on the
+    // ql file itself, which refuses raw writes.
+    {
+        let src = open("ql");
+        let dst = b.create("ql-raw");
+        let r = src.begin_read();
+        let mut c = r.scan(1, &[], &[0xFF; 11]).unwrap();
+        let mut done = false;
+        while !done {
+            let mut tx = dst.begin_write().unwrap();
+            for _ in 0..1000 {
+                let Some((k, v)) = c.next().unwrap() else {
+                    done = true;
+                    break;
+                };
+                tx.put(1, &k, &v).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+    }
+    let t_same = prune("ql-raw", false);
+    line("prune half, raw on a copy of the ql rows, total", "µs", t_same.as_nanos() as f64 / 1e3, t_ql.as_nanos() as f64 / 1e3);
 
     // ---- secondary index -------------------------------------------------
     // One run each: writing with an index is several times slower than
@@ -408,6 +433,7 @@ fn ql_against_the_raw_api() {
     let db_hand = open("hand-ix");
     db_hand.define_index(PATH_INDEX).unwrap();
     let db_ql = open("ql-ix");
+    sc.attach(&db_ql).unwrap();
     let lookups: Vec<u32> = (0..50).collect();
     let t_hand = best(|| {
         let r = db_hand.begin_read();
@@ -449,11 +475,12 @@ fn scan_loop_for_profiling() {
     let b = Bench { n: 200_000, dir: std::env::temp_dir() };
     let sc = Schema::parse(SCHEMA).unwrap();
     let db = b.create("profile");
+    sc.attach(&db).unwrap();
+    let ins = sc.prepare(&format!("insert req ({})", (1..=16).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "))).unwrap();
     for chunk in (0..b.n).collect::<Vec<_>>().chunks(1000) {
         let mut tx = db.begin_write().unwrap();
         for &i in chunk {
-            let (k, v) = hand_row(i);
-            tx.put(1, &k, &v).unwrap();
+            ins.execute(&mut tx, &ql_row(i)).unwrap();
         }
         tx.commit().unwrap();
     }

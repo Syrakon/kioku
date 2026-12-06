@@ -14,12 +14,14 @@
 //!   no version byte. The key is an order-preserving encoding of the key
 //!   columns, so a prefix of the key is a range of the tree; the value is
 //!   the other columns back to back, integers as varints.
-//! - The schema lives in the program, not in the file, like the extractor of
-//!   an [`IndexDef`](crate::IndexDef): a database written through `ql` costs
-//!   exactly the same bytes as one written by hand with the same encoding.
-//!   The flip side is that reading with a different schema is the caller's
-//!   mistake to avoid; the decoder reports truncated or malformed fields as
-//!   [`Error::Decode`] but cannot tell two schemas of the same shape apart.
+//! - [`Schema::attach`] checks the schema against the database, once per
+//!   open, before any statement runs. Each table and index claims its
+//!   namespace in the core catalog with a record that describes it; a schema
+//!   that differs from the stored one fails with [`Error::Schema`]. Rows carry
+//!   nothing extra.
+//! - The core refuses raw `put`, `delete` and `delete_range` on a claimed
+//!   namespace ([`crate::Error::NamespaceOwned`]), even in a process that
+//!   never attached, so a table and its indexes only change together.
 //! - Secondary indexes declared in the schema are maintained by `ql` itself
 //!   in their own namespace, inside the same write transaction. A table with
 //!   indexes cannot be pruned with a range `delete`, for the same reason the
@@ -170,6 +172,11 @@ pub enum Error {
     /// Stored bytes do not decode with this schema: truncated, malformed,
     /// or an index entry whose row is missing.
     Decode(&'static str),
+    /// The schema does not match the database: a table or index declared
+    /// differently from how the database stores it, a namespace that holds
+    /// rows `ql` did not write, or a statement on a table that was never
+    /// attached with [`Schema::attach`].
+    Schema(String),
     Db(crate::Error),
 }
 
@@ -192,6 +199,7 @@ impl fmt::Display for Error {
             Error::Invalid(msg) => f.write_str(msg),
             Error::Param { index, msg } => write!(f, "parameter ${}: {msg}", index + 1),
             Error::Decode(msg) => write!(f, "stored row does not match the schema: {msg}"),
+            Error::Schema(msg) => f.write_str(msg),
             Error::Db(e) => write!(f, "database error: {e:?}"),
         }
     }

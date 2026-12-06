@@ -48,6 +48,13 @@ impl Cur<'_, '_> {
 }
 
 impl<'t, 'db> Inner<'t, 'db> {
+    fn db(self) -> &'db crate::Db {
+        match self {
+            Inner::R(t) => t.db(),
+            Inner::W(t) => t.db(),
+        }
+    }
+
     fn get(self, ns: u8, key: &[u8]) -> crate::Result<Option<Vec<u8>>> {
         match self {
             Inner::R(t) => t.get(ns, key),
@@ -361,6 +368,20 @@ impl Statement {
             .collect()
     }
 
+    /// Fails unless [`Schema::attach`](super::Schema::attach) checked this
+    /// table against `db`. Once per statement run, never per row.
+    fn check_attached(&self, db: &crate::Db) -> Result<()> {
+        let t = &*self.table;
+        if db.ql_tables().iter().any(|(ns, record)| *ns == t.ns && *record == t.record) {
+            return Ok(());
+        }
+        Err(Error::Schema(alloc::format!(
+            "table `{}` is not attached to this database with this schema; \
+             call `Schema::attach` once after opening it",
+            t.name
+        )))
+    }
+
     /// Runs a `from` statement.
     pub fn query<'t, 'db, 's>(
         &'s self,
@@ -368,6 +389,7 @@ impl Statement {
         params: &[Value<'_>],
     ) -> Result<Rows<'t, 'db, 's>> {
         let tx = tx.into().0;
+        self.check_attached(tx.db())?;
         let args: Vec<Value<'static>> = self.check_args(params)?.into_iter().map(Value::into_owned).collect();
         let t = &self.table;
         let (state, limit) = match &self.plan {
@@ -427,6 +449,7 @@ impl Statement {
 
     /// Runs an `insert` or `delete` statement inside `tx`.
     pub fn execute(&self, tx: &mut WriteTxn<'_>, params: &[Value<'_>]) -> Result<Affected> {
+        self.check_attached(tx.db())?;
         let args = self.check_args(params)?;
         let t = &*self.table;
         match &self.plan {
@@ -447,12 +470,12 @@ impl Statement {
                             if old_entry == new_entry {
                                 continue;
                             }
-                            tx.delete(ix.ns, &old_entry)?;
+                            tx.delete_owned(ix.ns, &old_entry)?;
                         }
-                        tx.put(ix.ns, &new_entry, &[])?;
+                        tx.put_owned(ix.ns, &new_entry, &[])?;
                     }
                 }
-                tx.put(t.ns, &key, &value)?;
+                tx.put_owned(t.ns, &key, &value)?;
                 Ok(Affected::Rows(1))
             }
             Plan::DeleteKey { key } => {
@@ -465,10 +488,10 @@ impl Statement {
                 {
                     let old = Row { table: t, key: k.clone(), value: v };
                     for ix in &t.indexes {
-                        tx.delete(ix.ns, &entry_of_row(ix, &old)?)?;
+                        tx.delete_owned(ix.ns, &entry_of_row(ix, &old)?)?;
                     }
                 }
-                Ok(Affected::Rows(tx.delete(t.ns, &k)? as u64))
+                Ok(Affected::Rows(tx.delete_owned(t.ns, &k)? as u64))
             }
             Plan::DeleteRange { range } => {
                 if let Some((from, to)) = bounds(range, &args) {

@@ -23,6 +23,16 @@ pub const CATALOG_NS: u8 = 0x00;
 /// Primer espacio de claves reservado a índices. El índice `id` vive en
 /// `INDEX_NS_BASE | id`.
 pub const INDEX_NS_BASE: u8 = 0x80;
+/// Primer byte de las claves del catálogo que reclaman un espacio de claves
+/// para una capa superior: `[OWNED_TAG, ns]`. El valor es de la capa, y el
+/// núcleo no lo interpreta; solo la presencia de la clave cuenta, y basta
+/// para que `put`, `delete` y `delete_range` rechacen `ns` con
+/// `Error::NamespaceOwned`.
+///
+/// Las claves de índice del catálogo son `[id]` con `id < INDEX_NS_BASE`, así
+/// que este prefijo no se cruza con ellas, y `read_catalog_indexes` de una
+/// versión anterior, que recorre solo `[0x00, INDEX_NS_BASE)`, no lo ve.
+pub(crate) const OWNED_TAG: u8 = INDEX_NS_BASE;
 
 /// Definición de un índice secundario. `Copy` a propósito: sin asignación y
 /// sin estado capturado.
