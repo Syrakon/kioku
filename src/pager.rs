@@ -3,6 +3,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Mutex, RwLock};
 
 use crate::crypto::Encryption;
@@ -10,17 +12,50 @@ use crate::header::Geometry;
 use crate::page::ValidPage;
 use crate::{PageNo, Result, Storage};
 
-/// Entrada de caché. `used` es un contador monótono, no un reloj: sirve solo
-/// para elegir la víctima menos usada recientemente.
+/// Hueco de la caché. `prev` y `next` enlazan los huecos ocupados en orden
+/// de uso, del más reciente al menos reciente; son índices en
+/// `Cache::slots`, con `NIL` como fin de lista. Índices y no punteros: la
+/// lista doblemente enlazada queda en código seguro, y un hueco liberado se
+/// reutiliza sin que la memoria de la caché pase nunca de `budget` huecos.
 ///
 /// Guarda una página YA VALIDADA, no los bytes crudos. Ver el comentario de
 /// `Pager::read` para el argumento entero: qué se amortiza con eso, y por
 /// qué la invalidación no cambia ni una línea al hacerlo.
-struct Entry {
+struct Slot {
     page_no: PageNo,
     page: ValidPage,
-    used: u64,
+    prev: u32,
+    next: u32,
 }
+
+/// Fin de lista en `Slot::prev`/`Slot::next` y en `Cache::head`/`tail`.
+const NIL: u32 = u32::MAX;
+
+/// Hash de un número de página para el mapa de la caché: una multiplicación
+/// por la constante de Fibonacci de 64 bits. SipHash, el de `HashMap` por
+/// defecto, cuesta varias veces más por búsqueda y protege contra un
+/// adversario que elige las claves para provocar colisiones; aquí las claves
+/// son números de página, y lo peor que consigue un fichero hecho para
+/// colisionar es una caché más lenta, nunca una respuesta equivocada ni más
+/// memoria que `budget` entradas.
+#[derive(Default)]
+struct PageHasher(u64);
+
+impl core::hash::Hasher for PageHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type PageMap = HashMap<PageNo, u32, BuildHasherDefault<PageHasher>>;
 
 /// Lectura y escritura de páginas con una caché de tamaño fijo.
 ///
@@ -81,10 +116,22 @@ pub struct Pager {
 /// 2. **Ninguna entrada es más vieja que la última escritura de su página.**
 ///    `invalidate` sube `epoch` en cada escritura; un relleno que empezó
 ///    (`lookup` que falló) antes de esa subida no entra.
+///
+/// Búsqueda, relleno y desalojo son O(1): un mapa de número de página a
+/// hueco y una lista doblemente enlazada en orden de uso, que da la víctima
+/// LRU exacta en la cola. Antes era un `Vec` recorrido entero en cada
+/// búsqueda y en cada desalojo: con 1.024 páginas, cada acierto costaba más
+/// que lo que ahorraba (`docs/diseno-vectorial.md` §12).
 struct Cache {
-    entries: Vec<Entry>,
+    map: PageMap,
+    slots: Vec<Slot>,
+    /// Huecos de `slots` que una invalidación dejó libres, para reutilizar.
+    free: Vec<u32>,
+    /// Hueco usado más recientemente, o `NIL` si la caché está vacía.
+    head: u32,
+    /// Hueco usado menos recientemente: la próxima víctima.
+    tail: u32,
     budget: usize,
-    tick: u64,
     /// Contador de invalidaciones: sube con cada `Pager::write` y cada
     /// `Pager::truncate`. Un fallo de caché anota el valor que vio al
     /// fallar, y su relleno solo entra si nadie lo ha movido mientras tanto
@@ -107,12 +154,7 @@ impl Pager {
             storage,
             geometry: RwLock::new(geometry),
             pending: Mutex::new(Default::default()),
-            cache: Mutex::new(Cache {
-                entries: Vec::with_capacity(cache_pages),
-                budget: cache_pages,
-                tick: 0,
-                epoch: 0,
-            }),
+            cache: Mutex::new(Cache::new(cache_pages)),
             reads: AtomicU64::new(0),
             encryption: None,
         }
@@ -603,7 +645,7 @@ impl Pager {
 
     #[cfg(test)]
     pub fn cached_pages(&self) -> usize {
-        self.cache.lock().unwrap().entries.len()
+        self.cache.lock().unwrap().map.len()
     }
 
     /// Cuenta de páginas leídas expuesta a `Db::pages_read` (`tx.rs`), para
@@ -625,20 +667,36 @@ impl Pager {
     /// de uno que simplemente tira una entrada cualquiera.
     #[cfg(test)]
     pub fn is_cached(&self, page_no: PageNo) -> bool {
-        self.cache.lock().unwrap().entries.iter().any(|e| e.page_no == page_no)
+        self.cache.lock().unwrap().map.contains_key(&page_no)
     }
 }
 
 impl Cache {
+    fn new(budget: usize) -> Self {
+        // El presupuesto se reserva entero de una vez: ni el mapa ni los
+        // huecos crecen después, y la RAM de la caché queda fijada al abrir.
+        // Un presupuesto que no cabe en un índice de 32 bits (`NIL` incluido)
+        // se recorta: 2^32 - 1 páginas es más RAM de la que puede tener la
+        // máquina.
+        let budget = budget.min(NIL as usize);
+        Self {
+            map: PageMap::with_capacity_and_hasher(budget, Default::default()),
+            slots: Vec::with_capacity(budget),
+            free: Vec::new(),
+            head: NIL,
+            tail: NIL,
+            budget,
+            epoch: 0,
+        }
+    }
+
     /// Acierto: la página, con su uso refrescado. Fallo: el `epoch` vigente,
     /// que el llamante devuelve a `fill` con la página que lea del medio.
     fn lookup(&mut self, page_no: PageNo) -> core::result::Result<ValidPage, u64> {
-        self.tick += 1;
-        let tick = self.tick;
-        match self.entries.iter_mut().find(|e| e.page_no == page_no) {
-            Some(e) => {
-                e.used = tick;
-                Ok(e.page.clone())
+        match self.map.get(&page_no) {
+            Some(&i) => {
+                self.touch(i);
+                Ok(self.slots[i as usize].page.clone())
             }
             None => Err(self.epoch),
         }
@@ -653,7 +711,8 @@ impl Cache {
     ///   entonces era un `remove` de la primera coincidencia— se llevaba
     ///   una, y la otra seguía sirviendo el contenido viejo después de que
     ///   la página se reciclara: claves confirmadas que el escritor dejaba
-    ///   de ver. Se conserva la que ya estaba en vez de reemplazarla: las
+    ///   de ver. Con el mapa, una segunda entrada ni siquiera se puede
+    ///   representar. Se conserva la que ya estaba en vez de reemplazarla: las
     ///   dos son igual de válidas (ninguna escritura ha pasado desde
     ///   `seen`, o no se llegaría hasta aquí), y no tocarla es más barato.
     /// - **`epoch` se ha movido desde `seen`**: una escritura o un recorte
@@ -677,39 +736,112 @@ impl Cache {
         if self.budget == 0 || self.epoch != seen {
             return;
         }
-        self.tick += 1;
-        if let Some(e) = self.entries.iter_mut().find(|e| e.page_no == page_no) {
-            e.used = self.tick;
+        if let Some(&i) = self.map.get(&page_no) {
+            self.touch(i);
             return;
         }
-        if self.entries.len() >= self.budget {
-            let victim = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(i, _)| i);
-            if let Some(i) = victim {
-                self.entries.swap_remove(i);
-            }
-        }
-        self.entries.push(Entry { page_no, page, used: self.tick });
+        let i = if let Some(i) = self.free.pop() {
+            self.slots[i as usize] = Slot { page_no, page, prev: NIL, next: NIL };
+            i
+        } else if self.slots.len() < self.budget {
+            self.slots.push(Slot { page_no, page, prev: NIL, next: NIL });
+            (self.slots.len() - 1) as u32
+        } else {
+            // Llena y sin huecos libres: se reutiliza el de la víctima LRU.
+            // `tail` no es `NIL` aquí, porque `budget > 0` y todos los huecos
+            // están ocupados.
+            let i = self.tail;
+            self.unlink(i);
+            let victim = core::mem::replace(
+                &mut self.slots[i as usize],
+                Slot { page_no, page, prev: NIL, next: NIL },
+            );
+            self.map.remove(&victim.page_no);
+            i
+        };
+        self.map.insert(page_no, i);
+        self.push_front(i);
     }
 
-    /// Echa `page_no` y deja viejo todo relleno en curso. `retain` y no
-    /// `position` + `swap_remove`: con la invariante 1 nunca hay más de una
-    /// entrada, pero si algún día volviera a haberla, quitar solo la primera
-    /// es exactamente el defecto de la 0.5.0.
+    /// Echa `page_no` y deja viejo todo relleno en curso. Con el mapa no
+    /// puede haber dos entradas de la misma página (el defecto de la 0.5.0
+    /// era quitar solo la primera de dos), así que basta con quitar una.
     fn invalidate(&mut self, page_no: PageNo) {
         self.epoch += 1;
-        self.entries.retain(|e| e.page_no != page_no);
+        if let Some(i) = self.map.remove(&page_no) {
+            self.release(i);
+        }
     }
 
     /// Echa toda entrada desde `pages` en adelante, y deja viejo todo
-    /// relleno en curso por el mismo motivo que `invalidate`.
+    /// relleno en curso por el mismo motivo que `invalidate`. Recorre la
+    /// caché entera: un recorte es raro y no está en el camino de lectura.
     fn truncate(&mut self, pages: PageNo) {
         self.epoch += 1;
-        self.entries.retain(|e| e.page_no < pages);
+        let cut: Vec<u32> = self
+            .map
+            .iter()
+            .filter(|&(&page_no, _)| page_no >= pages)
+            .map(|(_, &i)| i)
+            .collect();
+        for i in cut {
+            let page_no = self.slots[i as usize].page_no;
+            self.map.remove(&page_no);
+            self.release(i);
+        }
+    }
+
+    /// Pasa el hueco `i`, ya en la lista, a la cabeza: el más reciente.
+    fn touch(&mut self, i: u32) {
+        if self.head != i {
+            self.unlink(i);
+            self.push_front(i);
+        }
+    }
+
+    /// Saca el hueco `i` de la lista y lo deja para reutilizar. La página
+    /// que guardaba se queda en el hueco hasta que otro relleno la pise: ya
+    /// no la alcanza ninguna búsqueda, porque el mapa no apunta a él, y
+    /// cuenta dentro de `budget` como cualquier otra, así que no pasa de la
+    /// RAM prometida.
+    fn release(&mut self, i: u32) {
+        self.unlink(i);
+        self.free.push(i);
+    }
+
+    fn unlink(&mut self, i: u32) {
+        let (prev, next) = {
+            let s = &self.slots[i as usize];
+            (s.prev, s.next)
+        };
+        if prev == NIL {
+            self.head = next;
+        } else {
+            self.slots[prev as usize].next = next;
+        }
+        if next == NIL {
+            self.tail = prev;
+        } else {
+            self.slots[next as usize].prev = prev;
+        }
+        let s = &mut self.slots[i as usize];
+        s.prev = NIL;
+        s.next = NIL;
+    }
+
+    fn push_front(&mut self, i: u32) {
+        let old = self.head;
+        {
+            let s = &mut self.slots[i as usize];
+            s.prev = NIL;
+            s.next = old;
+        }
+        if old == NIL {
+            self.tail = i;
+        } else {
+            self.slots[old as usize].prev = i;
+        }
+        self.head = i;
     }
 }
 
@@ -728,6 +860,29 @@ mod tests {
 
     fn pager(cache_pages: usize) -> Pager {
         Pager::new(Box::new(MemStorage::new()), geometry(), cache_pages)
+    }
+
+    impl Cache {
+        /// Páginas vivas recorriendo la lista desde la cabeza, de la más
+        /// reciente a la menos. Comprueba de paso que la lista y el mapa
+        /// cuentan lo mismo, que cada enlace hacia atrás deshace el de
+        /// delante y que la cola es el último hueco recorrido.
+        fn live(&self) -> alloc::vec::Vec<PageNo> {
+            let mut out = alloc::vec::Vec::new();
+            let (mut i, mut prev) = (self.head, NIL);
+            while i != NIL {
+                let s = &self.slots[i as usize];
+                assert_eq!(s.prev, prev, "enlace hacia atrás roto en el hueco {i}");
+                assert_eq!(self.map.get(&s.page_no), Some(&i), "la página {} no apunta a su hueco", s.page_no);
+                out.push(s.page_no);
+                assert!(out.len() <= self.slots.len(), "ciclo en la lista");
+                (prev, i) = (i, s.next);
+            }
+            assert_eq!(self.tail, prev, "la cola no es el último hueco");
+            assert_eq!(out.len(), self.map.len(), "lista y mapa no cuentan lo mismo");
+            assert!(self.map.len() <= self.budget);
+            out
+        }
     }
 
     impl Pager {
@@ -820,7 +975,7 @@ mod tests {
         };
         p.cache.lock().unwrap().fill(3, a, old.clone());
         p.cache.lock().unwrap().fill(3, b, old);
-        assert_eq!(p.cache.lock().unwrap().entries.iter().filter(|e| e.page_no == 3).count(), 1);
+        assert_eq!(p.cache.lock().unwrap().live().iter().filter(|&&n| n == 3).count(), 1);
 
         p.write(3, &marked_page(2)).unwrap();
         assert!(!p.is_cached(3), "una sola invalidacion tiene que dejar la pagina fuera");
@@ -916,6 +1071,63 @@ mod tests {
         assert!(p.is_cached(0), "la pagina tocada recientemente sobrevive");
         assert!(!p.is_cached(1), "la pagina menos usada se desaloja, no la mas vieja por insercion");
         assert!(p.is_cached(2), "la pagina recien insertada esta presente");
+    }
+
+    /// La caché contra un modelo LRU de referencia —un `Vec` en orden de
+    /// uso, la implementación lineal de antes— en una secuencia larga de
+    /// búsquedas, rellenos, invalidaciones y recortes con un generador fijo.
+    /// Tras cada paso, mismas páginas y en el mismo orden de uso; `live`
+    /// comprueba además los enlaces de la lista y el mapa.
+    #[test]
+    fn the_cache_matches_a_reference_lru_model() {
+        let page = ValidPage::parse(Arc::from(marked_page(0).into_boxed_slice()), 0).unwrap();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        for budget in [1usize, 2, 7, 64] {
+            let mut c = Cache::new(budget);
+            // De la más reciente a la menos reciente, como `live`.
+            let mut model: alloc::vec::Vec<PageNo> = alloc::vec::Vec::new();
+            for _ in 0..20_000 {
+                let n = next(3 * budget as u64 + 3) as PageNo;
+                match next(10) {
+                    0..=5 => match c.lookup(n) {
+                        Ok(_) => {
+                            let at = model.iter().position(|&m| m == n).unwrap();
+                            model.remove(at);
+                            model.insert(0, n);
+                        }
+                        Err(seen) => {
+                            assert!(!model.contains(&n));
+                            c.fill(n, seen, page.clone());
+                            model.insert(0, n);
+                            model.truncate(budget);
+                        }
+                    },
+                    6 => {
+                        // Relleno de una página que ya está: solo la refresca.
+                        if let Some(&m) = model.last() {
+                            c.fill(m, c.epoch, page.clone());
+                            model.pop();
+                            model.insert(0, m);
+                        }
+                    }
+                    7 | 8 => {
+                        c.invalidate(n);
+                        model.retain(|&m| m != n);
+                    }
+                    _ => {
+                        c.truncate(n);
+                        model.retain(|&m| m < n);
+                    }
+                }
+                assert_eq!(c.live(), model, "presupuesto {budget}");
+            }
+        }
     }
 
     #[test]

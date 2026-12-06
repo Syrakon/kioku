@@ -537,10 +537,37 @@ por registro, como FastScan), y en Rust estable eso es `unsafe`.
 **Lo que queda, D = 768:** estimación 540 µs, lectura del int8 para re-rank
 306 µs (43 `get` por consulta), PAYLOAD y SOURCES 139 µs (20 `get`). Cada
 `get` cuesta ~6,5 µs con 4 páginas de caché: dos fallos de ~3,3 µs, de los
-que ~2,2 son el CRC de la página de 4 KB y 0,7 el `pread`. Una caché mayor
-no ayuda tal como está: `Cache::lookup` es lineal y `fill` desaloja con
-otro recorrido, así que con 1.024 páginas el `get` baja a 0,96 fallos pero
-sube a 8,8 µs.
+que ~2,2 son el CRC de la página de 4 KB y 0,7 el `pread`. Con la caché
+lineal de entonces, una caché mayor no ayudaba: `Cache::lookup` recorría
+todas las entradas y `fill` desalojaba con otro recorrido, así que con
+1.024 páginas el `get` bajaba a 0,96 fallos pero subía a 8,8 µs.
+
+**Caché O(1).** `Cache` es ahora un mapa de página a hueco más una lista
+doblemente enlazada en orden de uso, con la víctima LRU exacta en la cola.
+Con 4 páginas no cambia nada (no hay recorrido que ahorrar). Con más, la
+caché por fin rinde (D = 768, con `profile`; las lecturas al almacenamiento
+son las mismas que con la lineal, lo que baja es el coste de cada acierto):
+
+| `cache_pages` | lecturas por consulta | rerank_read, lineal → O(1) | hits, lineal → O(1) |
+|---|---|---|---|
+| 4 | 122 | 303 → 321 µs | 140 → 150 µs |
+| 64 | 98 | 325 → 289 µs | 83 → 75 µs |
+| 256 | 72 | 337 → 244 µs | 69 → 54 µs |
+| 1.024 | 50 | 411 → 174 µs | 104 → 47 µs |
+| 4.096 | 39 | — → 161 µs | — → 28 µs |
+
+Sin `profile`, con la caché O(1):
+
+| D | `cache_pages` | p50 | consultas/s por hilo |
+|---|---|---|---|
+| 384 | 4 / 256 / 1.024 | 0,94 / 0,67 / 0,64 ms | 1.034 / 1.471 / 1.538 |
+| 768 | 4 / 256 / 1.024 | 1,06 / 0,91 / 0,82 ms | 929 / 1.050 / 1.199 |
+| 1024 | 4 / 256 / 1.024 / 4.096 | 1,52 / 1,14 / 1,10 / 1,02 ms | 649 / 869 / 895 / 951 |
+
+El recall no cambia. La caché cuesta `cache_pages` páginas por base
+abierta: 1.024 páginas son 4 MiB con páginas de 4 KB (D ≤ 768) y 8 MiB con
+las de 8 KB (D = 1024). `Options::default()` sigue en `cache_pages: 4`, la
+cifra de la RAM por base de §3.
 
 Lo que esto dice para la fase 5:
 
