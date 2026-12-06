@@ -1,0 +1,14 @@
+[project]
+name = "kioku-rivales"
+version = "0.1.0"
+description = "Benchmark de kioku contra sqlite-vec y LanceDB con embeddings reales"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy==2.5.5",
+    "pyarrow==26.0.1",
+    "sqlite-vec==0.1.9",
+    "lancedb==0.42.1",
+]
+
+[tool.uv]
+package = false

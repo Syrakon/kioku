@@ -2,3 +2,6 @@
 # Andamiaje interno de trabajo: no viaja al repo publicado.
 .superpowers/
 docs/superpowers/
+
+# Entorno de uv del benchmark contra rivales.
+bench/rivales/.venv/
