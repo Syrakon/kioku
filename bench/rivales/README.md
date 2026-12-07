@@ -107,9 +107,11 @@ frente a los datos sintéticos:
 - 0,98 con `nprobe` 160.
 
 Los rivales caen igual (LanceDB IVF_RQ, 0,927 a `nprobe` 40), así que es cosa
-del IVF sobre estos datos y no de la cuantización de kioku. Aun así, el
-`nprobe` por defecto está calibrado con datos sintéticos y aquí se queda
-corto.
+del IVF sobre estos datos y no de la cuantización de kioku: recorriendo las
+316 listas, kioku da 0,994. Tras esta medida el `nprobe` por defecto pasó de
+`nlist/8` (40) a `nlist/6` (53): 0,948 a ~1.020 consultas/s. Las tablas de
+arriba son de antes del cambio. Más detalle en la fase 5 de
+`docs/diseno-vectorial.md`.
 
 ## Límites de la comparación
 

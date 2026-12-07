@@ -272,9 +272,9 @@ mantenimiento escondido dentro de un `insert`.
   índice es plano y `count ≥ ivf_threshold`, o cuando `count` se ha
   duplicado desde el último entrenamiento. griu decide; kioku no entrena por
   su cuenta.
-- `nprobe` por defecto: `max(8, nlist / 8)`, recortado a `nlist` (40 de 316
-  listas con 100.000 vectores). Conservador a propósito hasta medir con
-  embeddings reales (fase 5): con los datos de la fase 3, 8 ya daba 0,955.
+- `nprobe` por defecto: `max(8, ⌈nlist / 6⌉)`, recortado a `nlist` (53 de
+  316 listas con 100.000 vectores). Fijado en la fase 5 con embeddings
+  reales; ver la fila de la fase 5 en §10.
 
 **Pregunta abierta para griu**: si preferís que el paso de plano a IVF sea
 automático al cruzar `ivf_threshold` dentro del `commit`, es poco código.
@@ -313,7 +313,7 @@ let hits = kioku::search(
     SearchOpts {
         k: 8,
         min_score: Some(0.55), // por debajo, no se devuelve
-        nprobe: None,          // None = max(8, nlist / 8); sin efecto en plano
+        nprobe: None,          // None = max(8, nlist / 6); sin efecto en plano
     },
 )?;
 // hits: Vec<Hit { base, id, score, uri, chunk, span, text, content_hash, indexed_at }>
@@ -510,7 +510,7 @@ necesita `Db` y por tanto `std`.
 | 2 ✅ | `Collection` plana: META, VECS, CODES, PAYLOAD, fuentes, `search` multi-base, umbral | Cumplido: recall@10 = 1,0 frente a fuerza bruta **sobre el int8** (la poda por cota no pierde nada). Frente a f32 se pedía ≥ 0,975 y se midió **0,964** (D = 384, 5.000 vectores anisótropos): son casi empates del int8, con peor pérdida de 0,0013 de coseno. Se decidió aceptar el int8 en vez de pasar a f16 (el doble de disco), y el criterio frente a f32 pasó a ser una pérdida ≤ 0,002; invariantes 1–6 en `check()`; inyección de fallos a mitad de `replace_source` sin estado intermedio visible |
 | 3 ✅ | IVF: `train`, asignación al insertar, `nprobe` | Cumplido: recall@10 **0,999** frente a la plana con 100.000 vectores (D = 128, nlist 316, nprobe 40); 0,955 con nprobe 8 y 0,986 con 16. Datos de dimensión intrínseca baja (racimos en 16 dimensiones proyectados a 128), con los parámetros fijados antes de medir. Con datos casi isótropos (5.000 racimos solapados) el recall cae a 0,18–0,67: ahí no hay vecinos significativamente más cercanos y ningún índice aproximado lo arregla. En release: entrenar 7,2 s, 4,4 ms por consulta IVF frente a 22 ms plana |
 | 4 ✅ | Medidas | Hecho con `cargo run --release --example medidas`, sobre datos sintéticos con la estructura de los de la fase 3. El recall con embeddings reales queda pendiente de que griu elija modelo. Disco y RAM en §9 y §3. Latencia con el fichero en la caché del sistema operativo y lecturas por consulta en la tabla de abajo |
-| 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4). Objetivo de rendimiento: **≥ 1.000 consultas/s en un solo hilo** (p50 ≤ 1 ms) con 100.000 vectores, IVF con el `nprobe` por defecto y recall@10 ≥ 0,99, a D = 384, 768 y 1024. En la fase 4 se midieron 170–240 |
+| 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4). Objetivo de rendimiento: **≥ 1.000 consultas/s en un solo hilo** (p50 ≤ 1 ms) con 100.000 vectores, IVF con el `nprobe` por defecto y recall@10 ≥ 0,99, a D = 384, 768 y 1024. En la fase 4 se midieron 170–240. **Con embeddings reales** (MiniLM, D = 384, `bench/rivales/`) las dos cosas a la vez no se alcanzan con este IVF: recorriendo todas las listas el recall es 0,994, así que lo que se pierde es la partición, no la cuantización; y llegar a 0,99 pide `nprobe` ≈ 250 de 316. Un k-means más largo (25 iteraciones, muestra ×4) da +0,004; 1.000 listas, +0,01 a igual velocidad con un entrenamiento 6 veces más largo. Se fija `nprobe` = ⌈nlist / 6⌉: 0,948 a ~1.020 consultas/s. A `nprobe` 40, de ~870 µs por consulta, 467 µs son las ~170 lecturas de VECS del re-rank y 269 µs el escaneo; abaratar el re-rank (opción pendiente) dejaría llegar a ~0,96 sin bajar de 1.000, y asignar cada vector a dos listas (SOAR), más |
 | 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | Fuera del alcance inicial. Los embeddings fallan con nombres exactos, identificadores y cifras, y es lo siguiente que griu va a echar en falta |
 
 **Fase 4, consultas** (k = 10, 200 consultas; la caché del sistema

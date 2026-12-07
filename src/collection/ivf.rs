@@ -99,11 +99,13 @@ impl Centroids {
     }
 }
 
-/// `nprobe` por defecto: un octavo de las listas, nunca menos de 8 (ni más
-/// que `nlist`). Fijado con `tests/collection.rs`
-/// (`ivf_recall_with_the_default_nprobe`); se revisa en la fase 5.
+/// `nprobe` por defecto: un sexto de las listas, nunca menos de 8 (ni más
+/// que `nlist`). Fijado en la fase 5 con embeddings reales (MiniLM, D = 384,
+/// 100.000 vectores, `bench/rivales/`): 53 de 316 listas da recall@10 ≈ 0,95
+/// por encima de 1.000 consultas/s en un hilo. Más recall pide subir
+/// `SearchOpts::nprobe` a costa de velocidad (0,98 con 160).
 pub fn default_nprobe(nlist: u32) -> u32 {
-    nlist.div_ceil(8).max(8).min(nlist)
+    nlist.div_ceil(6).max(8).min(nlist)
 }
 
 /// k-means de Lloyd sobre una muestra de vectores int8 (espacio rotado,
@@ -191,9 +193,10 @@ mod tests {
     fn default_nprobe_bounds() {
         assert_eq!(default_nprobe(1), 1);
         assert_eq!(default_nprobe(8), 8);
-        assert_eq!(default_nprobe(64), 8);
-        assert_eq!(default_nprobe(316), 40);
-        assert_eq!(default_nprobe(4096), 512);
+        assert_eq!(default_nprobe(48), 8);
+        assert_eq!(default_nprobe(64), 11);
+        assert_eq!(default_nprobe(316), 53);
+        assert_eq!(default_nprobe(4096), 683);
     }
 
     /// Tres nubes separadas: k-means con k = 3 tiene que encontrar un
