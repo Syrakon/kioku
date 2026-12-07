@@ -1,7 +1,8 @@
-# kioku: datos básicos
+# kioku: estado para empezar con griu
 
-Resumen corto para poner en contexto a otra persona o a otra IA. El detalle
-está en `diseno-vectorial.md`.
+Resumen para poner en contexto a otra persona o a otra IA antes de integrar
+kioku en griu. El detalle está en `diseno-vectorial.md`; el benchmark contra
+otros motores, en `bench/rivales/README.md`.
 
 ## Qué es
 
@@ -11,79 +12,128 @@ y su procedencia, así que toda respuesta se puede rastrear hasta su fuente. Es
 un fork de **inro** (motor clave-valor de mínimo consumo) y mantiene su
 criterio: gastar lo menos posible de disco, RAM y CPU.
 
-## Forma de uso
+## Forma de uso prevista
 
 - Muchas bases pequeñas en vez de una grande: una por proyecto y otra por
   tema dentro de él.
-- Cada base tiene hasta unos 100.000 vectores. Una base es un fichero y una
-  colección.
+- Una base es un fichero y una colección, de hasta unos 100.000 vectores.
 - Una consulta busca solo en las bases que le importan y aplica un umbral de
   relevancia: si nada es lo bastante relevante, no devuelve nada.
+
+## Qué espera kioku de quien lo usa
+
+kioku no sabe nada del modelo de embedding: recibe vectores `f32` ya
+calculados. Lo que griu tiene que darle o decidir:
+
+- **Al crear una base:** un nombre de modelo (texto libre), la dimensión
+  (cualquiera) y la métrica (`Cosine`, `Dot` o `L2`). Quedan fijados: insertar
+  o buscar con otra dimensión da error, y buscar a la vez en bases con modelo,
+  dimensión o métrica distintos da `ModelMismatch`, porque sus puntuaciones no
+  serían comparables.
+- **Cambios del modelo con el mismo nombre:** `set_probe(embedding)` guarda el
+  embedding de un texto canónico; más tarde, `probe_similarity(embedding)`
+  compara con el que produce el modelo actual. Qué umbral aceptar lo decide
+  griu.
+- **Umbral de relevancia:** `set_default_min_score` por base, o
+  `SearchOpts::min_score` por consulta. Depende del modelo, así que lo calibra
+  griu; kioku no lo adivina.
+- **Cuándo entrenar el IVF:** el entrenamiento es explícito. `train_advised()`
+  dice cuándo conviene (al pasar de `ivf_threshold`, 20.000 vectores por
+  defecto, o cuando la base ha doblado su tamaño desde el último
+  entrenamiento), y griu llama a `train`. Por debajo del umbral la búsqueda es
+  plana: recorre toda la base.
+- **RAM:** si griu abre muchas bases a la vez, un `Budget` compartido acota la
+  RAM total. Sin él no hay límite.
+
+## API principal (`src/collection/`)
+
+```rust
+let c = Collection::create(storage, CollectionOpts::new("modelo", dim, Metric::Cosine))?;
+let c = Collection::open(storage)?.with_budget(&budget);   // budget opcional
+
+// Escritura por fuente (un documento, un fichero, una URL...)
+let src = SourceRef { uri: "docs/a.md", content_hash, indexed_at };
+let ids = c.insert(&src, &[Chunk { embedding: &v, text: "…", span: (0, 120) }])?;
+c.replace_source(&src, &chunks)?;   // reindexar un documento de forma atómica
+c.delete_source("docs/a.md")?;
+c.delete(id)?;
+
+// Búsqueda en una base o en varias a la vez
+let hits = c.search(&q, &SearchOpts { k: 8, min_score: None, nprobe: None })?;
+let hits = kioku::search(&[&a, &b], &q, &opts)?;
+// Hit { base, id, score, uri, chunk, span, text, content_hash, indexed_at }
+
+c.stats()?; c.train_advised()?; c.train(&TrainOpts::default())?; c.check()?;
+```
 
 ## Diseño
 
 - **Búsqueda.** Códigos RaBitQ de 1 bit sobre una rotación aleatoria
-  estructurada. Los candidatos se re-rankean con vectores int8 en el espacio
-  rotado. Admite cualquier dimensión.
-- **Índice.** Búsqueda plana por defecto. Las bases grandes usan IVF:
-  - el entrenamiento es explícito, nunca automático, y `train_advised()`
-    avisa de cuándo conviene;
-  - cada lista invertida es un rango contiguo de claves en el B+tree.
-- **Modelo de embedding fijado** en cada base. Una dimensión o un modelo
-  distintos dan error, no basura silenciosa.
+  estructurada; los candidatos se re-rankean con vectores int8. La poda usa
+  cotas de error, así que el número de re-ranks lo decide la cota, no una
+  constante.
+- **Índice.** Plano por debajo de `ivf_threshold`; IVF por encima, con cada
+  lista invertida como rango contiguo de claves en el B+tree.
 - **Motor heredado de inro.** B+tree copy-on-write, free list, transacciones
   de un solo escritor con lectores sin bloqueo, borrado de rangos y cifrado
   autenticado por página como opción.
-- **Restricciones.** Cero dependencias de runtime por defecto. `unsafe` está
-  prohibido en todo el crate y no se usa SIMD.
+- **Restricciones.** Cero dependencias de runtime por defecto. `unsafe`
+  prohibido en todo el crate, y sin SIMD.
 - **Features opcionales.** `aes`, `pq` (envoltura de claves post-cuántica,
   experimental) y `ojime` (esquema tipado con un lenguaje de consulta
   pequeño).
 
-## API principal (`src/collection/`)
+## Cifras con embeddings reales
 
-- `Collection::create` / `open`, con `CollectionOpts::new(model, dim, metric)`.
-- Insertar, reemplazar y borrar por fuente.
-- `search` sobre una base, y `search(&[&Collection], …)` sobre varias a la
-  vez.
-- `SearchOpts` con umbral; cada `Hit` lleva su procedencia.
-- `stats`, `train_advised` y un comprobador de invariantes.
-- `Budget::new(limit)` y `.with_budget(&b)` para un límite de RAM compartido
-  entre las bases abiertas. Por defecto no hay límite.
+Medido el 2026-12-06 y 07 con embeddings MiniLM reales (D=384) de DBpedia, en
+un Ryzen 7 3700X, 1 hilo y caché del sistema operativo caliente.
 
-## Cifras
+**Una base de 100.000 vectores**, IVF de 316 listas:
 
-Ryzen 7 3700X, 100.000 vectores, IVF con nprobe 40, caché de 1.024 páginas
-por base:
+| `nprobe` | recall@10 | consultas/s |
+|---|---|---|
+| 40 | 0,934 | ~1.150 |
+| **53 (por defecto, `nlist/6`)** | **0,947** | **~1.020** |
+| 80 | 0,960 | ~865 |
+| 160 | 0,980 | ~600 |
+| 316 (todas) | 0,994 | ~355 |
 
-| D | p50 | consultas/s, 1 hilo | consultas/s, 8 hilos | recall@10 |
-|---|---|---|---|---|
-| 384 | 0,65 ms | ~1.500–1.800 | ~10.700 | 0,991 |
-| 768 | 0,84 ms | ~1.170–1.400 | ~8.800 | 0,992 |
-| 1024 | 1,10 ms | ~900–1.030 | ~6.900 | 0,994 |
+- El recall perdido es de la partición IVF, no de la cuantización: con todas
+  las listas da 0,994.
+- Más recall se pide por consulta con `SearchOpts::nprobe`.
+- **Bases de menos de 20.000 vectores no usan IVF:** se recorren enteras y
+  el recall queda en torno a 0,99. Es el caso normal de griu.
 
-- **Objetivo:** ≥1.000 consultas/s por hilo. D=1024 queda justo en el
-  límite.
-- **IVF frente a plana:** a 100.000 vectores, 5 ms con IVF frente a 28 ms en
-  plana. A 20.000 vectores el IVF ya es 4–5 veces más rápido.
-- **Disco:** ~1 KB por vector a D=768.
-- **RAM por base:**
-  - abrir una base cuesta ~94 KiB fijos;
-  - sin límite, cada base acaba reteniendo ~887 KiB, y el 84 % es caché de
-    páginas, casi todo int8 del re-rank.
+**Frente a sqlite-vec y LanceDB** (`bench/rivales/`):
 
-## Muchas bases bajo un límite de RAM
+- **Una base de 100.000:** kioku da 1,3–3 veces las consultas/s de LanceDB a
+  igual recall. Usa 14 MiB de RAM frente a 104–127 MiB, y 607 bytes de disco
+  por vector frente a 1.566–2.359. sqlite-vec es búsqueda exacta: recall 1,0,
+  pero 18 consultas/s.
+- **1.000 bases de 200 vectores:** kioku es el más rápido, con 11.810
+  consultas/s, 5 veces sqlite-vec y 10 veces LanceDB. Es también el que más
+  RAM usa: 185 MiB frente a 81 MiB de LanceDB, medido sin `Budget`.
+- **Construcción:** es lo único en que pierde en una base grande: 14 s frente
+  a 1–9 s.
 
-1.000 bases × 2.000 vectores, D=384, acceso de Zipf, 1 hilo:
+**RAM por base:** abrir una base cuesta ~94 KiB fijos. Lo demás es caché de
+páginas, sobre todo los int8 del re-rank, y el `Budget` la suelta primero en
+las bases ociosas, en orden LRU.
 
-- Con límite, primero se suelta la caché de páginas de las bases ociosas, en
-  orden LRU. Solo si no basta se suelta su índice en RAM.
-- Con el 50 % de la RAM: de 5.987 a 7.191 consultas/s.
-- Con el 25 %: de 4.884 a 5.933 consultas/s.
-- Con el 5–10 %: solo un +3–4 %.
+## Límites conocidos y pendientes
 
-## Pendiente
-
-- Decidir si el paso a IVF debe ser automático y si se baja `ivf_threshold`.
-- Elegir el modelo de embedding de griu.
-- Medir con varios hilos y con D=768 en el escenario de muchas bases.
+- **Objetivo original:** recall ≥ 0,99 y ≥ 1.000 consultas/s a la vez en una
+  base de 100.000. Con datos reales no se alcanza con este IVF. Opciones
+  abiertas si una base de griu crece tanto:
+  - abaratar las lecturas del re-rank (~170 por consulta, la mitad del
+    tiempo), que permitiría ~0,96 sin bajar de 1.000 consultas/s;
+  - asignar cada vector a dos listas (SOAR).
+- **RAM con muchas bases abiertas:** los ~94 KiB fijos por base no los
+  acota el `Budget`.
+- **Sin medir:** varios hilos con datos reales, caché fría, D=768 con datos
+  reales, recall en el escenario de muchas bases.
+- **Por decidir en griu:** si el paso a IVF debe ser automático dentro del
+  `commit` (es poco código) y si se baja `ivf_threshold`.
+- **Aún no hay búsqueda léxica (BM25).** Los embeddings fallan con nombres
+  exactos, identificadores y cifras; es lo siguiente que griu va a echar en
+  falta.
