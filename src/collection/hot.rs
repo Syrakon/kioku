@@ -33,7 +33,7 @@ use std::vec::Vec;
 
 use super::ivf::Centroids;
 use crate::TxnId;
-use crate::quant::rabitq::Factors;
+use crate::quant::rabitq::BlockFactors;
 
 /// Tramo de CODES que recorre una búsqueda plana: todo el espacio.
 pub(crate) const FLAT: u32 = u32::MAX;
@@ -42,11 +42,14 @@ pub(crate) const FLAT: u32 = u32::MAX;
 /// el escaneo: `blocks` son los bits de cada id en bloques traspuestos de
 /// [`BLOCK`](crate::quant::rabitq::BLOCK) códigos
 /// ([`pack_block`](crate::quant::rabitq::pack_block); el último, con
-/// relleno) y `factors` lo que no depende de la consulta.
+/// relleno) y `factors`, por bloque, lo que no depende de la consulta.
+/// Con re-rank, `slots` es la posición en [`Vecs`] del vector de cada id:
+/// así el re-rank no busca el id. Vacío sin re-rank.
 pub(crate) struct List {
     pub(crate) ids: Vec<u64>,
+    pub(crate) slots: Vec<u32>,
     pub(crate) blocks: Vec<u8>,
-    pub(crate) factors: Vec<Factors>,
+    pub(crate) factors: Vec<BlockFactors>,
 }
 
 /// Los vectores int8 del re-rank de toda la base (VECS), en RAM: lo que
@@ -54,20 +57,57 @@ pub(crate) struct List {
 /// del árbol, ~3 µs si su página no está en caché; aquí, una búsqueda
 /// binaria. `ids` va ordenado (el de las claves de VECS) y el vector `i`
 /// son los bytes `i·len .. (i+1)·len` de `data`.
+///
+/// Con ids casi seguidos, que es lo normal (se asignan en orden y solo los
+/// borrados dejan huecos), `slots` da la posición directamente: índice
+/// `id − primero`, `u32::MAX` en los huecos. Una búsqueda binaria en
+/// 100.000 ids son ~17 accesos a memoria que fallan en caché; esto, uno.
+/// Si los huecos son más que los ids, `slots` queda vacío y se usa la
+/// búsqueda binaria.
 pub(crate) struct Vecs {
-    pub(crate) ids: Vec<u64>,
-    pub(crate) data: Vec<u8>,
-    pub(crate) len: usize,
+    ids: Vec<u64>,
+    slots: Vec<u32>,
+    data: Vec<u8>,
+    len: usize,
 }
 
 impl Vecs {
-    pub(crate) fn get(&self, id: u64) -> Option<&[u8]> {
-        let i = self.ids.binary_search(&id).ok()?;
+    /// `ids` en orden creciente y sus vectores seguidos en `data`, de `len`
+    /// bytes cada uno.
+    pub(crate) fn new(ids: Vec<u64>, data: Vec<u8>, len: usize) -> Self {
+        let mut slots = Vec::new();
+        if let (Some(&first), Some(&last)) = (ids.first(), ids.last()) {
+            let span = last - first + 1;
+            if span <= 2 * ids.len() as u64 && ids.len() < u32::MAX as usize {
+                slots = std::vec![u32::MAX; span as usize];
+                for (i, &id) in ids.iter().enumerate() {
+                    slots[(id - first) as usize] = i as u32;
+                }
+            }
+        }
+        Self { ids, slots, data, len }
+    }
+
+    /// Posición del vector de `id`, para [`at`](Self::at).
+    pub(crate) fn slot(&self, id: u64) -> Option<u32> {
+        if self.slots.is_empty() {
+            return self.ids.binary_search(&id).ok().map(|i| i as u32);
+        }
+        let at = usize::try_from(id.checked_sub(*self.ids.first()?)?).ok()?;
+        match self.slots.get(at) {
+            Some(&s) if s != u32::MAX => Some(s),
+            _ => None,
+        }
+    }
+
+    /// El vector en la posición `slot`.
+    pub(crate) fn at(&self, slot: u32) -> Option<&[u8]> {
+        let i = slot as usize;
         self.data.get(i * self.len..(i + 1) * self.len)
     }
 
     fn bytes(&self) -> usize {
-        self.data.len() + self.ids.len() * 8
+        self.data.len() + self.ids.len() * 8 + self.slots.len() * 4
     }
 }
 
@@ -162,7 +202,7 @@ impl Hot {
     /// vectores int8.
     pub(crate) fn bytes(&self) -> usize {
         let st = self.lock();
-        let lists: usize = st.lists.values().map(|l| l.blocks.len() + l.ids.len() * 8 + l.factors.len() * core::mem::size_of::<Factors>()).sum();
+        let lists: usize = st.lists.values().map(|l| l.blocks.len() + l.ids.len() * 8 + l.slots.len() * 4 + l.factors.len() * core::mem::size_of::<BlockFactors>()).sum();
         lists + st.centroids.as_ref().map_or(0, |c| c.bytes()) + st.vecs.as_ref().map_or(0, |v| v.bytes())
     }
 
@@ -176,7 +216,7 @@ mod tests {
     use super::*;
 
     fn list(id: u64) -> List {
-        List { ids: vec![id], blocks: Vec::new(), factors: Vec::new() }
+        List { ids: vec![id], slots: Vec::new(), blocks: Vec::new(), factors: Vec::new() }
     }
 
     fn cached(h: &Hot, txn: TxnId, key: u32) -> Option<u64> {

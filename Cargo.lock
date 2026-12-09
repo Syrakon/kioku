@@ -413,6 +413,7 @@ dependencies = [
  "ml-dsa",
  "proptest",
  "rusqlite",
+ "safe_arch",
  "wide",
  "x-wing",
  "zeroize",

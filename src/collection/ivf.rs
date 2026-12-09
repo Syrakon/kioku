@@ -88,13 +88,21 @@ impl Centroids {
     pub(crate) fn probe(&self, q: &[f32], metric: Metric, nprobe: usize) -> Vec<u16> {
         let mut scored: Vec<(u16, f32)> = (0..self.len())
             .map(|l| {
-                let ip = dot(q, self.get(l));
+                let ip = crate::quant::dot_fast(q, self.get(l));
                 let s = if metric == Metric::Dot { ip } else { 2.0 * ip - self.norm_sq[l] };
                 (l as u16, s)
             })
             .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored.truncate(nprobe.max(1));
+        // Las `nprobe` mejores sin ordenar todas: selección y luego orden
+        // de esas pocas. A igual puntuación, la lista de número menor, como
+        // con la ordenación estable de antes.
+        let by = |a: &(u16, f32), b: &(u16, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let keep = nprobe.max(1);
+        if keep < scored.len() {
+            scored.select_nth_unstable_by(keep - 1, by);
+            scored.truncate(keep);
+        }
+        scored.sort_unstable_by(by);
         scored.into_iter().map(|(l, _)| l).collect()
     }
 }

@@ -88,9 +88,10 @@ c.stats()?; c.train_advised()?; c.train(&TrainOpts::default())?; c.check()?;
 - **Motor heredado de inro.** B+tree copy-on-write, free list, transacciones
   de un solo escritor con lectores sin bloqueo, borrado de rangos y cifrado
   autenticado por página como opción.
-- **Restricciones.** Una sola dependencia de runtime por defecto: `wide`,
-  para SIMD con API segura. `unsafe` prohibido en todo el crate.
-  `.cargo/config.toml` compila para x86-64-v3 (AVX2).
+- **Restricciones.** Dependencias de runtime por defecto: `wide`, para SIMD
+  con API segura, y en x86_64 `safe_arch`, que ya llega con `wide`
+  (precarga y `pclmulqdq`). `unsafe` prohibido en todo el crate.
+  `.cargo/config.toml` compila para x86-64-v3 (AVX2) más `pclmulqdq`.
 - **Al estilo de FAISS** (`diseno-vectorial.md` §15): escaneo FastScan en
   bloques de 32 códigos, y los int8 del re-rank en RAM.
 - **Features opcionales.** `aes`, `pq` (envoltura de claves post-cuántica,
@@ -107,7 +108,7 @@ re-rank en RAM (2026-12-09, recall@8 con `k` = 8):
 
 | `nprobe` | recall@8 | consultas/s |
 |---|---|---|
-| **53 (por defecto, `nlist/6`)** | **0,950** | **~4.000** |
+| **53 (por defecto, `nlist/6`)** | **0,950** | **~4.000; 8.700–8.900 tras §15.1** |
 | 80 | 0,964 | ~3.450 |
 | 160 | 0,981 | ~2.400 |
 | 316 (todas) | 0,994 | ~1.380 |
@@ -159,6 +160,6 @@ bases ociosas y luego su índice, en orden LRU.
   índice léxico. `search_text` poda con MaxScore: ~6.000 consultas/s.
   `search_hybrid` funde la lista vectorial y la BM25 con *Reciprocal Rank
   Fusion* (`rrf_k` = 60, 20 candidatos por lista, pesos ajustables,
-  re-rank vectorial con tope de 80): 2.200–2.600 consultas/s por hilo con
-  100.000 fragmentos (1.010–1.080 antes de §15). Detalle en
+  re-rank vectorial con tope de 80): ~3.700 consultas/s por hilo con
+  100.000 fragmentos (1.010–1.080 antes de §15). `search_text`, ~7.000. Detalle en
   `diseno-vectorial.md` §13 y §14.

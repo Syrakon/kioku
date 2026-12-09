@@ -124,6 +124,15 @@ zeroize = { version = "1.9.0", default-features = false, optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["rand_core", "zeroize"], optional = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
 
+# `safe_arch`: lo que `wide` usa por debajo en x86, así que no añade ningún
+# crate al árbol. Se usa directamente para lo que `wide` no expone: la
+# precarga de memoria (`prefetch_t0`), con la que el re-rank pide a la vez
+# los vectores de los siguientes candidatos, y la multiplicación sin acarreo
+# (`pclmulqdq`) del CRC de página (`crc32.rs`). Como en `wide`, el `unsafe`
+# queda dentro del crate; aquí solo se llaman funciones seguras.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch = { version = "1.2.0", default-features = false }
+
 # Solo para pruebas (tarea 19): las dependencias de desarrollo no cuentan
 # contra la regla de cero dependencias de runtime — no viajan al binario del
 # usuario, `cargo build` (sin `--tests`) ni siquiera las resuelve — y no

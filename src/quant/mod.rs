@@ -96,6 +96,31 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
+/// Producto escalar `f32` para ordenar, no para guardar: cuatro registros de
+/// ocho carriles (`f32x8`), así que las sumas no esperan unas a otras. Da
+/// otro redondeo que [`dot`] (otro orden de sumas), y por eso solo se usa
+/// donde el valor no se guarda ni se devuelve: elegir las listas IVF de una
+/// consulta y la corrección `⟨c, q⟩` de la estimación RaBitQ.
+pub fn dot_fast(a: &[f32], b: &[f32]) -> f32 {
+    use wide::f32x8;
+    let n = a.len().min(b.len());
+    let (ac, ar) = a[..n].as_chunks::<32>();
+    let (bc, br) = b[..n].as_chunks::<32>();
+    let mut acc = [f32x8::ZERO; 4];
+    for (x, y) in ac.iter().zip(bc) {
+        let x: [f32x8; 4] = wide::bytemuck::cast(*x);
+        let y: [f32x8; 4] = wide::bytemuck::cast(*y);
+        for i in 0..4 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])).reduce_add();
+    for (x, y) in ar.iter().zip(br) {
+        s += x * y;
+    }
+    s
+}
+
 /// Norma euclídea al cuadrado, acumulada en `f64`: se usa para factores que
 /// se guardan, donde la precisión importa más que la velocidad.
 pub(crate) fn norm_sq_f64(v: &[f32]) -> f64 {
@@ -140,6 +165,16 @@ mod tests {
         let naive: f64 = a.iter().zip(&b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
         let fast = f64::from(dot(&a, &b));
         assert!((naive - fast).abs() < 1e-3 * naive.abs().max(1.0), "{naive} vs {fast}");
+    }
+
+    #[test]
+    fn dot_fast_is_close_to_dot_at_every_length() {
+        for n in [0usize, 1, 7, 31, 32, 33, 384, 1000] {
+            let a: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i * 53 % 89) as f32 - 44.0) / 13.0).collect();
+            let (slow, fast) = (dot(&a, &b), dot_fast(&a, &b));
+            assert!((slow - fast).abs() <= 1e-4 * (1.0 + slow.abs()), "n={n}: {slow} vs {fast}");
+        }
     }
 
     #[test]

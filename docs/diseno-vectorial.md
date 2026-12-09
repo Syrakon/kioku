@@ -841,6 +841,8 @@ exacto, `k` = 8, 1.000 consultas):
 
 Tres cambios tomados de FAISS. Ninguno cambia el formato del fichero ni los
 resultados: las estimaciones y las puntuaciones son las mismas, bit a bit.
+(La segunda ronda, §15.1, cambia el orden de sumas del producto int8 del
+re-rank: la puntuación puede diferir en los últimos bits.)
 
 - **SIMD con `wide`.** Es la segunda dependencia de runtime, justificada en
   `Cargo.toml`. Da tipos de registro (`u8x32`, `f32x8`…) con una API segura.
@@ -907,3 +909,54 @@ todas las listas. `nprobe` por defecto no se ha cambiado.
 `search_hybrid` sube de ~1.080 a 2.200–2.600 consultas/s con `depth` = 20.
 Su tope de re-rank (`max_rerank`, §14) ya pesa poco, porque cada re-rank
 cuesta ahora ~0,3 µs, pero se mantiene.
+
+### 15.1 Segunda ronda, hacia 10.000 consultas/s
+
+- **Estimación, cota y máscara en registros.** Los factores de cada bloque
+  se guardan por columnas (`BlockFactors`), y `estimate_block`, `l2_block`
+  y `bound_block` trabajan con `f32x8`, con las mismas operaciones carril a
+  carril: mismos valores que el camino de uno en uno. Las máscaras salen de
+  comparaciones en registro. Si ningún código del bloque entra en `lower`,
+  `τ` no cambia y los candidatos son directamente los bits de la máscara.
+- **`weighted_block`** suma dos bytes del código en `u8` antes de ensanchar
+  a `u16`. Acumula además el `u16` entero y corrige la parte baja al final
+  (el truco de FAISS), con una operación menos por vuelta. Ya no se
+  construye la tabla de 256 entradas por consulta: el camino de uno en uno
+  usa los planos con POPCNT.
+- **Re-rank.** Cada lista guarda la posición en `Vecs` del vector de cada
+  código, así que el re-rank no busca el id. `Vecs` indexa por id directo
+  si los ids son casi seguidos. Los candidatos salen de un montículo de
+  claves `u64` en vez de ordenarse todos. Los vectores de los 8 siguientes
+  se piden a la caché (`prefetch`, de `safe_arch`). El producto int8 usa
+  cuatro registros (`Int8::dot_fast`): otro orden de sumas, así que la
+  puntuación puede diferir de antes en los últimos bits.
+- **`probe`** usa un producto `f32` con cuatro registros (`quant::dot_fast`,
+  solo para ordenar, nunca para algo que se guarde). Selecciona las
+  `nprobe` listas sin ordenar todas.
+- **CRC de página con `pclmulqdq`** (`crc32::fold`), el plegado de Intel
+  con las constantes de zlib-ng. Es el mismo CRC; el test contra la versión
+  byte a byte lo cubre. Necesita `+pclmulqdq` en `.cargo/config.toml`.
+
+Misma base, 1 hilo fijado a un núcleo, sin `profile`, `k` = 8:
+
+| | µs por consulta | consultas/s |
+|---|---|---|
+| tras §15 | ~152 | ~6.600 |
+| + estimación, cota y máscara en registros | ~148 | ~6.750 |
+| + montículo, `probe` rápido, filas por pares | ~136 | ~7.350 |
+| + precarga del re-rank | ~126 | ~7.900 |
+| + CRC con `pclmulqdq` | ~121 | ~8.200 |
+| + int8 con cuatro registros, selección final | 112–115 | 8.700–8.900 |
+
+Recall sin cambios: 0,950 con `k` = 8. `search_text` pasa a ~7.000
+consultas/s y `search_hybrid` (`depth` = 20) a ~3.700, sobre todo por el
+CRC.
+
+**Lo que queda, aproximadamente:** el escaneo ~30 µs (el bucle ya está
+cerca de su límite: ~17 instrucciones por par de bytes de código), el resto
+de `top_ids` ~28 µs, las lecturas de PAYLOAD y SOURCES de los aciertos
+~15 µs (con 64 MiB de caché de páginas bajaría a ~104 µs por consulta, pero
+no compensa la RAM), el re-rank ~10 µs, `probe` ~6 µs y preparar la
+consulta ~5 µs. Probado sin ganancia: dos bloques por pasada por las tablas
+(la versión genérica salía más lenta), y leer un byte del vector siguiente
+en vez de `prefetch`.

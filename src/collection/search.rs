@@ -25,7 +25,9 @@ use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
 use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
 use crate::quant::padded_dim;
-use crate::quant::rabitq::{pack_block, Code, Query, BLOCK};
+use crate::quant::rabitq::{pack_block, BlockFactors, Code, Factors, Lanes, Query, BLOCK};
+use wide::bytemuck::cast;
+use wide::f32x8;
 use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
@@ -35,6 +37,26 @@ use crate::{Error, Result};
 /// más del 99,5 % de los pares (`quant::rabitq::EPSILON0`); con el 1,9 por
 /// defecto, en ~94 %, y la poda perdería vecinos de verdad.
 pub const RERANK_EPS: f32 = 3.0;
+
+/// Pide a la caché las líneas de `bytes` sin esperar a que lleguen. Es una
+/// pista: sin efecto en el resultado, y nada fuera de x86_64.
+fn prefetch(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in bytes.chunks(64) {
+        if let Some(b) = line.first() {
+            safe_arch::prefetch_t0(b);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
+}
+
+/// `x` como `u32` cuyo orden es el de `f32::total_cmp`: con el bit de signo
+/// a 1 se invierten los demás bits, y luego se da la vuelta al de signo.
+fn total_order(x: f32) -> u32 {
+    let b = x.to_bits();
+    if b >> 31 == 1 { !b } else { b | 1 << 31 }
+}
 
 /// Los `k` valores más altos vistos, ordenados de mayor a menor.
 struct TopK {
@@ -68,35 +90,47 @@ impl TopK {
 struct Segment {
     /// Lista IVF, o [`hot::FLAT`]: la clave del tramo en el índice en RAM.
     key: u32,
-    from: Vec<u8>,
-    to: Vec<u8>,
     query: Option<Query>,
     add: f32,
 }
 
 struct Candidate {
     id: u64,
+    /// Posición del vector en [`Vecs`]; 0 sin re-rank.
+    slot: u32,
     est: f32,
     bound: f32,
 }
 
 /// Lee del árbol los códigos de un tramo, para el índice en RAM. Valida
 /// cada clave y la longitud de cada código aquí, una vez, al cargar.
-fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize) -> Result<List> {
-    let mut list = List { ids: Vec::new(), blocks: Vec::new(), factors: Vec::new() };
+/// Con `vecs`, guarda la posición de cada vector (`List::slots`).
+fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize, vecs: Option<&Vecs>) -> Result<List> {
+    let mut list = List { ids: Vec::new(), slots: Vec::new(), blocks: Vec::new(), factors: Vec::new() };
     let mut bits: Vec<u8> = Vec::new();
-    r.scan(NS_CODES, &seg.from, &seg.to)?.for_each(|key, val| {
+    let mut factors: Vec<Factors> = Vec::new();
+    // El rango de claves solo hace falta al cargar del árbol, no en cada
+    // consulta que encuentra la lista ya en RAM.
+    let (from, to) = match u16::try_from(seg.key) {
+        Ok(l) => (l.to_be_bytes().to_vec(), l.checked_add(1).map_or_else(|| upper(2), |n| n.to_be_bytes().to_vec())),
+        Err(_) => (Vec::new(), upper(10)),
+    };
+    r.scan(NS_CODES, &from, &to)?.for_each(|key, val| {
         let (_, id) = parse_code_key(key)?;
         let code = Code::parse(val, dim)?;
         list.ids.push(id);
+        if let Some(v) = vecs {
+            list.slots.push(v.slot(id).ok_or(Error::CorruptRecord { ns: NS_VECS })?);
+        }
         bits.extend_from_slice(code.bit_bytes());
-        list.factors.push(code.factors());
+        factors.push(code.factors());
         Ok(())
     })?;
     let stride = padded_dim(dim) / 8;
-    for group in bits.chunks(stride * BLOCK) {
+    for (group, fs) in bits.chunks(stride * BLOCK).zip(factors.chunks(BLOCK)) {
         let codes: Vec<&[u8]> = group.chunks_exact(stride).collect();
         pack_block(&codes, stride, &mut list.blocks);
+        list.factors.push(BlockFactors::new(fs));
     }
     Ok(list)
 }
@@ -104,13 +138,13 @@ fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize) -> Result<List> {
 /// Lee VECS entero, en orden de id, para el re-rank en RAM. Valida la
 /// clave y la longitud de cada vector aquí, una vez.
 fn load_vecs(r: &ReadTxn<'_>, len: usize) -> Result<Vecs> {
-    let mut v = Vecs { ids: Vec::new(), data: Vec::new(), len };
+    let (mut ids, mut data) = (Vec::new(), Vec::new());
     r.scan(NS_VECS, &[], &upper(8))?.for_each(|key, val| {
-        v.ids.push(parse_id_key(key, NS_VECS)?);
-        v.data.extend_from_slice(decode_vec(val, len)?);
+        ids.push(parse_id_key(key, NS_VECS)?);
+        data.extend_from_slice(decode_vec(val, len)?);
         Ok(())
     })?;
-    Ok(v)
+    Ok(Vecs::new(ids, data, len))
 }
 
 impl Collection {
@@ -149,7 +183,7 @@ impl Collection {
         let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
         let mut segments: Vec<Segment> = Vec::new();
         if nlist == 0 {
-            segments.push(Segment { key: hot::FLAT, from: Vec::new(), to: upper(10), query: None, add: 0.0 });
+            segments.push(Segment { key: hot::FLAT, query: None, add: 0.0 });
         } else {
             let cs = self.hot.centroids(r.txn_id(), || {
                 Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)
@@ -158,45 +192,47 @@ impl Collection {
             for l in cs.probe(qv, self.info.metric, nprobe as usize) {
                 let c = cs.get(usize::from(l));
                 let key = u32::from(l);
-                let from = l.to_be_bytes().to_vec();
-                let to = (l + 1).to_be_bytes().to_vec();
                 if l2 {
                     let shifted: Vec<f32> = qv.iter().zip(c).map(|(x, y)| x - y).collect();
                     let norm = crate::quant::norm_sq_f64(&shifted);
-                    segments.push(Segment { key, from, to, query: Some(Query::from_rotated(shifted, norm)), add: 0.0 });
+                    segments.push(Segment { key, query: Some(Query::from_rotated(shifted, norm)), add: 0.0 });
                 } else {
-                    segments.push(Segment { key, from, to, query: None, add: crate::quant::dot(c, qv) });
+                    segments.push(Segment { key, query: None, add: crate::quant::dot_fast(c, qv) });
                 }
             }
         }
 
         clk.lap(Phase::Probe);
 
+        let int8_len = self.int8_len();
+        let vecs = if self.info.rerank { Some(self.hot.vecs(r.txn_id(), || load_vecs(r, int8_len))?) } else { None };
         let mut lower = TopK::new(k);
-        let mut cands: Vec<Candidate> = Vec::new();
+        let mut cands: Vec<Candidate> = Vec::with_capacity(1024);
         let mut codes = 0u64;
         for seg in &segments {
             let q = seg.query.as_ref().unwrap_or(q);
             let add = seg.add;
-            let list = self.hot.list(r.txn_id(), seg.key, || load_list(r, seg, dim))?;
+            let list = self.hot.list(r.txn_id(), seg.key, || load_list(r, seg, dim, vecs.as_deref()))?;
             clk.lap(Phase::Cursor);
             codes += list.ids.len() as u64;
             let stride = padded_dim(dim) / 8;
             // Por bloques de 32 códigos traspuestos (FastScan): una búsqueda
             // en registro por byte del código sirve para los 32.
             let blocks = list.blocks.chunks_exact(stride * BLOCK);
-            for ((ids, fs), block) in list.ids.chunks(BLOCK).zip(list.factors.chunks(BLOCK)).zip(blocks) {
-                let est = if l2 { q.estimate_l2_block(block, fs).map(|e| -e) } else { q.estimate_block(block, fs).map(|e| e + add) };
+            let (addv, bscale) = (f32x8::splat(add), f32x8::splat(bound_scale));
+            let mut slots = list.slots.chunks(BLOCK);
+            for ((ids, bf), block) in list.ids.chunks(BLOCK).zip(&list.factors).zip(blocks) {
+                let slots = slots.next().unwrap_or(&[]);
+                let raw = q.estimate_block(block, bf);
+                let est: Lanes = if l2 { q.l2_block(&raw, bf).map(|e| -e) } else { raw.map(|e| e + addv) };
                 if !self.info.rerank {
-                    for (&id, est) in ids.iter().zip(est) {
-                        cands.push(Candidate { id, est, bound: 0.0 });
+                    let est: [f32; BLOCK] = cast(est);
+                    for (&id, &est) in ids.iter().zip(&est) {
+                        cands.push(Candidate { id, slot: 0, est, bound: 0.0 });
                     }
                     continue;
                 }
-                let mut bound = [0.0f32; BLOCK];
-                for (b, f) in bound.iter_mut().zip(fs) {
-                    *b = bound_scale * q.error_bound_scan(f, RERANK_EPS);
-                }
+                let bound = q.bound_block(bf, RERANK_EPS).map(|b| bscale * b);
                 // Casi ningún código cambia nada: con `lower` lleno, uno cuya
                 // cota inferior no pasa de `τ` no entra en `lower`
                 // (`TopK::push` lo descarta), y si además su cota superior
@@ -204,21 +240,39 @@ impl Collection {
                 // sube al avanzar, así que un código tranquilo con el `τ` de
                 // ahora lo sigue estando con el de más adelante: basta con
                 // recorrer, en orden, los que no lo son. Una cota inferior
-                // NaN no es comparable, y `TopK::push` sí la guarda: cuenta
-                // como no tranquilo.
-                let tau = lower.kth();
-                let mut busy = 0u32;
-                for (i, (&e, &b)) in est.iter().zip(&bound).enumerate().take(ids.len()) {
-                    let enters = (e - b).partial_cmp(&tau).is_none_or(|o| o.is_gt());
-                    busy |= u32::from(enters | (e + b >= tau)) << i;
+                // NaN no cumple `≤ τ`, y `TopK::push` sí la guarda: cuenta
+                // como no tranquilo (`enters`). Los carriles de relleno se
+                // descartan con la máscara de `ids.len()`.
+                let tau = f32x8::splat(lower.kth());
+                let (mut enters, mut reaches) = (0u32, 0u32);
+                for (i, (e, b)) in est.iter().zip(&bound).enumerate() {
+                    enters |= (!(*e - *b).simd_le(tau).to_bitmask() & 0xFF) << (8 * i);
+                    reaches |= ((*e + *b).simd_ge(tau).to_bitmask() & 0xFF) << (8 * i);
                 }
+                let live = u32::MAX >> (BLOCK - ids.len());
+                let (enters, mut reaches) = (enters & live, reaches & live);
+                if enters | reaches == 0 {
+                    continue;
+                }
+                let (est, bound): ([f32; BLOCK], [f32; BLOCK]) = (cast(est), cast(bound));
+                if enters == 0 {
+                    // Ninguno entra en `lower`: `τ` no cambia en todo el
+                    // bloque, y los candidatos son justo los de `reaches`.
+                    while reaches != 0 {
+                        let i = reaches.trailing_zeros() as usize;
+                        reaches &= reaches - 1;
+                        cands.push(Candidate { id: ids[i], slot: slots[i], est: est[i], bound: bound[i] });
+                    }
+                    continue;
+                }
+                let mut busy = enters | reaches;
                 while busy != 0 {
                     let i = busy.trailing_zeros() as usize;
                     busy &= busy - 1;
                     let (est, bound) = (est[i], bound[i]);
                     lower.push(est - bound);
                     if est + bound >= lower.kth() {
-                        cands.push(Candidate { id: ids[i], est, bound });
+                        cands.push(Candidate { id: ids[i], slot: slots[i], est, bound });
                     }
                 }
             }
@@ -235,32 +289,73 @@ impl Collection {
 
         let tau = lower.kth();
         cands.retain(|c| c.est + c.bound >= tau);
-        // Sin estabilidad, que cuesta memoria auxiliar y tiempo: el id
-        // desempata, así que el orden sigue siendo total y reproducible.
-        cands.sort_unstable_by(|a, b| (b.est + b.bound).total_cmp(&(a.est + a.bound)).then(a.id.cmp(&b.id)));
+        // El re-rank recorre los candidatos de mayor a menor cota superior,
+        // pero suele parar mucho antes del final (~150 de ~850 con `k` = 8):
+        // un montículo cuesta O(n) al formarse y O(log n) por candidato
+        // sacado, en vez de ordenarlos todos. La clave es la cota superior
+        // con el orden de `f32::total_cmp`, y a igual cota, el que se vio
+        // antes en el escaneo: el orden es total y reproducible.
+        let heap: Vec<u64> = cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (u64::from(total_order(c.est + c.bound)) << 32) | u64::from(u32::MAX - i as u32))
+            .collect();
+        let mut heap = std::collections::BinaryHeap::from(heap);
         profile::count(Count::Candidates, cands.len() as u64);
         clk.lap(Phase::Select);
 
         let q_norm_sq = crate::quant::dot(qv, qv);
-        let int8_len = self.int8_len();
         let mut exact = TopK::new(k);
         let mut scored: Vec<(u64, f32)> = Vec::new();
-        let vecs = self.hot.vecs(r.txn_id(), || load_vecs(r, int8_len))?;
-        for c in cands.iter().take(max_rerank.unwrap_or(usize::MAX)) {
+        let Some(vecs) = vecs else {
+            return Err(Error::CorruptRecord { ns: NS_VECS });
+        };
+        // El vector de cada candidato es un fallo de caché casi seguro (están
+        // repartidos por todo `Vecs`, ~80 ns cada uno). Se sacan del
+        // montículo con `AHEAD` de adelanto y, al sacar cada uno, se pide
+        // su vector a la caché (`prefetch`): llegan varios a la vez mientras
+        // se puntúan los anteriores. Sacar de más no cambia nada: solo se
+        // puntúan en orden y hasta el corte.
+        const AHEAD: usize = 8;
+        let mut ahead: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(AHEAD + 1);
+        let mut pull = |ahead: &mut std::collections::VecDeque<usize>| {
+            if let Some(key) = heap.pop() {
+                let i = (u32::MAX - key as u32) as usize;
+                if let Some(v) = cands.get(i).and_then(|c| vecs.at(c.slot)) {
+                    prefetch(v);
+                }
+                ahead.push_back(i);
+            }
+        };
+        for _ in 0..AHEAD {
+            pull(&mut ahead);
+        }
+        for _ in 0..max_rerank.unwrap_or(usize::MAX) {
+            let Some(c) = ahead.pop_front().and_then(|i| cands.get(i)) else { break };
             if c.est + c.bound < exact.kth() {
                 break;
             }
-            let bytes = vecs.get(c.id).ok_or(Error::CorruptRecord { ns: NS_VECS })?;
+            pull(&mut ahead);
+            let bytes = vecs.at(c.slot).ok_or(Error::CorruptRecord { ns: NS_VECS })?;
             let v = Int8::parse(bytes, qv.len())?;
             clk.lap(Phase::RerankRead);
-            let s = if l2 { -v.l2_sq(qv, q_norm_sq) } else { v.dot(qv) };
+            let s = if l2 { -(v.norm_sq() + q_norm_sq - 2.0 * v.dot_fast(qv)).max(0.0) } else { v.dot_fast(qv) };
             exact.push(s);
             scored.push((c.id, s));
             clk.lap(Phase::RerankScore);
         }
         profile::count(Count::Reranked, scored.len() as u64);
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored.truncate(k);
+        // Los `k` mejores sin ordenar todos: selección y orden de esos. A
+        // igual puntuación, el que se re-rankeó antes, como con la
+        // ordenación estable de antes.
+        let by = |a: &(usize, (u64, f32)), b: &(usize, (u64, f32))| b.1.1.total_cmp(&a.1.1).then(a.0.cmp(&b.0));
+        let mut ranked: Vec<(usize, (u64, f32))> = scored.into_iter().enumerate().collect();
+        if k < ranked.len() {
+            ranked.select_nth_unstable_by(k - 1, by);
+            ranked.truncate(k);
+        }
+        ranked.sort_unstable_by(by);
+        let scored: Vec<(u64, f32)> = ranked.into_iter().map(|(_, s)| s).collect();
         clk.lap(Phase::Select);
         Ok(scored)
     }

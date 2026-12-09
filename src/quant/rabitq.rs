@@ -40,7 +40,7 @@
 use alloc::vec::Vec;
 
 use wide::bytemuck::cast;
-use wide::{u16x16, u8x32};
+use wide::{f32x8, i32x8, u16x16, u16x8, u8x32};
 
 use super::{check_vector, fmath, norm_sq_f64, Rotation};
 use crate::{Error, Result};
@@ -73,14 +73,48 @@ pub const BLOCK: usize = 32;
 ///
 /// Es la disposición de FastScan (André, Kermarrec y Le Scouarnec, 2015;
 /// la de `IndexIVFFastScan` de FAISS): con ella, el byte `p` de 32 códigos
-/// es una sola carga de registro.
+/// es una sola carga de registro. Dentro de esos 32 bytes, el código `j`
+/// de 0 a 15 va en el byte `2j` y el `16 + j` en el `2j + 1`: al leerlos
+/// como 16 `u16`, las partes bajas son los códigos 0..15 en orden y las
+/// altas los 16..31, y las sumas salen en orden sin barajar carriles.
 pub fn pack_block(codes: &[&[u8]], stride: usize, out: &mut Vec<u8>) {
     let base = out.len();
     out.resize(base + stride * BLOCK, 0);
     for (j, code) in codes.iter().take(BLOCK).enumerate() {
+        let at = if j < BLOCK / 2 { 2 * j } else { 2 * (j - BLOCK / 2) + 1 };
         for (p, &b) in code.iter().take(stride).enumerate() {
-            out[base + p * BLOCK + j] = b;
+            out[base + p * BLOCK + at] = b;
         }
+    }
+}
+
+/// Ocho carriles por registro, cuatro registros: un valor por código de un
+/// bloque, en orden.
+pub type Lanes = [f32x8; 4];
+
+/// [`Factors`] de los códigos de un bloque, por columnas: lo que
+/// [`Query::estimate_block`] y [`Query::bound_block`] cargan en registros.
+/// Las posiciones de relleno van a cero (estimación y cota 0).
+#[derive(Debug, Clone, Copy)]
+pub struct BlockFactors {
+    ones: Lanes,
+    scale: Lanes,
+    spread: Lanes,
+    /// `rnorm²`, para L2.
+    rnorm_sq: Lanes,
+}
+
+impl BlockFactors {
+    /// Los factores de hasta [`BLOCK`] códigos, en orden.
+    pub fn new(fs: &[Factors]) -> Self {
+        let (mut ones, mut scale, mut spread, mut rnorm_sq) = ([0.0f32; BLOCK], [0.0f32; BLOCK], [0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for (i, f) in fs.iter().take(BLOCK).enumerate() {
+            ones[i] = f.ones as f32;
+            scale[i] = f.scale;
+            spread[i] = f.spread;
+            rnorm_sq[i] = f.rnorm * f.rnorm;
+        }
+        Self { ones: cast(ones), scale: cast(scale), spread: cast(spread), rnorm_sq: cast(rnorm_sq) }
     }
 }
 
@@ -235,12 +269,6 @@ pub struct Query {
     /// `‖q‖ / √(n − 1)`, la parte de la cota que solo depende de la
     /// consulta; ∞ con n < 2.
     bound_q: f32,
-    /// Tabla del escaneo: para el byte `p` del código y su valor `b`, la
-    /// suma de `u_i` de los bits a 1 de `b` (`lut[p][b]`, máximo 8 · 15).
-    /// Con ella, `Σ u_i` sobre los bits del código son `n / 8` lecturas en
-    /// vez de cinco popcount por palabra, que sin la instrucción POPCNT
-    /// (x86-64 base) son lentos.
-    lut: Vec<[u8; 256]>,
     /// Tablas de [`weighted_block`](Self::weighted_block): dos por byte del
     /// código (nibble bajo y alto), de 16 entradas repetidas en 32 bytes.
     nib: Vec<u8x32>,
@@ -285,22 +313,8 @@ impl Query {
                 }
             }
         }
-        // Bit `k` del byte `p` es la coordenada `8p + k`: los bytes de una
-        // palabra u64 LE van del bit 0 al 63.
-        let lut = us
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|u8s| {
-                let mut row = [0u8; 256];
-                for b in 1..256usize {
-                    row[b] = row[b & (b - 1)] + u8s[b.trailing_zeros() as usize];
-                }
-                row
-            })
-            .collect();
-        // Las mismas sumas por nibble para `weighted_block`: para el byte
-        // `p`, la tabla del nibble bajo (coordenadas 8p..8p+3) y la del alto
+        // Para `weighted_block`, por cada byte `p` del código (bit `k` del
+        // byte es la coordenada `8p + k`, en palabras u64 LE): la tabla del nibble bajo (coordenadas 8p..8p+3) y la del alto
         // (8p+4..8p+7), repetidas en las dos mitades del registro porque
         // `pshufb` busca en cada mitad de 16 bytes por separado.
         let nib = us
@@ -333,7 +347,6 @@ impl Query {
             } else {
                 (fmath::sqrt_f64(norm_sq) as f32) / fmath::sqrt((n - 1) as f32)
             },
-            lut,
             nib,
         }
     }
@@ -346,80 +359,120 @@ impl Query {
         self.finish_scan(self.weighted(bits), f)
     }
 
-    /// `Σ u_i` sobre los bits a 1 de `bits`, por la tabla `lut`. El código
-    /// se lee de ocho en ocho bytes: una carga de `u64` en vez de ocho de
-    /// `u8`, que con la tabla ocupando la L1 entera son la mitad de las
-    /// cargas del bucle.
+    /// `Σ u_i` sobre los bits a 1 de `bits`, con un popcount por plano de
+    /// la consulta, como [`estimate`](Self::estimate). Es el camino de uno
+    /// en uno; el escaneo usa [`weighted_block`](Self::weighted_block).
     fn weighted(&self, bits: &[u8]) -> u32 {
         let mut weighted = 0u32;
-        let (rows8, rows_rest) = self.lut.as_chunks::<8>();
-        let (bits8, bits_rest) = bits.as_chunks::<8>();
-        for (rows, w) in rows8.iter().zip(bits8) {
-            let w = u64::from_le_bytes(*w);
-            for (k, row) in rows.iter().enumerate() {
-                weighted += u32::from(row[((w >> (8 * k)) & 0xff) as usize]);
+        for (w, p) in bits.as_chunks::<8>().0.iter().zip(self.planes.as_chunks::<QUERY_BITS>().0) {
+            let b = u64::from_le_bytes(*w);
+            for (j, plane) in p.iter().enumerate() {
+                weighted += (b & plane).count_ones() << j;
             }
-        }
-        for (row, &b) in rows_rest.iter().zip(bits_rest) {
-            weighted += u32::from(row[usize::from(b)]);
         }
         weighted
     }
 
     /// [`weighted`](Self::weighted) de los [`BLOCK`] códigos de un bloque de
-    /// [`pack_block`], a la vez. Por cada byte `p` del código, sus dos
-    /// nibbles son índices en dos tablas de 16 entradas (`nib`), y una
+    /// [`pack_block`], a la vez, en orden. Por cada byte `p` del código, sus
+    /// dos nibbles son índices en dos tablas de 16 entradas (`nib`), y una
     /// búsqueda en registro (`pshufb`) hace las 32 de golpe. Las sumas son
-    /// enteras y las mismas que con `lut`: el resultado es idéntico.
+    /// enteras y las mismas que con popcount: el resultado es idéntico.
     ///
     /// Cada búsqueda da como mucho 4 · 15 = 60; las dos de un byte, 120, que
-    /// cabe en `u8`. Se acumulan en `u16` (pares e impares por separado) y
-    /// se vuelcan a `u32` cada [`FLUSH`] bytes, antes de que puedan
-    /// desbordar: 512 · 120 = 61.440 < 65.536.
-    fn weighted_block(&self, block: &[u8]) -> [u32; BLOCK] {
+    /// cabe en `u8`, y las de dos bytes, 240. Se acumulan en `u16` (códigos
+    /// 0..15 en la parte baja, 16..31 en la alta; ver [`pack_block`]) y se
+    /// vuelcan a `i32` cada `FLUSH` bytes, antes de que puedan desbordar:
+    /// 512 · 120 = 61.440 < 65.536.
+    fn weighted_block(&self, block: &[u8]) -> [i32x8; 4] {
         const FLUSH: usize = 512;
         let mask = u8x32::splat(0x0F);
-        let low = u16x16::splat(0x00FF);
         let (rows, _) = block.as_chunks::<BLOCK>();
-        let mut out = [0u32; BLOCK];
+        let mut out = [i32x8::ZERO; 4];
         for (rows, tables) in rows.chunks(FLUSH).zip(self.nib.chunks(2 * FLUSH)) {
-            let (mut even, mut odd) = (u16x16::ZERO, u16x16::ZERO);
-            for (row, t) in rows.iter().zip(tables.as_chunks::<2>().0) {
+            let (mut first, mut second) = (u16x16::ZERO, u16x16::ZERO);
+            let lookup = |row: &[u8; BLOCK], t: &[u8x32; 2]| {
                 let v = u8x32::new(*row);
                 let lo = v & mask;
                 let hi = cast::<u16x16, u8x32>(cast::<u8x32, u16x16>(v) >> 4) & mask;
-                let s: u16x16 = cast(t[0].swizzle_half_relaxed(lo) + t[1].swizzle_half_relaxed(hi));
-                even += s & low;
-                odd += s >> 8;
+                t[0].swizzle_half_relaxed(lo) + t[1].swizzle_half_relaxed(hi)
+            };
+            // Dos bytes del código por vuelta: sus sumas (≤ 120 cada una)
+            // caben juntas en `u8` (≤ 240), y se ensancha una vez por cada
+            // dos. `stride` es múltiplo de 8, así que no sobra ninguno; el
+            // resto suelto queda por si acaso.
+            //
+            // `first` suma el `u16` entero (parte baja + 256 · parte alta) y
+            // `second` la parte alta sola; al final, la baja es `first −
+            // 256 · second`, en aritmética módulo 2¹⁶, exacta porque la suma
+            // verdadera de la parte baja no pasa de 65.535. Un `and` menos
+            // por vuelta (el truco de FAISS).
+            let (pairs, rest) = rows.as_chunks::<2>();
+            let (tpairs, trest) = tables.as_chunks::<4>();
+            for (rows, t) in pairs.iter().zip(tpairs) {
+                let s: u16x16 = cast(lookup(&rows[0], &[t[0], t[1]]) + lookup(&rows[1], &[t[2], t[3]]));
+                first += s;
+                second += s >> 8;
             }
-            // Lane `i` de `u16x16` son los bytes 2i y 2i + 1: los códigos
-            // pares quedan en la parte baja y los impares en la alta.
-            for (i, (e, o)) in even.to_array().into_iter().zip(odd.to_array()).enumerate() {
-                out[2 * i] += u32::from(e);
-                out[2 * i + 1] += u32::from(o);
+            for (row, t) in rest.iter().zip(trest.as_chunks::<2>().0) {
+                let s: u16x16 = cast(lookup(row, t));
+                first += s;
+                second += s >> 8;
+            }
+            let first = first - (second << 8);
+            let [a, b]: [u16x8; 2] = cast(first);
+            let [c, d]: [u16x8; 2] = cast(second);
+            for (o, h) in out.iter_mut().zip([a, b, c, d]) {
+                *o += i32x8::from_u16x8(h);
             }
         }
         out
     }
 
     /// [`estimate_scan`](Self::estimate_scan) de un bloque de
-    /// [`pack_block`]: el mismo valor, bit a bit, para cada código. `f` son
-    /// los factores de los códigos reales del bloque, en orden; las
-    /// posiciones de relleno dan 0.
-    pub fn estimate_block(&self, block: &[u8], f: &[Factors]) -> [f32; BLOCK] {
-        let w = self.weighted_block(block);
-        let mut out = [0.0f32; BLOCK];
-        for ((o, &w), f) in out.iter_mut().zip(&w).zip(f) {
-            *o = self.finish_scan(w, f);
+    /// [`pack_block`]: el mismo valor, bit a bit, para cada código, en
+    /// orden. Cada operación es la del camino de uno en uno, carril a
+    /// carril, sin FMA.
+    pub fn estimate_block(&self, block: &[u8], f: &BlockFactors) -> Lanes {
+        self.finish_block(&self.weighted_block(block), f)
+    }
+
+    fn finish_block(&self, w: &[i32x8; 4], f: &BlockFactors) -> Lanes {
+        let (lo, delta) = (f32x8::splat(self.lo), f32x8::splat(self.delta));
+        let (sum_quant, inv_sqrt_n) = (f32x8::splat(self.sum_quant), f32x8::splat(self.inv_sqrt_n));
+        let two = f32x8::splat(2.0);
+        let mut out = [f32x8::ZERO; 4];
+        for (i, o) in out.iter_mut().enumerate() {
+            // `w` < 2²⁴ (D ≤ 65.536, 15 por coordenada): la conversión es
+            // exacta, como `weighted as f32`.
+            let s = lo * f.ones[i] + delta * f32x8::from_i32x8(w[i]);
+            *o = f.scale[i] * (two * s - sum_quant) * inv_sqrt_n;
         }
         out
     }
 
-    /// [`estimate_l2_scan`](Self::estimate_l2_scan) de un bloque.
-    pub fn estimate_l2_block(&self, block: &[u8], f: &[Factors]) -> [f32; BLOCK] {
-        let mut out = self.estimate_block(block, f);
-        for (o, f) in out.iter_mut().zip(f) {
-            *o = self.l2_from_estimate(*o, f);
+    /// [`estimate_l2_scan`](Self::estimate_l2_scan) de un bloque, a partir
+    /// de su [`estimate_block`](Self::estimate_block).
+    pub fn l2_block(&self, est: &Lanes, f: &BlockFactors) -> Lanes {
+        let (norm_sq, two) = (f32x8::splat(self.norm_sq), f32x8::splat(2.0));
+        let mut out = [f32x8::ZERO; 4];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = (f.rnorm_sq[i] + norm_sq - two * est[i]).max(f32x8::ZERO);
+        }
+        out
+    }
+
+    /// [`error_bound_scan`](Self::error_bound_scan) de un bloque.
+    pub fn bound_block(&self, f: &BlockFactors, eps: f32) -> Lanes {
+        let inf = f32x8::splat(f32::INFINITY);
+        if self.bound_q.is_infinite() {
+            return [inf; 4];
+        }
+        let (bq, eps) = (f32x8::splat(self.bound_q), f32x8::splat(eps));
+        let mut out = [f32x8::ZERO; 4];
+        for (i, o) in out.iter_mut().enumerate() {
+            let sp = f.spread[i];
+            *o = sp.is_inf().select(inf, sp * bq * eps);
         }
         out
     }
@@ -537,8 +590,8 @@ mod tests {
             .collect()
     }
 
-    /// `estimate_block` y `estimate_l2_block` dan, bit a bit, lo mismo que
-    /// una llamada suelta por código, en cualquier posición del bloque y con
+    /// `estimate_block`, `l2_block` y `bound_block` dan, bit a bit, lo mismo
+    /// que una llamada suelta por código, en cualquier posición del bloque y con
     /// bloques incompletos: un código traspuesto al sitio equivocado, o los
     /// pares y los impares cruzados, darían otro valor en alguna posición.
     /// D = 8.192 pasa del volcado de los acumuladores de 16 bits (512 bytes
@@ -577,13 +630,18 @@ mod tests {
                     let mut block = Vec::new();
                     pack_block(&bits, stride, &mut block);
                     let fs = &factors[start..end];
-                    let ip = q.estimate_block(&block, fs);
-                    let l2 = q.estimate_l2_block(&block, fs);
+                    let bf = BlockFactors::new(fs);
+                    let raw = q.estimate_block(&block, &bf);
+                    let ip: [f32; BLOCK] = cast(raw);
+                    let l2: [f32; BLOCK] = cast(q.l2_block(&raw, &bf));
+                    let bound: [f32; BLOCK] = cast(q.bound_block(&bf, 3.0));
                     for i in 0..end - start {
                         let one = q.estimate_scan(bits[i], &fs[i]);
                         assert_eq!(ip[i].to_bits(), one.to_bits(), "D={dim}, código {}", start + i);
                         let one = q.estimate_l2_scan(bits[i], &fs[i]);
                         assert_eq!(l2[i].to_bits(), one.to_bits(), "D={dim}, código {}", start + i);
+                        let one = q.error_bound_scan(&fs[i], 3.0);
+                        assert_eq!(bound[i].to_bits(), one.to_bits(), "D={dim}, código {}", start + i);
                     }
                 }
             }

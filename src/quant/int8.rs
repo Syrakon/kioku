@@ -110,6 +110,36 @@ impl<'a> Int8<'a> {
         s * self.scale
     }
 
+    /// [`dot`](Self::dot) para el re-rank: cuatro registros de ocho
+    /// carriles, de 32 en 32 bytes, para que las sumas no esperen unas a
+    /// otras. Otro orden de sumas, así que puede diferir de `dot` en los
+    /// últimos bits; es igual en cualquier CPU (`wide` hace las mismas
+    /// operaciones carril a carril, con o sin SIMD).
+    pub fn dot_fast(&self, q: &[f32]) -> f32 {
+        let n = self.data.len().min(q.len());
+        let (d32, dr) = self.data[..n].as_chunks::<32>();
+        let (q32, qr) = q[..n].as_chunks::<32>();
+        let mut acc = [f32x8::ZERO; 4];
+        for (d, x) in d32.iter().zip(q32) {
+            let [d0, d1]: [[u8; 16]; 2] = cast(*d);
+            let x: [f32x8; 4] = cast(*x);
+            let mut lanes = [i32x8::ZERO; 4];
+            for (j, half) in [d0, d1].into_iter().enumerate() {
+                let [lo, hi]: [i16x8; 2] = cast(i16x16::from_i8x16(i8x16::new(cast::<[u8; 16], [i8; 16]>(half))));
+                lanes[2 * j] = i32x8::from_i16x8(lo);
+                lanes[2 * j + 1] = i32x8::from_i16x8(hi);
+            }
+            for i in 0..4 {
+                acc[i] += f32x8::from_i32x8(lanes[i]) * x[i];
+            }
+        }
+        let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])).reduce_add();
+        for (&d, &x) in dr.iter().zip(qr) {
+            s += f32::from(d as i8) * x;
+        }
+        s * self.scale
+    }
+
     /// `‖v‖²` del vector decuantizado. Exacto: suma de enteros.
     pub fn norm_sq(&self) -> f32 {
         let s: i64 = self.data.iter().map(|&b| i64::from(b as i8) * i64::from(b as i8)).sum();
@@ -162,6 +192,18 @@ mod tests {
         assert_eq!(q.scale, 0.0);
         assert_eq!(q.dot(&[1.0; 10]), 0.0);
         assert_eq!(q.norm_sq(), 0.0);
+    }
+
+    #[test]
+    fn dot_fast_is_close_to_dot() {
+        for dim in [1usize, 15, 31, 32, 33, 384, 768] {
+            let v = sample(dim);
+            let bytes = encode(&v, dim).unwrap();
+            let q8 = Int8::parse(&bytes, dim).unwrap();
+            let q: Vec<f32> = (0..dim).map(|i| ((i * 31 % 97) as f32 - 48.0) / 29.0).collect();
+            let (a, b) = (q8.dot(&q), q8.dot_fast(&q));
+            assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "dim={dim}: {a} vs {b}");
+        }
     }
 
     #[test]
