@@ -88,6 +88,17 @@ unsafe_code = "forbid"
 # tenga instalada quien ejecute el banco, y dos máquinas darían números
 # distintos para la misma prueba.
 [dependencies]
+# `wide`: SIMD portable con API segura (SSE2/SSSE3/AVX2 en x86, NEON en ARM,
+# y un respaldo escalar en el resto). Es la segunda excepción a la regla de
+# cero dependencias, por petición expresa: en Rust estable, SIMD explícito
+# sin dependencia exige `std::arch` y `unsafe`, y el crate prohíbe `unsafe`.
+# El `unsafe` vive dentro de `wide` y de `safe_arch`, que ya lo encapsulan.
+# Elige las instrucciones al compilar (`cfg(target_feature)`), no al
+# ejecutar: el binario usa AVX2 solo si se compila para una CPU que lo tenga
+# (`.cargo/config.toml` fija x86-64-v3 para este repositorio). Sin features
+# por defecto es `no_std`. Trae `bytemuck` (reexportado como
+# `wide::bytemuck`) y, en x86, `safe_arch`.
+wide = { version = "1.7.1", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
 aes-gcm-siv = { version = "0.11", default-features = false, features = ["alloc", "aes"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }

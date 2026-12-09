@@ -20,12 +20,12 @@
 
 use std::vec::Vec;
 
-use super::hot::{self, List};
+use super::hot::{self, List, Vecs};
 use super::ivf::{default_nprobe, Centroids};
 use super::records::*;
 use super::{meta_u32, Collection, Hit, SearchOpts, M_NLIST};
 use crate::quant::padded_dim;
-use crate::quant::rabitq::{Code, Factors, Query};
+use crate::quant::rabitq::{pack_block, Code, Query, BLOCK};
 use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
 use crate::tx::ReadTxn;
@@ -83,16 +83,34 @@ struct Candidate {
 /// Lee del árbol los códigos de un tramo, para el índice en RAM. Valida
 /// cada clave y la longitud de cada código aquí, una vez, al cargar.
 fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize) -> Result<List> {
-    let mut list = List { ids: Vec::new(), bits: Vec::new(), factors: Vec::new() };
+    let mut list = List { ids: Vec::new(), blocks: Vec::new(), factors: Vec::new() };
+    let mut bits: Vec<u8> = Vec::new();
     r.scan(NS_CODES, &seg.from, &seg.to)?.for_each(|key, val| {
         let (_, id) = parse_code_key(key)?;
         let code = Code::parse(val, dim)?;
         list.ids.push(id);
-        list.bits.extend_from_slice(code.bit_bytes());
+        bits.extend_from_slice(code.bit_bytes());
         list.factors.push(code.factors());
         Ok(())
     })?;
+    let stride = padded_dim(dim) / 8;
+    for group in bits.chunks(stride * BLOCK) {
+        let codes: Vec<&[u8]> = group.chunks_exact(stride).collect();
+        pack_block(&codes, stride, &mut list.blocks);
+    }
     Ok(list)
+}
+
+/// Lee VECS entero, en orden de id, para el re-rank en RAM. Valida la
+/// clave y la longitud de cada vector aquí, una vez.
+fn load_vecs(r: &ReadTxn<'_>, len: usize) -> Result<Vecs> {
+    let mut v = Vecs { ids: Vec::new(), data: Vec::new(), len };
+    r.scan(NS_VECS, &[], &upper(8))?.for_each(|key, val| {
+        v.ids.push(parse_id_key(key, NS_VECS)?);
+        v.data.extend_from_slice(decode_vec(val, len)?);
+        Ok(())
+    })?;
+    Ok(v)
 }
 
 impl Collection {
@@ -164,40 +182,45 @@ impl Collection {
             clk.lap(Phase::Cursor);
             codes += list.ids.len() as u64;
             let stride = padded_dim(dim) / 8;
-            let mut take = |id: u64, est: f32, f: &Factors| {
-                if self.info.rerank {
-                    let bound = bound_scale * q.error_bound_scan(f, RERANK_EPS);
+            // Por bloques de 32 códigos traspuestos (FastScan): una búsqueda
+            // en registro por byte del código sirve para los 32.
+            let blocks = list.blocks.chunks_exact(stride * BLOCK);
+            for ((ids, fs), block) in list.ids.chunks(BLOCK).zip(list.factors.chunks(BLOCK)).zip(blocks) {
+                let est = if l2 { q.estimate_l2_block(block, fs).map(|e| -e) } else { q.estimate_block(block, fs).map(|e| e + add) };
+                if !self.info.rerank {
+                    for (&id, est) in ids.iter().zip(est) {
+                        cands.push(Candidate { id, est, bound: 0.0 });
+                    }
+                    continue;
+                }
+                let mut bound = [0.0f32; BLOCK];
+                for (b, f) in bound.iter_mut().zip(fs) {
+                    *b = bound_scale * q.error_bound_scan(f, RERANK_EPS);
+                }
+                // Casi ningún código cambia nada: con `lower` lleno, uno cuya
+                // cota inferior no pasa de `τ` no entra en `lower`
+                // (`TopK::push` lo descarta), y si además su cota superior
+                // queda por debajo de `τ`, tampoco es candidato. `τ` solo
+                // sube al avanzar, así que un código tranquilo con el `τ` de
+                // ahora lo sigue estando con el de más adelante: basta con
+                // recorrer, en orden, los que no lo son. Una cota inferior
+                // NaN no es comparable, y `TopK::push` sí la guarda: cuenta
+                // como no tranquilo.
+                let tau = lower.kth();
+                let mut busy = 0u32;
+                for (i, (&e, &b)) in est.iter().zip(&bound).enumerate().take(ids.len()) {
+                    let enters = (e - b).partial_cmp(&tau).is_none_or(|o| o.is_gt());
+                    busy |= u32::from(enters | (e + b >= tau)) << i;
+                }
+                while busy != 0 {
+                    let i = busy.trailing_zeros() as usize;
+                    busy &= busy - 1;
+                    let (est, bound) = (est[i], bound[i]);
                     lower.push(est - bound);
                     if est + bound >= lower.kth() {
-                        cands.push(Candidate { id, est, bound });
+                        cands.push(Candidate { id: ids[i], est, bound });
                     }
-                } else {
-                    cands.push(Candidate { id, est, bound: 0.0 });
                 }
-            };
-            // De cuatro en cuatro (una pasada por la tabla de la consulta
-            // para los cuatro) y el resto suelto. Mismo orden de `take` que
-            // uno a uno: `lower` y `cands` quedan idénticos.
-            let (ids4, ids_rest) = list.ids.as_chunks::<4>();
-            let bits4 = list.bits.chunks_exact(4 * stride);
-            let bits_rest = bits4.remainder();
-            let (fs4, fs_rest) = list.factors.as_chunks::<4>();
-            for ((ids, bits), fs) in ids4.iter().zip(bits4).zip(fs4) {
-                let b: [&[u8]; 4] = [
-                    &bits[..stride],
-                    &bits[stride..2 * stride],
-                    &bits[2 * stride..3 * stride],
-                    &bits[3 * stride..],
-                ];
-                let f = [&fs[0], &fs[1], &fs[2], &fs[3]];
-                let est = if l2 { q.estimate_l2_scan4(b, f).map(|e| -e) } else { q.estimate_scan4(b, f).map(|e| e + add) };
-                for i in 0..4 {
-                    take(ids[i], est[i], f[i]);
-                }
-            }
-            for ((&id, bits), f) in ids_rest.iter().zip(bits_rest.chunks_exact(stride)).zip(fs_rest) {
-                let est = if l2 { -q.estimate_l2_scan(bits, f) } else { q.estimate_scan(bits, f) + add };
-                take(id, est, f);
             }
             clk.lap(Phase::Estimate);
         }
@@ -212,7 +235,9 @@ impl Collection {
 
         let tau = lower.kth();
         cands.retain(|c| c.est + c.bound >= tau);
-        cands.sort_by(|a, b| (b.est + b.bound).total_cmp(&(a.est + a.bound)));
+        // Sin estabilidad, que cuesta memoria auxiliar y tiempo: el id
+        // desempata, así que el orden sigue siendo total y reproducible.
+        cands.sort_unstable_by(|a, b| (b.est + b.bound).total_cmp(&(a.est + a.bound)).then(a.id.cmp(&b.id)));
         profile::count(Count::Candidates, cands.len() as u64);
         clk.lap(Phase::Select);
 
@@ -220,12 +245,12 @@ impl Collection {
         let int8_len = self.int8_len();
         let mut exact = TopK::new(k);
         let mut scored: Vec<(u64, f32)> = Vec::new();
+        let vecs = self.hot.vecs(r.txn_id(), || load_vecs(r, int8_len))?;
         for c in cands.iter().take(max_rerank.unwrap_or(usize::MAX)) {
             if c.est + c.bound < exact.kth() {
                 break;
             }
-            let vec = r.get(NS_VECS, &id_key(c.id))?.ok_or(Error::CorruptRecord { ns: NS_VECS })?;
-            let bytes = decode_vec(&vec, int8_len)?;
+            let bytes = vecs.get(c.id).ok_or(Error::CorruptRecord { ns: NS_VECS })?;
             let v = Int8::parse(bytes, qv.len())?;
             clk.lap(Phase::RerankRead);
             let s = if l2 { -v.l2_sq(qv, q_norm_sq) } else { v.dot(qv) };

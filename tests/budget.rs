@@ -33,7 +33,11 @@ fn vectors(seed: u64, n: usize) -> Vec<Vec<f32>> {
 fn base() -> Collection {
     let c = Collection::create(Box::new(MemStorage::new()), CollectionOpts::new("m", DIM as u32, Metric::Cosine)).unwrap();
     let vs = vectors(7, N);
-    let texts: Vec<String> = (0..N).map(|i| format!("t{i}")).collect();
+    // Textos de unos cientos de bytes, como los fragmentos de verdad: así
+    // las páginas de PAYLOAD que lee una búsqueda pesan lo que pesan en una
+    // base real. Con textos de dos bytes, volver a una base tras perder sus
+    // páginas no recargaba casi nada, y no había desalojo que observar.
+    let texts: Vec<String> = (0..N).map(|i| format!("t{i} {}", "x".repeat(600))).collect();
     let chunks: Vec<Chunk<'_>> = vs
         .iter()
         .zip(&texts)
@@ -100,10 +104,12 @@ fn limit_for_target(target: usize) -> usize {
 fn the_least_recently_used_idle_base_loses_its_pages_first() {
     let (h, p) = split_after_search();
     let r = h + p;
-    // Soltar las páginas de una base basta, y soltar además las de otra no
-    // haría falta: el objetivo queda entre 3r - p y 3r - p + h/2.
-    assert!(h < 2 * p, "la prueba supone que el índice pesa menos que el doble de la caché");
-    let budget = Budget::new(limit_for_target(3 * r - p + h / 2));
+    // Objetivo 3r - p: soltar las páginas de una base basta, y soltar
+    // además las de otra no hace falta. Al volver a `a`, lo que recarga
+    // (las páginas de PAYLOAD y SOURCES de sus aciertos; los vectores int8
+    // siguen en su índice en RAM) pasa del límite, que es ~10 % más que el
+    // objetivo, y hay que soltar las páginas de otra.
+    let budget = Budget::new(limit_for_target(3 * r - p));
     let [a, b, c] = warm_bases::<3>(&budget);
     assert_eq!(budget.bases(), 3);
     assert_eq!(budget.used(), 3 * r);

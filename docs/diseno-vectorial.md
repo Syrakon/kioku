@@ -574,7 +574,8 @@ precalcula al cargar la lista lo que no depende de la consulta, y
 `Query::estimate_scan` suma `Σ u_i` con una tabla por consulta de 256
 entradas por byte del código: 34 ns por código, la mitad, con el mismo
 valor que `estimate`. Bajar más pide SIMD (búsqueda en tabla de 16 entradas
-por registro, como FastScan), y en Rust estable eso es `unsafe`.
+por registro, como FastScan), y en Rust estable eso es `unsafe`. Hecho más
+tarde con el crate `wide`, sin `unsafe` propio: ver §15.
 
 **Lo que queda, D = 768:** estimación 540 µs, lectura del int8 para re-rank
 306 µs (43 `get` por consulta), PAYLOAD y SOURCES 139 µs (20 `get`). Cada
@@ -835,3 +836,74 @@ exacto, `k` = 8, 1.000 consultas):
 - La base de §13 llevaba embeddings sintéticos, sin estructura (coseno
   top-1 medio 0,106 frente a 0,563 con los reales): vale para BM25, pero
   no para medir la búsqueda vectorial.
+
+## 15. SIMD, FastScan y re-rank en RAM
+
+Tres cambios tomados de FAISS. Ninguno cambia el formato del fichero ni los
+resultados: las estimaciones y las puntuaciones son las mismas, bit a bit.
+
+- **SIMD con `wide`.** Es la segunda dependencia de runtime, justificada en
+  `Cargo.toml`. Da tipos de registro (`u8x32`, `f32x8`…) con una API segura.
+  El `unsafe` queda dentro de `wide` y `safe_arch`, y `unsafe_code =
+  "forbid"` sigue en pie. `wide` elige las instrucciones al compilar, así
+  que `.cargo/config.toml` fija `target-cpu=x86-64-v3` (AVX2) para este
+  repositorio. Quien use kioku como dependencia elige su propia CPU; sin
+  AVX2 ni SSSE3, `wide` usa su respaldo escalar y todo sigue funcionando,
+  más lento.
+- **Escaneo FastScan** (`rabitq::pack_block`, `Query::estimate_block`). La
+  lista en RAM guarda los bits en bloques de 32 códigos traspuestos: por
+  cada byte del código, 32 bytes seguidos, uno por código. La consulta
+  prepara dos tablas de 16 entradas por byte, una por nibble, con la suma de
+  `u_i` de sus cuatro coordenadas. Una búsqueda en registro (`pshufb`)
+  resuelve un nibble para los 32 códigos a la vez. Las sumas se acumulan en
+  `u16`, pares e impares por separado, y se vuelcan a `u32` cada 512 bytes,
+  antes de que puedan desbordar. Son las mismas sumas enteras que con la
+  tabla de 256 entradas de antes. El test
+  `the_block_scan_matches_single_scans` lo comprueba bit a bit, con bloques
+  incompletos y a D = 8.192, por encima del volcado.
+- **Poda por bloque.** Tras estimar un bloque, una máscara marca los códigos
+  que podrían entrar en `lower` o ser candidatos con el `τ` de ese momento.
+  Solo esos se recorren, en orden. Como `τ` solo sube, un código descartado
+  no habría hecho nada en el recorrido de uno en uno.
+- **Re-rank en RAM** (`hot::Vecs`), lo que FAISS llama *refine*. La primera
+  búsqueda con re-rank lee VECS entero, en un recorrido secuencial, al
+  índice en RAM. Desde entonces, cada candidato re-rankeado es una búsqueda
+  binaria por id en vez de un `get` del árbol: ~0,2 µs frente a ~3 µs. El
+  precio es `dim + 12` bytes de RAM por vector, unos 39 MiB con 100.000
+  vectores a D = 384. Cuenta para el `Budget` como el resto del índice en
+  RAM, y se suelta con él. Se vuelve a cargar tras cada commit, como las
+  listas.
+- **Producto int8 con `f32x8`.** Mismos ocho carriles y sin FMA, así que el
+  resultado es el mismo que el del bucle escalar.
+
+**Medido** con la base de §14: 100.000 vectores reales, D = 384, IVF de 316
+listas, 1 hilo, Ryzen 7 3700X, `k` = 8, 500 consultas:
+
+| paso | `estimate` | lectura del re-rank | `search`, consultas/s |
+|---|---|---|---|
+| antes | 356 µs | 429 µs | ~1.090 |
+| + FastScan | 136 µs | 419 µs | ~1.480 |
+| + re-rank en RAM | 143 µs | 36 µs | ~3.400 |
+| + poda por bloque e int8 SIMD | 92 µs | 32 µs | 3.900–4.150 |
+
+Compilar para x86-64-v3 sin cambiar código no daba nada: las tablas de 256
+entradas ya no dependían de POPCNT.
+
+Con el margen ganado, el recall se puede subir con `nprobe` (recall@8 contra
+el top-10 exacto):
+
+| `nprobe` | recall@8 | `search`, consultas/s |
+|---|---|---|
+| 53 (por defecto, `nlist/6`) | 0,950 | ~4.000 |
+| 80 | 0,964 | ~3.450 |
+| 120 | 0,974 | ~2.800 |
+| 160 | 0,981 | ~2.400 |
+| 316 (todas) | 0,994 | ~1.380 |
+
+El objetivo de la fase 5 (recall ≥ 0,99 y ≥ 1.000 consultas/s a la vez),
+que con datos reales no se alcanzaba (§12), queda cumplido recorriendo
+todas las listas. `nprobe` por defecto no se ha cambiado.
+
+`search_hybrid` sube de ~1.080 a 2.200–2.600 consultas/s con `depth` = 20.
+Su tope de re-rank (`max_rerank`, §14) ya pesa poco, porque cada re-rank
+cuesta ahora ~0,3 µs, pero se mantiene.

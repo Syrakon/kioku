@@ -39,6 +39,9 @@
 
 use alloc::vec::Vec;
 
+use wide::bytemuck::cast;
+use wide::{u16x16, u8x32};
+
 use super::{check_vector, fmath, norm_sq_f64, Rotation};
 use crate::{Error, Result};
 
@@ -58,6 +61,28 @@ pub const QUERY_BITS: usize = 4;
 /// Quien necesite una cota más conservadora usa
 /// [`Query::error_bound_eps`] con 3,0 (> 99,5 % medido).
 pub const EPSILON0: f32 = 1.9;
+
+/// Códigos por bloque del escaneo traspuesto ([`pack_block`]): los que caben
+/// en un registro de 256 bits, un byte por código.
+pub const BLOCK: usize = 32;
+
+/// Añade a `out` los bits de hasta [`BLOCK`] códigos traspuestos, como los
+/// lee [`Query::estimate_block`]: por cada byte `p` del código, 32 bytes con
+/// el byte `p` de cada código. Los huecos de un bloque incompleto van a
+/// cero. `codes` son [`Code::bit_bytes`], todos de `stride` bytes.
+///
+/// Es la disposición de FastScan (André, Kermarrec y Le Scouarnec, 2015;
+/// la de `IndexIVFFastScan` de FAISS): con ella, el byte `p` de 32 códigos
+/// es una sola carga de registro.
+pub fn pack_block(codes: &[&[u8]], stride: usize, out: &mut Vec<u8>) {
+    let base = out.len();
+    out.resize(base + stride * BLOCK, 0);
+    for (j, code) in codes.iter().take(BLOCK).enumerate() {
+        for (p, &b) in code.iter().take(stride).enumerate() {
+            out[base + p * BLOCK + j] = b;
+        }
+    }
+}
 
 /// Longitud del código para una dimensión (sin rellenar).
 pub const fn code_len(dim: usize) -> usize {
@@ -216,6 +241,9 @@ pub struct Query {
     /// vez de cinco popcount por palabra, que sin la instrucción POPCNT
     /// (x86-64 base) son lentos.
     lut: Vec<[u8; 256]>,
+    /// Tablas de [`weighted_block`](Self::weighted_block): dos por byte del
+    /// código (nibble bajo y alto), de 16 entradas repetidas en 32 bytes.
+    nib: Vec<u8x32>,
 }
 
 impl Query {
@@ -271,6 +299,23 @@ impl Query {
                 row
             })
             .collect();
+        // Las mismas sumas por nibble para `weighted_block`: para el byte
+        // `p`, la tabla del nibble bajo (coordenadas 8p..8p+3) y la del alto
+        // (8p+4..8p+7), repetidas en las dos mitades del registro porque
+        // `pshufb` busca en cada mitad de 16 bytes por separado.
+        let nib = us
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|u4| {
+                let mut t = [0u8; 32];
+                for v in 1..16usize {
+                    t[v] = t[v & (v - 1)] + u4[v.trailing_zeros() as usize];
+                    t[v + 16] = t[v];
+                }
+                u8x32::new(t)
+            })
+            .collect();
         let sum_quant = (f64::from(lo) * n as f64 + f64::from(delta) * sum_u as f64) as f32;
         let inv_sqrt_n = if n > 0 { 1.0 / fmath::sqrt(n as f32) } else { 0.0 };
         Self {
@@ -289,6 +334,7 @@ impl Query {
                 (fmath::sqrt_f64(norm_sq) as f32) / fmath::sqrt((n - 1) as f32)
             },
             lut,
+            nib,
         }
     }
 
@@ -320,54 +366,62 @@ impl Query {
         weighted
     }
 
-    /// [`weighted`](Self::weighted) de cuatro códigos a la vez, en una sola
-    /// pasada por la tabla: cada fila de `lut` se lee para los cuatro
-    /// mientras sigue en L1, en vez de recorrer los 32 KB de tabla (a
-    /// D = 1024) una vez por código.
-    fn weighted4(&self, bits: [&[u8]; 4]) -> [u32; 4] {
-        let mut acc = [0u32; 4];
-        let (rows8, rows_rest) = self.lut.as_chunks::<8>();
-        let (b0, r0) = bits[0].as_chunks::<8>();
-        let (b1, r1) = bits[1].as_chunks::<8>();
-        let (b2, r2) = bits[2].as_chunks::<8>();
-        let (b3, r3) = bits[3].as_chunks::<8>();
-        for ((((rows, w0), w1), w2), w3) in rows8.iter().zip(b0).zip(b1).zip(b2).zip(b3) {
-            let ws = [u64::from_le_bytes(*w0), u64::from_le_bytes(*w1), u64::from_le_bytes(*w2), u64::from_le_bytes(*w3)];
-            for (k, row) in rows.iter().enumerate() {
-                for (a, w) in acc.iter_mut().zip(ws) {
-                    *a += u32::from(row[((w >> (8 * k)) & 0xff) as usize]);
-                }
+    /// [`weighted`](Self::weighted) de los [`BLOCK`] códigos de un bloque de
+    /// [`pack_block`], a la vez. Por cada byte `p` del código, sus dos
+    /// nibbles son índices en dos tablas de 16 entradas (`nib`), y una
+    /// búsqueda en registro (`pshufb`) hace las 32 de golpe. Las sumas son
+    /// enteras y las mismas que con `lut`: el resultado es idéntico.
+    ///
+    /// Cada búsqueda da como mucho 4 · 15 = 60; las dos de un byte, 120, que
+    /// cabe en `u8`. Se acumulan en `u16` (pares e impares por separado) y
+    /// se vuelcan a `u32` cada [`FLUSH`] bytes, antes de que puedan
+    /// desbordar: 512 · 120 = 61.440 < 65.536.
+    fn weighted_block(&self, block: &[u8]) -> [u32; BLOCK] {
+        const FLUSH: usize = 512;
+        let mask = u8x32::splat(0x0F);
+        let low = u16x16::splat(0x00FF);
+        let (rows, _) = block.as_chunks::<BLOCK>();
+        let mut out = [0u32; BLOCK];
+        for (rows, tables) in rows.chunks(FLUSH).zip(self.nib.chunks(2 * FLUSH)) {
+            let (mut even, mut odd) = (u16x16::ZERO, u16x16::ZERO);
+            for (row, t) in rows.iter().zip(tables.as_chunks::<2>().0) {
+                let v = u8x32::new(*row);
+                let lo = v & mask;
+                let hi = cast::<u16x16, u8x32>(cast::<u8x32, u16x16>(v) >> 4) & mask;
+                let s: u16x16 = cast(t[0].swizzle_half_relaxed(lo) + t[1].swizzle_half_relaxed(hi));
+                even += s & low;
+                odd += s >> 8;
+            }
+            // Lane `i` de `u16x16` son los bytes 2i y 2i + 1: los códigos
+            // pares quedan en la parte baja y los impares en la alta.
+            for (i, (e, o)) in even.to_array().into_iter().zip(odd.to_array()).enumerate() {
+                out[2 * i] += u32::from(e);
+                out[2 * i + 1] += u32::from(o);
             }
         }
-        for (a, rest) in acc.iter_mut().zip([r0, r1, r2, r3]) {
-            for (row, &b) in rows_rest.iter().zip(rest) {
-                *a += u32::from(row[usize::from(b)]);
-            }
+        out
+    }
+
+    /// [`estimate_scan`](Self::estimate_scan) de un bloque de
+    /// [`pack_block`]: el mismo valor, bit a bit, para cada código. `f` son
+    /// los factores de los códigos reales del bloque, en orden; las
+    /// posiciones de relleno dan 0.
+    pub fn estimate_block(&self, block: &[u8], f: &[Factors]) -> [f32; BLOCK] {
+        let w = self.weighted_block(block);
+        let mut out = [0.0f32; BLOCK];
+        for ((o, &w), f) in out.iter_mut().zip(&w).zip(f) {
+            *o = self.finish_scan(w, f);
         }
-        acc
+        out
     }
 
-    /// [`estimate_scan`](Self::estimate_scan) de cuatro códigos: el mismo
-    /// valor, bit a bit, que cuatro llamadas sueltas.
-    pub fn estimate_scan4(&self, bits: [&[u8]; 4], f: [&Factors; 4]) -> [f32; 4] {
-        let w = self.weighted4(bits);
-        [
-            self.finish_scan(w[0], f[0]),
-            self.finish_scan(w[1], f[1]),
-            self.finish_scan(w[2], f[2]),
-            self.finish_scan(w[3], f[3]),
-        ]
-    }
-
-    /// [`estimate_l2_scan`](Self::estimate_l2_scan) de cuatro códigos.
-    pub fn estimate_l2_scan4(&self, bits: [&[u8]; 4], f: [&Factors; 4]) -> [f32; 4] {
-        let est = self.estimate_scan4(bits, f);
-        [
-            self.l2_from_estimate(est[0], f[0]),
-            self.l2_from_estimate(est[1], f[1]),
-            self.l2_from_estimate(est[2], f[2]),
-            self.l2_from_estimate(est[3], f[3]),
-        ]
+    /// [`estimate_l2_scan`](Self::estimate_l2_scan) de un bloque.
+    pub fn estimate_l2_block(&self, block: &[u8], f: &[Factors]) -> [f32; BLOCK] {
+        let mut out = self.estimate_block(block, f);
+        for (o, f) in out.iter_mut().zip(f) {
+            *o = self.l2_from_estimate(*o, f);
+        }
+        out
     }
 
     fn finish_scan(&self, weighted: u32, f: &Factors) -> f32 {
@@ -483,39 +537,59 @@ mod tests {
             .collect()
     }
 
-    /// `estimate_scan4` y `estimate_l2_scan4` dan, bit a bit, lo mismo que
-    /// cuatro llamadas sueltas a sus parejas de uno en uno, en cualquier
-    /// posición del grupo: un índice cruzado entre los cuatro códigos o
-    /// entre sus factores daría un valor distinto en alguna posición.
+    /// `estimate_block` y `estimate_l2_block` dan, bit a bit, lo mismo que
+    /// una llamada suelta por código, en cualquier posición del bloque y con
+    /// bloques incompletos: un código traspuesto al sitio equivocado, o los
+    /// pares y los impares cruzados, darían otro valor en alguna posición.
+    /// D = 8.192 pasa del volcado de los acumuladores de 16 bits (512 bytes
+    /// de código), con una consulta cuantizada casi entera a 15 para que las sumas
+    /// sean las máximas posibles.
     #[test]
-    fn the_four_code_scan_matches_four_single_scans() {
-        for dim in [1usize, 63, 64, 100, 384, 768, 1024] {
+    fn the_block_scan_matches_single_scans() {
+        for dim in [1usize, 63, 64, 100, 384, 768, 1024, 8192] {
             let rot = Rotation::new(dim, 0x4C0D).unwrap();
             let mut r = SplitMix64::new(dim as u64 ^ 0x44);
-            let mut codes: Vec<Vec<u8>> = (0..11)
+            let mut codes: Vec<Vec<u8>> = (0..44)
                 .map(|_| encode(&rot, &gaussianish(dim, &mut r)).unwrap())
                 .collect();
             let mut bad = codes[0].clone();
             let at = bad.len() - 4;
             bad[at..].copy_from_slice(&f32::NAN.to_le_bytes());
             codes.push(bad);
+            let n = crate::quant::padded_dim(dim);
+            let mut ones = vec![0u8; n / 8 + 8];
+            ones[..n / 8].fill(0xFF);
+            ones[n / 8..n / 8 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            ones[n / 8 + 4..].copy_from_slice(&0.5f32.to_le_bytes());
+            codes.push(ones);
             let parsed: Vec<Code<'_>> = codes.iter().map(|b| Code::parse(b, dim).unwrap()).collect();
             let factors: Vec<Factors> = parsed.iter().map(Code::factors).collect();
-            let q = Query::new(&rot, &gaussianish(dim, &mut r)).unwrap();
-            for g in 0..parsed.len() - 3 {
-                let bits = [0, 1, 2, 3].map(|i| parsed[g + i].bit_bytes());
-                let fs = [0, 1, 2, 3].map(|i| &factors[g + i]);
-                let ip = q.estimate_scan4(bits, fs);
-                let l2 = q.estimate_l2_scan4(bits, fs);
-                for i in 0..4 {
-                    let one = q.estimate_scan(bits[i], fs[i]);
-                    assert_eq!(ip[i].to_bits(), one.to_bits(), "D={dim}, grupo {g}, código {i}");
-                    let one = q.estimate_l2_scan(bits[i], fs[i]);
-                    assert_eq!(l2[i].to_bits(), one.to_bits(), "D={dim}, grupo {g}, código {i}");
+            let stride = n / 8;
+            let queries = [Query::new(&rot, &gaussianish(dim, &mut r)).unwrap(), {
+                let mut v = vec![1.0f32; n];
+                v[0] = 0.0;
+                Query::from_rotated(v, (n - 1) as f64)
+            }];
+            for q in &queries {
+                for start in (0..parsed.len()).step_by(BLOCK) {
+                    let end = (start + BLOCK).min(parsed.len());
+                    let bits: Vec<&[u8]> = parsed[start..end].iter().map(Code::bit_bytes).collect();
+                    let mut block = Vec::new();
+                    pack_block(&bits, stride, &mut block);
+                    let fs = &factors[start..end];
+                    let ip = q.estimate_block(&block, fs);
+                    let l2 = q.estimate_l2_block(&block, fs);
+                    for i in 0..end - start {
+                        let one = q.estimate_scan(bits[i], &fs[i]);
+                        assert_eq!(ip[i].to_bits(), one.to_bits(), "D={dim}, código {}", start + i);
+                        let one = q.estimate_l2_scan(bits[i], &fs[i]);
+                        assert_eq!(l2[i].to_bits(), one.to_bits(), "D={dim}, código {}", start + i);
+                    }
                 }
             }
         }
     }
+
 
     #[test]
     fn code_length_and_layout() {

@@ -19,8 +19,11 @@
 //!
 //! # RAM
 //!
-//! Proporcional a lo recorrido: como mucho, por vector, los bits del código
-//! (96 B a D = 768), su id (8 B) y sus factores (16 B), más los centroides
+//! Los vectores int8 del re-rank ([`Vecs`]) se cargan enteros en la primera
+//! búsqueda con re-rank: `dim + 4` bytes por vector (~39 MiB con 100.000 a
+//! D = 384, ~77 MiB a D = 768). El resto es proporcional a lo recorrido:
+//! como mucho, por vector, los bits del código
+//! (96 B a D = 768, más el relleno del último bloque de 32 de cada lista), su id (8 B) y sus factores (16 B), más los centroides
 //! en f32. Con 100.000 vectores a D = 768, ~12,6 MiB. Se libera al cerrar la base o con
 //! [`Collection::drop_hot`](super::Collection::drop_hot).
 
@@ -36,19 +39,43 @@ use crate::quant::rabitq::Factors;
 pub(crate) const FLAT: u32 = u32::MAX;
 
 /// Los códigos de un tramo, en el orden de sus claves, ya preparados para
-/// el escaneo: `bits` es la concatenación de los bits de cada id
-/// ([`Code::bit_bytes`](crate::quant::rabitq::Code::bit_bytes), todos de la
-/// misma longitud) y `factors` lo que no depende de la consulta.
+/// el escaneo: `blocks` son los bits de cada id en bloques traspuestos de
+/// [`BLOCK`](crate::quant::rabitq::BLOCK) códigos
+/// ([`pack_block`](crate::quant::rabitq::pack_block); el último, con
+/// relleno) y `factors` lo que no depende de la consulta.
 pub(crate) struct List {
     pub(crate) ids: Vec<u64>,
-    pub(crate) bits: Vec<u8>,
+    pub(crate) blocks: Vec<u8>,
     pub(crate) factors: Vec<Factors>,
+}
+
+/// Los vectores int8 del re-rank de toda la base (VECS), en RAM: lo que
+/// FAISS llama *refine*. Sin esto cada candidato re-rankeado es un `get`
+/// del árbol, ~3 µs si su página no está en caché; aquí, una búsqueda
+/// binaria. `ids` va ordenado (el de las claves de VECS) y el vector `i`
+/// son los bytes `i·len .. (i+1)·len` de `data`.
+pub(crate) struct Vecs {
+    pub(crate) ids: Vec<u64>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) len: usize,
+}
+
+impl Vecs {
+    pub(crate) fn get(&self, id: u64) -> Option<&[u8]> {
+        let i = self.ids.binary_search(&id).ok()?;
+        self.data.get(i * self.len..(i + 1) * self.len)
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len() + self.ids.len() * 8
+    }
 }
 
 #[derive(Default)]
 struct State {
     txn: TxnId,
     centroids: Option<Arc<Centroids>>,
+    vecs: Option<Arc<Vecs>>,
     /// Por lista IVF, o [`FLAT`].
     lists: HashMap<u32, Arc<List>>,
 }
@@ -97,6 +124,23 @@ impl Hot {
         Ok(c)
     }
 
+    pub(crate) fn vecs(&self, txn: TxnId, load: impl FnOnce() -> crate::Result<Vecs>) -> crate::Result<Arc<Vecs>> {
+        {
+            let st = self.lock();
+            if st.txn == txn
+                && let Some(v) = &st.vecs
+            {
+                return Ok(Arc::clone(v));
+            }
+        }
+        let v = Arc::new(load()?);
+        let mut st = self.lock();
+        if st.adopt(txn) {
+            st.vecs = Some(Arc::clone(&v));
+        }
+        Ok(v)
+    }
+
     pub(crate) fn list(&self, txn: TxnId, key: u32, load: impl FnOnce() -> crate::Result<List>) -> crate::Result<Arc<List>> {
         {
             let st = self.lock();
@@ -114,11 +158,12 @@ impl Hot {
         Ok(l)
     }
 
-    /// Bytes de vectores guardados ahora mismo: códigos, ids y centroides.
+    /// Bytes de vectores guardados ahora mismo: códigos, ids, centroides y
+    /// vectores int8.
     pub(crate) fn bytes(&self) -> usize {
         let st = self.lock();
-        let lists: usize = st.lists.values().map(|l| l.bits.len() + l.ids.len() * 8 + l.factors.len() * core::mem::size_of::<Factors>()).sum();
-        lists + st.centroids.as_ref().map_or(0, |c| c.bytes())
+        let lists: usize = st.lists.values().map(|l| l.blocks.len() + l.ids.len() * 8 + l.factors.len() * core::mem::size_of::<Factors>()).sum();
+        lists + st.centroids.as_ref().map_or(0, |c| c.bytes()) + st.vecs.as_ref().map_or(0, |v| v.bytes())
     }
 
     pub(crate) fn clear(&self) {
@@ -131,7 +176,7 @@ mod tests {
     use super::*;
 
     fn list(id: u64) -> List {
-        List { ids: vec![id], bits: Vec::new(), factors: Vec::new() }
+        List { ids: vec![id], blocks: Vec::new(), factors: Vec::new() }
     }
 
     fn cached(h: &Hot, txn: TxnId, key: u32) -> Option<u64> {

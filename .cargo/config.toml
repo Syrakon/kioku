@@ -1,0 +1,8 @@
+# x86-64-v3 (AVX2, FMA, POPCNT, BMI2): lo que `wide` necesita para usar
+# instrucciones de 256 bits en el escaneo. Sin esto, Rust compila para el
+# x86-64 base (SSE2), sin `pshufb` ni POPCNT, y el escaneo FastScan cae al
+# respaldo escalar de `wide`. Solo afecta a lo que se compila desde este
+# repositorio: quien use kioku como dependencia elige su propia CPU objetivo.
+# Todo x86 de 2015 en adelante (Haswell, Zen) lo tiene.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

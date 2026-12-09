@@ -8,6 +8,9 @@
 
 use alloc::vec::Vec;
 
+use wide::bytemuck::cast;
+use wide::{f32x8, i16x16, i16x8, i32x8, i8x16};
+
 use super::{check_vector, fmath};
 use crate::{Error, Result};
 
@@ -74,11 +77,27 @@ impl<'a> Int8<'a> {
     }
 
     /// `⟨v, q⟩` con `q` en `f32`. Ocho acumuladores, como `quant::dot`.
+    ///
+    /// Los ocho carriles van en un registro (`f32x8`): de 16 en 16 bytes, se
+    /// extienden a `i16` y luego a `i32`, y se pasan a `f32` (exacto en
+    /// [−127, 127]). Multiplicación y suma van por separado, sin FMA, así que
+    /// cada carril redondea igual que el bucle escalar: el resultado es el
+    /// mismo bit a bit, con o sin SIMD.
     pub fn dot(&self, q: &[f32]) -> f32 {
         let n = self.data.len().min(q.len());
-        let (dc, dr) = self.data[..n].as_chunks::<8>();
-        let (qc, qr) = q[..n].as_chunks::<8>();
-        let mut acc = [0.0f32; 8];
+        let (d16, d16r) = self.data[..n].as_chunks::<16>();
+        let (q16, q16r) = q[..n].as_chunks::<16>();
+        let mut acc = f32x8::ZERO;
+        for (d, x) in d16.iter().zip(q16) {
+            let wide16 = i16x16::from_i8x16(i8x16::new(cast::<[u8; 16], [i8; 16]>(*d)));
+            let [lo, hi]: [i16x8; 2] = cast(wide16);
+            let [x0, x1]: [f32x8; 2] = cast(*x);
+            acc += f32x8::from_i32x8(i32x8::from_i16x8(lo)) * x0;
+            acc += f32x8::from_i32x8(i32x8::from_i16x8(hi)) * x1;
+        }
+        let mut acc = acc.to_array();
+        let (dc, dr) = d16r.as_chunks::<8>();
+        let (qc, qr) = q16r.as_chunks::<8>();
         for (d, x) in dc.iter().zip(qc) {
             for l in 0..8 {
                 acc[l] += f32::from(d[l] as i8) * x[l];
