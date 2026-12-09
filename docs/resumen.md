@@ -70,6 +70,10 @@ let hits = kioku::search(&[&a, &b], &q, &opts)?;
 let hits = c.search_text("parseKeyValue E4021", 8)?;
 let hits = kioku::search_text(&[&a, &b], "retry policy", 8)?;
 
+// Híbrida: vectorial + BM25 fundidas por posición (RRF). `score` es el RRF.
+let hits = c.search_hybrid(&q, "retry policy E4021", &HybridOpts { k: 8, ..HybridOpts::default() })?;
+let hits = kioku::search_hybrid(&[&a, &b], &q, "retry policy", &HybridOpts::default())?;
+
 c.stats()?; c.train_advised()?; c.train(&TrainOpts::default())?; c.check()?;
 ```
 
@@ -141,10 +145,12 @@ las bases ociosas, en orden LRU.
   reales, recall en el escenario de muchas bases.
 - **Por decidir en griu:** si el paso a IVF debe ser automático dentro del
   `commit` (es poco código) y si se baja `ivf_threshold`.
-- **Búsqueda léxica (BM25), hecha; la híbrida no.** El tokenizador es
+- **Búsqueda léxica (BM25) e híbrida, hechas.** El tokenizador es
   para inglés: Porter, stopwords de Lucene, y los identificadores se indexan
   enteros y por partes. Con 100.000 textos de DBpedia: 1.081 consultas/s y
   ~470 B de disco por fragmento. Construir es lento, ~1 ms por fragmento
-  frente a ~0,06 ms sin índice léxico. Falta combinar vectorial y BM25 en
-  una sola búsqueda (*Reciprocal Rank Fusion*); mientras, griu puede hacer
-  las dos y mezclarlas por posición. Detalle en `diseno-vectorial.md` §13.
+  frente a ~0,06 ms sin índice léxico. `search_hybrid` funde la lista
+  vectorial y la BM25 con *Reciprocal Rank Fusion* (`rrf_k` = 60, 20
+  candidatos por lista, pesos ajustables): 477 consultas/s, el coste de
+  las dos búsquedas sumadas. Detalle en
+  `diseno-vectorial.md` §13 y §14.

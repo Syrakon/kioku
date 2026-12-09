@@ -28,7 +28,7 @@ use std::vec::Vec;
 
 use super::records::*;
 use super::{meta_u64, Collection, Hit};
-use crate::tx::WriteTxn;
+use crate::tx::{ReadTxn, WriteTxn};
 use crate::{Error, Result};
 pub(crate) use block::Posting;
 use block::BLOCK_MAX;
@@ -229,23 +229,37 @@ impl Collection {
 /// Todas las bases tienen que tener el índice léxico (`LexicalDisabled` si
 /// no). No hace falta que compartan modelo de embedding.
 pub fn search_text(bases: &[&Collection], query: &str, k: usize) -> Result<Vec<Hit>> {
-    for (i, b) in bases.iter().enumerate() {
-        if !b.info.lexical {
-            return Err(Error::LexicalDisabled { base: i as u32 });
-        }
-    }
-    let q = analyze(query);
-    if bases.is_empty() || k == 0 || q.terms.is_empty() {
+    check_lexical(bases)?;
+    if bases.is_empty() || k == 0 {
         return Ok(Vec::new());
     }
     let stamp = super::budget::tick();
     let _in_use: Vec<_> = bases.iter().filter_map(|b| b.enter_budget(stamp)).collect();
     let readers: Vec<_> = bases.iter().map(|b| b.db.begin_read()).collect();
+    ranked(&readers, query, k)?.into_iter().map(|(i, id, s)| bases[i].hit(&readers[i], i, id, s)).collect()
+}
+
+/// `LexicalDisabled` si alguna base no tiene índice léxico.
+pub(crate) fn check_lexical(bases: &[&Collection]) -> Result<()> {
+    match bases.iter().position(|b| !b.info.lexical) {
+        Some(i) => Err(Error::LexicalDisabled { base: i as u32 }),
+        None => Ok(()),
+    }
+}
+
+/// El top-k BM25 del conjunto como `(base, id, puntuación)`, de mayor a
+/// menor. Una `ReadTxn` por base, todas con índice léxico; sin leer PAYLOAD
+/// ni SOURCES.
+pub(crate) fn ranked(readers: &[ReadTxn<'_>], query: &str, k: usize) -> Result<Vec<(usize, u64, f32)>> {
+    let q = analyze(query);
+    if k == 0 || q.terms.is_empty() {
+        return Ok(Vec::new());
+    }
 
     // Estadísticas del conjunto.
     let (mut docs, mut toks) = (0u64, 0u64);
     let mut df: Vec<u64> = vec![0; q.terms.len()];
-    for r in &readers {
+    for r in readers {
         docs += meta_u64(r.get(NS_META, M_LEX_DOCS)?)?;
         toks += meta_u64(r.get(NS_META, M_LEX_TOKENS)?)?;
         for (j, t) in q.terms.keys().enumerate() {
@@ -280,12 +294,12 @@ pub fn search_text(bases: &[&Collection], query: &str, k: usize) -> Result<Vec<H
         }
     }
 
-    let mut ranked: Vec<((usize, u64), f32)> = scores.into_iter().collect();
+    let mut ranked: Vec<(usize, u64, f32)> = scores.into_iter().map(|((i, id), s)| (i, id, s)).collect();
     // A igual puntuación, la base que va antes y luego el id menor: el
     // resultado no depende del orden de un `HashMap`.
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
     ranked.truncate(k);
-    ranked.into_iter().map(|((i, id), s)| bases[i].hit(&readers[i], i, id, s)).collect()
+    Ok(ranked)
 }
 
 /// Para `check`: el índice léxico que tendría que haber según los PAYLOAD,

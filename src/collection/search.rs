@@ -261,16 +261,8 @@ impl Collection {
 /// aplica por base —`opts.min_score`, o el de cada base si es `None`— antes
 /// de mezclar. Vacío significa «nada supera el umbral».
 pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result<Vec<Hit>> {
-    let Some(first) = bases.first() else {
-        return Ok(Vec::new());
-    };
-    for (i, b) in bases.iter().enumerate().skip(1) {
-        let (x, y) = (&first.info, &b.info);
-        if x.model != y.model || x.dim != y.dim || x.metric != y.metric {
-            return Err(Error::ModelMismatch { a: 0, b: i as u32 });
-        }
-    }
-    if opts.k == 0 {
+    check_models(bases)?;
+    if bases.is_empty() || opts.k == 0 {
         return Ok(Vec::new());
     }
     profile::count(Count::Searches, 1);
@@ -279,11 +271,45 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
     let stamp = super::budget::tick();
     let _in_use: Vec<_> = bases.iter().filter_map(|b| b.enter_budget(stamp)).collect();
     let mut clk = Clock::start();
+    let readers: Vec<_> = bases.iter().map(|b| b.db.begin_read()).collect();
+    let ranked = ranked(bases, &readers, query, opts, &mut clk)?;
+    let mut hits = Vec::with_capacity(ranked.len());
+    for (i, id, score) in ranked {
+        hits.push(bases[i].hit(&readers[i], i, id, score)?);
+    }
+    profile::count(Count::Hits, hits.len() as u64);
+    clk.lap(Phase::Hits);
+    Ok(hits)
+}
 
+/// `ModelMismatch` si las bases no comparten modelo, dimensión y métrica.
+pub(crate) fn check_models(bases: &[&Collection]) -> Result<()> {
+    let Some(first) = bases.first() else {
+        return Ok(());
+    };
+    for (i, b) in bases.iter().enumerate().skip(1) {
+        let (x, y) = (&first.info, &b.info);
+        if x.model != y.model || x.dim != y.dim || x.metric != y.metric {
+            return Err(Error::ModelMismatch { a: 0, b: i as u32 });
+        }
+    }
+    Ok(())
+}
+
+/// El top-k vectorial del conjunto como `(base, id, puntuación)`, de mayor
+/// a menor, con el umbral de cada base aplicado. Una `ReadTxn` por base en
+/// `readers`, en el mismo orden; sin leer PAYLOAD ni SOURCES.
+pub(crate) fn ranked(
+    bases: &[&Collection],
+    readers: &[ReadTxn<'_>],
+    query: &[f32],
+    opts: &SearchOpts,
+    clk: &mut Clock,
+) -> Result<Vec<(usize, u64, f32)>> {
     // Con la misma semilla (la de por defecto), la consulta se prepara una
     // sola vez para todas las bases.
     let mut prepared: Option<(u64, Vec<f32>, Query)> = None;
-    let mut hits = Vec::new();
+    let mut out = Vec::new();
     for (i, base) in bases.iter().enumerate() {
         if prepared.as_ref().is_none_or(|(seed, _, _)| *seed != base.info.seed) {
             let qv = base.prepare(query)?;
@@ -298,21 +324,17 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
             Some(m) => Some(m),
             None => base.default_min_score()?,
         };
-        let r = base.db.begin_read();
         clk.lap(Phase::Prepare);
-        for (id, score) in base.top_ids(&r, qv, q, opts.k, opts.nprobe, &mut clk)? {
-            if min.is_some_and(|m| score < m) {
-                continue;
+        for (id, score) in base.top_ids(&readers[i], qv, q, opts.k, opts.nprobe, clk)? {
+            if min.is_none_or(|m| score >= m) {
+                out.push((i, id, score));
             }
-            hits.push(base.hit(&r, i, id, score)?);
-            profile::count(Count::Hits, 1);
         }
-        clk.lap(Phase::Hits);
     }
     // Orden estable: a igual puntuación, gana la base que va antes en la
     // lista, y dentro de una base, el orden de `top_ids`.
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    hits.truncate(opts.k);
+    out.sort_by(|a, b| b.2.total_cmp(&a.2));
+    out.truncate(opts.k);
     clk.lap(Phase::Merge);
-    Ok(hits)
+    Ok(out)
 }

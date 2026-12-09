@@ -13,6 +13,7 @@
 mod budget;
 mod check;
 mod hot;
+mod hybrid;
 pub mod ivf;
 pub mod lexical;
 pub(crate) mod records;
@@ -30,6 +31,7 @@ use crate::{Error, Result, Storage};
 use records::*;
 
 pub use budget::Budget;
+pub use hybrid::{search_hybrid, HybridOpts};
 pub use lexical::search_text;
 pub use search::search;
 pub use train::{TrainOpts, TrainReport};

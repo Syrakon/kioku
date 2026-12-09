@@ -744,6 +744,59 @@ BM25 no tiene escala absoluta. Una base sin índice léxico da
   16 transacciones), y cada carga de 1.000 fragmentos reescribe miles de
   hojas. Las páginas vivas son las mismas.
 
-**Pendiente:** la búsqueda híbrida (vectorial + BM25), con fusión por
-posición (*Reciprocal Rank Fusion*), porque las dos puntuaciones no son
-comparables.
+La búsqueda híbrida, que combina esta lista con la vectorial, está en §14.
+
+## 14. Búsqueda híbrida (vectorial + BM25)
+
+`search_hybrid(bases, embedding, text, opts)` y
+`Collection::search_hybrid` (`collection/hybrid.rs`). Calcula las dos listas
+del conjunto de bases, la vectorial (como `search`) y la BM25 (como
+`search_text`), y las funde por posición con *Reciprocal Rank Fusion*:
+
+    rrf(d) = Σ_listas peso / (rrf_k + posición de d en la lista)
+
+con la posición empezando en 1. No se suman las puntuaciones porque no son
+comparables: un coseno frente a una suma de pesos BM25 sin escala.
+
+- **Opciones** (`HybridOpts`): `k`; `depth`, candidatos por lista (20 por
+  defecto; se usa `max(depth, k)`); `rrf_k` = 60, el del artículo original
+  (Cormack, Clarke y Büttcher, 2009); `vector_weight` y `text_weight`, 1
+  por defecto, y con 0 la lista ni se calcula; `min_score` y `nprobe`, que
+  solo afectan a la lista vectorial.
+- **`Hit::score` es la puntuación RRF.** Solo sirve para ordenar. A igual
+  puntuación gana la mejor posición en alguna lista; luego la base que va
+  antes y el id menor.
+- **Una instantánea por base:** las dos listas se leen con la misma
+  `ReadTxn` de cada base. PAYLOAD y SOURCES se leen solo para los `k`
+  finales, no para los `2·depth` candidatos.
+- **Requisitos:** las de las dos búsquedas. Mismo modelo, dimensión y
+  métrica (`ModelMismatch`) e índice léxico en todas (`LexicalDisabled`),
+  aunque un peso sea 0. Un texto sin términos útiles deja solo la lista
+  vectorial.
+
+**Medido** con 100.000 textos de DBpedia y sus embeddings reales de
+all-MiniLM-L6-v2 (D = 384), IVF entrenado (316 listas, `nprobe` por
+defecto), `Sync::Commit`, 1 hilo, `k` = 8, 1.000 consultas vectoriales
+emparejadas con consultas de texto de 4 palabras, Ryzen 7 3700X:
+
+| búsqueda | consultas/s | ms |
+|---|---|---|
+| `search`, `k` = 8 | 1.130 | 0,89 |
+| `search`, `k` = 40 | 465 | 2,15 |
+| `search_text`, `k` = 8 | 1.411 | 0,71 |
+| `search_hybrid`, `depth` = 8 | 616 | 1,62 |
+| `search_hybrid`, `depth` = 20 (por defecto) | 477 | 2,10 |
+| `search_hybrid`, `depth` = 40 | 363 | 2,76 |
+
+- **La híbrida cuesta las dos búsquedas sumadas**; la fusión no se nota.
+  Lo que crece con `depth` es la lista vectorial: el re-rank int8 para
+  cuando la siguiente cota no alcanza la k-ésima puntuación exacta, y con
+  `k` mayor esa puntuación es más baja y se leen más vectores.
+- **`depth` = 20 por defecto** como término medio. No se ha medido la
+  calidad de la fusión según `depth`: haría falta un conjunto con
+  relevancia anotada.
+- Construir esta base costó 97 s, igual que en §13: los embeddings no
+  cambian el coste del índice léxico.
+- La base de §13 llevaba embeddings sintéticos, sin estructura (coseno
+  top-1 medio 0,106 frente a 0,563 con los reales): vale para BM25, pero
+  no para medir la búsqueda vectorial.

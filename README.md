@@ -34,7 +34,9 @@ is relevant enough, rather than the least bad matches.
   `CollectionOpts::lexical` also indexes the chunk text (English tokenizer,
   Porter stems, identifiers split into parts) in the same transactions as
   the vectors, for exact names, identifiers and numbers, where embeddings
-  fail. `search_text` scores across several databases as if they were one.
+  fail. `search_text` scores across several databases as if they were one,
+  and `search_hybrid` fuses the vector and BM25 rankings with Reciprocal
+  Rank Fusion.
 
 The full design is in `docs/diseno-vectorial.md`.
 
