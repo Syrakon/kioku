@@ -76,12 +76,20 @@ pub(crate) fn encode(block: &[Posting]) -> Vec<u8> {
 /// Decodifica y valida: ni vacío ni por encima de [`BLOCK_MAX`], ids
 /// estrictamente crecientes, `tf ≥ 1`, `tf ≤ dl` y sin bytes de sobra.
 pub(crate) fn decode(b: &[u8]) -> Result<Vec<Posting>> {
+    let mut out = Vec::new();
+    decode_into(b, &mut out)?;
+    Ok(out)
+}
+
+/// Como [`decode`], sobre un búfer que se reutiliza entre bloques.
+pub(crate) fn decode_into(b: &[u8], out: &mut Vec<Posting>) -> Result<()> {
+    out.clear();
     let mut at = 0;
     let n = usize::try_from(get_varint(b, &mut at)?).map_err(|_| CORRUPT)?;
     if n == 0 || n > BLOCK_MAX {
         return Err(CORRUPT);
     }
-    let mut out = Vec::with_capacity(n);
+    out.reserve(n);
     let mut prev: Option<u64> = None;
     for _ in 0..n {
         let d = get_varint(b, &mut at)?;
@@ -101,7 +109,7 @@ pub(crate) fn decode(b: &[u8]) -> Result<Vec<Posting>> {
     if at != b.len() {
         return Err(CORRUPT);
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

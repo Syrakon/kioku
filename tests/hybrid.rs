@@ -84,6 +84,9 @@ fn depth_limits_the_candidates() {
     // depth < k: se usa k.
     let h = c.search_hybrid(&q, "E4021", &HybridOpts { k: 5, depth: 1, ..HybridOpts::default() }).unwrap();
     assert_eq!(h.len(), 5);
+    // Un tope de re-rank menor que la profundidad no recorta la lista.
+    let o = HybridOpts { k: 5, max_rerank: Some(1), text_weight: 0.0, ..HybridOpts::default() };
+    assert_eq!(c.search_hybrid(&q, "", &o).unwrap().len(), 5);
     let h = c.search_hybrid(&q, "", &HybridOpts { k: 0, ..HybridOpts::default() }).unwrap();
     assert!(h.is_empty());
 }

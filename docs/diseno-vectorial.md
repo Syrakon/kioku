@@ -723,6 +723,17 @@ se devuelven fragmentos con algún término de la consulta. No hay umbral:
 BM25 no tiene escala absoluta. Una base sin índice léxico da
 `LexicalDisabled`.
 
+**Recorrido con poda MaxScore** (`collection/lexical/rank.rs`; Turtle y
+Flood, 1995). Los fragmentos se recorren documento a documento, en orden de
+base e id, con un cursor por término. Cada término aporta como mucho
+`w·(k1 + 1)`. Ordenados por esa cota, los términos cuya suma no supera la
+puntuación del k-ésimo resultado dejan de recorrerse: solo se consultan
+para los candidatos que traen los demás, y se llega a cada candidato
+saltando bloques por su clave (el último id), sin decodificarlos. El
+resultado es idéntico al de puntuar todas las apariciones: la puntuación
+final se suma en el mismo orden y solo se descarta lo que no puede entrar.
+Una prueba lo compara con la versión exhaustiva.
+
 **Medido** con 100.000 textos de DBpedia (~50 palabras, ~315 bytes) y
 `Sync::Commit`, Ryzen 7 3700X:
 
@@ -731,10 +742,14 @@ BM25 no tiene escala absoluta. Una base sin índice léxico da
 | fichero | 83,3 MiB | 128,5 MiB (+470 B por fragmento) |
 | páginas vivas | 21.302 | 28.018 (+275 B por fragmento) |
 | construir, fuentes de 1.000 | 6,3 s | 100 s |
-| `search_text`, consultas de 4 palabras, 1 hilo | — | 1.081 consultas/s, 0,92 ms |
+| `search_text`, consultas de 4 palabras, 1 hilo, sin poda | — | 1.081 consultas/s, 0,92 ms |
 | `delete_source` de 1.000 fragmentos | — | 1,6 s |
 | `check()` | — | 3,3 s |
 
+- **Con poda MaxScore**, sobre la base de §14 (los mismos textos) y otras
+  consultas de 4 palabras (~18.900 apariciones por consulta entre todos sus
+  términos): 0,17 ms y ~6.000 consultas/s con `k` = 8, frente a 1,1 ms y
+  ~900 consultas/s puntuando todas las apariciones.
 - **La construcción es el punto débil:** ~1 ms por fragmento, porque cada
   término nuevo es una escritura aleatoria en el árbol (TERMS y su bloque).
   Al ritmo de griu, que indexa unos pocos documentos cada vez, pesa mucho
@@ -762,7 +777,14 @@ comparables: un coseno frente a una suma de pesos BM25 sin escala.
   defecto; se usa `max(depth, k)`); `rrf_k` = 60, el del artículo original
   (Cormack, Clarke y Büttcher, 2009); `vector_weight` y `text_weight`, 1
   por defecto, y con 0 la lista ni se calcula; `min_score` y `nprobe`, que
-  solo afectan a la lista vectorial.
+  solo afectan a la lista vectorial; y `max_rerank`.
+- **`max_rerank`, 80 por defecto.** Corta el re-rank int8 de la lista
+  vectorial tras ese número de candidatos (como poco, `depth`). Es lo que
+  pone a la híbrida por encima de 1.000 consultas/s: cada candidato
+  re-rankeado es una lectura de VECS, que cuesta ~3 µs cuando la página no
+  está en la caché de la base (0,44 µs si está), y sin tope el re-rank
+  hace ~150 lecturas con `k` = 8 y ~310 con `k` = 20. `search` no tiene
+  tope.
 - **`Hit::score` es la puntuación RRF.** Solo sirve para ordenar. A igual
   puntuación gana la mejor posición en alguna lista; luego la base que va
   antes y el id menor.
@@ -776,25 +798,38 @@ comparables: un coseno frente a una suma de pesos BM25 sin escala.
 
 **Medido** con 100.000 textos de DBpedia y sus embeddings reales de
 all-MiniLM-L6-v2 (D = 384), IVF entrenado (316 listas, `nprobe` por
-defecto), `Sync::Commit`, 1 hilo, `k` = 8, 1.000 consultas vectoriales
-emparejadas con consultas de texto de 4 palabras, Ryzen 7 3700X:
+defecto), `Sync::Commit`, 1 hilo, `k` = 8, 500 consultas vectoriales
+emparejadas con consultas de texto de 4 palabras, Ryzen 7 3700X. Rangos de
+varias pasadas:
 
-| búsqueda | consultas/s | ms |
+| búsqueda | consultas/s |
+|---|---|
+| `search`, `k` = 8 | 1.050–1.130 |
+| `search_text`, `k` = 8 | 5.850–6.240 |
+| híbrida sin poda MaxScore ni tope, `depth` = 20 | 409–477 |
+| `search_hybrid`, `depth` = 10 | 1.100–1.150 |
+| `search_hybrid`, `depth` = 20 (por defecto) | 1.010–1.083 |
+
+El tope cuesta poco recall a la lista vectorial (recall@8 contra el top-10
+exacto, `k` = 8, 1.000 consultas):
+
+| tope de re-rank | recall@8 | ms de `search` |
 |---|---|---|
-| `search`, `k` = 8 | 1.130 | 0,89 |
-| `search`, `k` = 40 | 465 | 2,15 |
-| `search_text`, `k` = 8 | 1.411 | 0,71 |
-| `search_hybrid`, `depth` = 8 | 616 | 1,62 |
-| `search_hybrid`, `depth` = 20 (por defecto) | 477 | 2,10 |
-| `search_hybrid`, `depth` = 40 | 363 | 2,76 |
+| sin tope | 0,950 | 0,92 |
+| 120 | 0,948 | 0,77 |
+| 100 | 0,947 | 0,74 |
+| 80 | 0,944 | 0,75 |
+| 60 | 0,938 | 0,65 |
+| 40 | 0,923 | 0,61 |
 
 - **La híbrida cuesta las dos búsquedas sumadas**; la fusión no se nota.
-  Lo que crece con `depth` es la lista vectorial: el re-rank int8 para
-  cuando la siguiente cota no alcanza la k-ésima puntuación exacta, y con
-  `k` mayor esa puntuación es más baja y se leen más vectores.
-- **`depth` = 20 por defecto** como término medio. No se ha medido la
-  calidad de la fusión según `depth`: haría falta un conjunto con
-  relevancia anotada.
+  Con la poda, BM25 es ~0,17 ms y el resto es la lista vectorial.
+- **`depth` = 20 por defecto.** Con 10 hay más margen sobre las 1.000
+  consultas/s. No se ha medido la calidad de la fusión según `depth`:
+  haría falta un conjunto con relevancia anotada.
+- **El mismo tope en `search`** la subiría de ~1.100 a ~1.350
+  consultas/s a cambio de 0,006 de recall. No se ha hecho: `SearchOpts` no
+  lo tiene.
 - Construir esta base costó 97 s, igual que en §13: los embeddings no
   cambian el coste del índice léxico.
 - La base de §13 llevaba embeddings sintéticos, sin estructura (coseno

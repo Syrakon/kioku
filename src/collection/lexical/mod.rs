@@ -20,18 +20,20 @@
 
 mod block;
 mod porter;
+mod rank;
 mod tokenize;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::string::String;
 use std::vec::Vec;
 
 use super::records::*;
 use super::{meta_u64, Collection, Hit};
-use crate::tx::{ReadTxn, WriteTxn};
+use crate::tx::WriteTxn;
 use crate::{Error, Result};
 pub(crate) use block::Posting;
 use block::BLOCK_MAX;
+pub(crate) use rank::ranked;
 pub use tokenize::{tokens, MAX_TERM};
 
 pub(crate) const M_LEX_DOCS: &[u8] = b"lex_docs";
@@ -245,61 +247,6 @@ pub(crate) fn check_lexical(bases: &[&Collection]) -> Result<()> {
         Some(i) => Err(Error::LexicalDisabled { base: i as u32 }),
         None => Ok(()),
     }
-}
-
-/// El top-k BM25 del conjunto como `(base, id, puntuación)`, de mayor a
-/// menor. Una `ReadTxn` por base, todas con índice léxico; sin leer PAYLOAD
-/// ni SOURCES.
-pub(crate) fn ranked(readers: &[ReadTxn<'_>], query: &str, k: usize) -> Result<Vec<(usize, u64, f32)>> {
-    let q = analyze(query);
-    if k == 0 || q.terms.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Estadísticas del conjunto.
-    let (mut docs, mut toks) = (0u64, 0u64);
-    let mut df: Vec<u64> = vec![0; q.terms.len()];
-    for r in readers {
-        docs += meta_u64(r.get(NS_META, M_LEX_DOCS)?)?;
-        toks += meta_u64(r.get(NS_META, M_LEX_TOKENS)?)?;
-        for (j, t) in q.terms.keys().enumerate() {
-            if let Some(v) = r.get(NS_TERMS, t.as_bytes())? {
-                df[j] += u64::from(decode_term(&v)?.0);
-            }
-        }
-    }
-    if docs == 0 {
-        return Ok(Vec::new());
-    }
-    let avgdl = (toks as f64 / docs as f64).max(1.0) as f32;
-    let n = docs as f64;
-
-    let mut scores: HashMap<(usize, u64), f32> = HashMap::new();
-    for (i, r) in readers.iter().enumerate() {
-        for (j, (t, &qtf)) in q.terms.iter().enumerate() {
-            if df[j] == 0 {
-                continue;
-            }
-            let d = df[j] as f64;
-            let idf = (1.0 + (n - d + 0.5) / (d + 0.5)).ln() as f32;
-            let w = idf * qtf as f32;
-            let mut cur = r.scan(NS_POSTINGS, &posting_key(t, 0), &posting_upper(t))?;
-            while let Some((_, v)) = cur.next()? {
-                for p in block::decode(&v)? {
-                    let tf = p.tf as f32;
-                    let norm = K1 * (1.0 - B + B * p.dl as f32 / avgdl);
-                    *scores.entry((i, p.id)).or_insert(0.0) += w * tf * (K1 + 1.0) / (tf + norm);
-                }
-            }
-        }
-    }
-
-    let mut ranked: Vec<(usize, u64, f32)> = scores.into_iter().map(|((i, id), s)| (i, id, s)).collect();
-    // A igual puntuación, la base que va antes y luego el id menor: el
-    // resultado no depende del orden de un `HashMap`.
-    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
-    ranked.truncate(k);
-    Ok(ranked)
 }
 
 /// Para `check`: el índice léxico que tendría que haber según los PAYLOAD,

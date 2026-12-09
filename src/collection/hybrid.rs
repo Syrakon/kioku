@@ -41,11 +41,19 @@ pub struct HybridOpts {
     pub min_score: Option<f32>,
     /// Como en [`SearchOpts::nprobe`].
     pub nprobe: Option<u32>,
+    /// Candidatos vectoriales re-rankeados como mucho, por base. Cada uno
+    /// es una lectura de VECS (~3 µs si la página no está en caché), y sin
+    /// tope el re-rank solo para cuando la cota lo dice: ~150 lecturas con
+    /// `k` = 8 y ~310 con `k` = 20. Se usa `max(max_rerank, depth)`.
+    /// `None`: sin tope, como en [`search`].
+    ///
+    /// [`search`]: super::search
+    pub max_rerank: Option<usize>,
 }
 
 impl Default for HybridOpts {
     fn default() -> Self {
-        Self { k: 8, depth: 20, rrf_k: 60.0, vector_weight: 1.0, text_weight: 1.0, min_score: None, nprobe: None }
+        Self { k: 8, depth: 20, rrf_k: 60.0, vector_weight: 1.0, text_weight: 1.0, min_score: None, nprobe: None, max_rerank: Some(80) }
     }
 }
 
@@ -81,7 +89,7 @@ pub fn search_hybrid(bases: &[&Collection], embedding: &[f32], text: &str, opts:
 
     let vector = if opts.vector_weight > 0.0 {
         let o = SearchOpts { k: depth, min_score: opts.min_score, nprobe: opts.nprobe };
-        search::ranked(bases, &readers, embedding, &o, &mut Clock::start())?
+        search::ranked(bases, &readers, embedding, &o, opts.max_rerank.map(|m| m.max(depth)), &mut Clock::start())?
     } else {
         Vec::new()
     };

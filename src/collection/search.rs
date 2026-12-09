@@ -102,7 +102,11 @@ impl Collection {
     }
 
     /// Top-k `(id, puntuación)` de esta base para una consulta ya
-    /// preparada (rotada y, con coseno, normalizada), sin umbral.
+    /// preparada (rotada y, con coseno, normalizada), sin umbral. De `opts`
+    /// usa `k` y `nprobe`.
+    ///
+    /// `max_rerank` corta el re-rank tras ese número de candidatos aunque la
+    /// cota no lo haya parado: más rápido y con algo menos de recall.
     ///
     /// Con IVF se recorren solo las `nprobe` listas más prometedoras. Cada
     /// código guarda su residuo respecto al centroide `c` de su lista, así
@@ -113,10 +117,11 @@ impl Collection {
         r: &ReadTxn<'_>,
         qv: &[f32],
         q: &Query,
-        k: usize,
-        nprobe: Option<u32>,
+        opts: &SearchOpts,
+        max_rerank: Option<usize>,
         clk: &mut Clock,
     ) -> Result<Vec<(u64, f32)>> {
+        let (k, nprobe) = (opts.k, opts.nprobe);
         let dim = self.info.dim as usize;
         let l2 = self.info.metric == Metric::L2;
         // Para L2 la puntuación es −‖v−q‖² = 2⟨r,q⟩ − ‖r‖² − ‖q‖²: la cota
@@ -215,7 +220,7 @@ impl Collection {
         let int8_len = self.int8_len();
         let mut exact = TopK::new(k);
         let mut scored: Vec<(u64, f32)> = Vec::new();
-        for c in &cands {
+        for c in cands.iter().take(max_rerank.unwrap_or(usize::MAX)) {
             if c.est + c.bound < exact.kth() {
                 break;
             }
@@ -272,7 +277,7 @@ pub fn search(bases: &[&Collection], query: &[f32], opts: &SearchOpts) -> Result
     let _in_use: Vec<_> = bases.iter().filter_map(|b| b.enter_budget(stamp)).collect();
     let mut clk = Clock::start();
     let readers: Vec<_> = bases.iter().map(|b| b.db.begin_read()).collect();
-    let ranked = ranked(bases, &readers, query, opts, &mut clk)?;
+    let ranked = ranked(bases, &readers, query, opts, None, &mut clk)?;
     let mut hits = Vec::with_capacity(ranked.len());
     for (i, id, score) in ranked {
         hits.push(bases[i].hit(&readers[i], i, id, score)?);
@@ -298,12 +303,14 @@ pub(crate) fn check_models(bases: &[&Collection]) -> Result<()> {
 
 /// El top-k vectorial del conjunto como `(base, id, puntuación)`, de mayor
 /// a menor, con el umbral de cada base aplicado. Una `ReadTxn` por base en
-/// `readers`, en el mismo orden; sin leer PAYLOAD ni SOURCES.
+/// `readers`, en el mismo orden; sin leer PAYLOAD ni SOURCES. `max_rerank`,
+/// como en `top_ids`, por base.
 pub(crate) fn ranked(
     bases: &[&Collection],
     readers: &[ReadTxn<'_>],
     query: &[f32],
     opts: &SearchOpts,
+    max_rerank: Option<usize>,
     clk: &mut Clock,
 ) -> Result<Vec<(usize, u64, f32)>> {
     // Con la misma semilla (la de por defecto), la consulta se prepara una
@@ -325,7 +332,7 @@ pub(crate) fn ranked(
             None => base.default_min_score()?,
         };
         clk.lap(Phase::Prepare);
-        for (id, score) in base.top_ids(&readers[i], qv, q, opts.k, opts.nprobe, clk)? {
+        for (id, score) in base.top_ids(&readers[i], qv, q, opts, max_rerank, clk)? {
             if min.is_none_or(|m| score >= m) {
                 out.push((i, id, score));
             }

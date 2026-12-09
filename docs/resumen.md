@@ -147,10 +147,11 @@ las bases ociosas, en orden LRU.
   `commit` (es poco código) y si se baja `ivf_threshold`.
 - **Búsqueda léxica (BM25) e híbrida, hechas.** El tokenizador es
   para inglés: Porter, stopwords de Lucene, y los identificadores se indexan
-  enteros y por partes. Con 100.000 textos de DBpedia: 1.081 consultas/s y
-  ~470 B de disco por fragmento. Construir es lento, ~1 ms por fragmento
-  frente a ~0,06 ms sin índice léxico. `search_hybrid` funde la lista
-  vectorial y la BM25 con *Reciprocal Rank Fusion* (`rrf_k` = 60, 20
-  candidatos por lista, pesos ajustables): 477 consultas/s, el coste de
-  las dos búsquedas sumadas. Detalle en
+  enteros y por partes. Con 100.000 textos de DBpedia, ~470 B de disco por
+  fragmento. Construir es lento, ~1 ms por fragmento frente a ~0,06 ms sin
+  índice léxico. `search_text` poda con MaxScore: ~6.000 consultas/s.
+  `search_hybrid` funde la lista vectorial y la BM25 con *Reciprocal Rank
+  Fusion* (`rrf_k` = 60, 20 candidatos por lista, pesos ajustables,
+  re-rank vectorial con tope de 80): 1.010–1.080 consultas/s por hilo con
+  100.000 fragmentos. Detalle en
   `diseno-vectorial.md` §13 y §14.
