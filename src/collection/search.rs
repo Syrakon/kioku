@@ -235,7 +235,7 @@ impl Collection {
         Ok(scored)
     }
 
-    fn hit(&self, r: &ReadTxn<'_>, base: usize, id: u64, score: f32) -> Result<Hit> {
+    pub(crate) fn hit(&self, r: &ReadTxn<'_>, base: usize, id: u64, score: f32) -> Result<Hit> {
         let p = r.get(NS_PAYLOAD, &id_key(id))?.ok_or(Error::CorruptRecord { ns: NS_PAYLOAD })?;
         let p = decode_payload(&p)?;
         let s = r.get(NS_SOURCES, &source_key(p.source))?.ok_or(Error::CorruptRecord { ns: NS_SOURCES })?;

@@ -30,6 +30,11 @@ is relevant enough, rather than the least bad matches.
   wrong dimension or from another model is an error, not silent garbage.
 - **Provenance and a relevance threshold** are part of the API, not an
   afterthought.
+- **Optional BM25 in the same file.** A database created with
+  `CollectionOpts::lexical` also indexes the chunk text (English tokenizer,
+  Porter stems, identifiers split into parts) in the same transactions as
+  the vectors, for exact names, identifiers and numbers, where embeddings
+  fail. `search_text` scores across several databases as if they were one.
 
 The full design is in `docs/diseno-vectorial.md`.
 

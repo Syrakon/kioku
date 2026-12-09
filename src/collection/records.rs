@@ -16,6 +16,11 @@ pub(crate) const NS_SOURCES: u8 = 0x06;
 pub(crate) const NS_SOURCE_URI: u8 = 0x07;
 pub(crate) const NS_SOURCE_IDS: u8 = 0x08;
 pub(crate) const NS_LISTS: u8 = 0x09;
+/// Índice léxico (esquema 3): término → `[df u32][último id u64]`, LE.
+pub(crate) const NS_TERMS: u8 = 0x0A;
+/// Índice léxico: `término ++ 0x00 ++ último id del bloque (u64 BE)` → bloque
+/// de apariciones (`lexical/block.rs`).
+pub(crate) const NS_POSTINGS: u8 = 0x0B;
 
 /// Cota superior exclusiva para recorrer un espacio entero cuyas claves
 /// miden como mucho `len` bytes: `[0xff; len + 1]` es mayor que cualquiera.
@@ -166,6 +171,53 @@ pub(crate) fn decode_source(v: &[u8]) -> Result<SourceRecord> {
     let content_hash: [u8; 32] = v[..32].try_into().map_err(|_| Error::CorruptRecord { ns: NS })?;
     let uri = core::str::from_utf8(&v[SOURCE_HEAD..]).map_err(|_| Error::CorruptRecord { ns: NS })?;
     Ok(SourceRecord { content_hash, indexed_at: le64(&v[32..40], NS)?, uri: uri.into() })
+}
+
+/// Clave de un bloque de POSTINGS. Los términos no contienen `0x00` (son
+/// letras, dígitos y `_`), así que el separador ordena todos los bloques de
+/// un término juntos y antes que los de cualquier término que lo extienda.
+pub(crate) fn posting_key(term: &str, last: u64) -> alloc::vec::Vec<u8> {
+    let mut k = alloc::vec::Vec::with_capacity(term.len() + 9);
+    k.extend_from_slice(term.as_bytes());
+    k.push(0);
+    k.extend_from_slice(&last.to_be_bytes());
+    k
+}
+
+/// Cota exclusiva de los bloques de `term`: `término ++ 0x01`.
+pub(crate) fn posting_upper(term: &str) -> alloc::vec::Vec<u8> {
+    let mut k = alloc::vec::Vec::with_capacity(term.len() + 1);
+    k.extend_from_slice(term.as_bytes());
+    k.push(1);
+    k
+}
+
+/// `(término, último id)` de una clave de POSTINGS.
+pub(crate) fn parse_posting_key(k: &[u8]) -> Result<(&str, u64)> {
+    const NS: u8 = NS_POSTINGS;
+    let split = k.len().checked_sub(9).ok_or(Error::CorruptRecord { ns: NS })?;
+    let (term, rest) = k.split_at(split);
+    if rest[0] != 0 {
+        return Err(Error::CorruptRecord { ns: NS });
+    }
+    let term = core::str::from_utf8(term).map_err(|_| Error::CorruptRecord { ns: NS })?;
+    let a: [u8; 8] = rest[1..].try_into().map_err(|_| Error::CorruptRecord { ns: NS })?;
+    Ok((term, u64::from_be_bytes(a)))
+}
+
+/// TERMS: `[df u32][último id u64]`, LE.
+pub(crate) fn encode_term(df: u32, last: u64) -> [u8; 12] {
+    let mut v = [0u8; 12];
+    v[..4].copy_from_slice(&df.to_le_bytes());
+    v[4..].copy_from_slice(&last.to_le_bytes());
+    v
+}
+
+pub(crate) fn decode_term(v: &[u8]) -> Result<(u32, u64)> {
+    if v.len() != 12 {
+        return Err(Error::CorruptRecord { ns: NS_TERMS });
+    }
+    Ok((le32(&v[..4], NS_TERMS)?, le64(&v[4..], NS_TERMS)?))
 }
 
 /// SOURCE_URI y SOURCE_IDS guardan un único entero.

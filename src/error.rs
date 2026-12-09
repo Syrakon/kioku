@@ -236,7 +236,7 @@ pub enum Error {
     SchemaTooNew { found: u32, supported: u32 },
     /// La colección es de un esquema anterior que este binario ya no lee.
     /// No hay migración: el esquema 2 se fijó antes de que hubiera bases en
-    /// uso.
+    /// uso. `supported` es el más antiguo que se lee.
     SchemaTooOld { found: u32, supported: u32 },
     /// Búsqueda sobre varias bases con modelos, dimensiones o métricas
     /// distintos: sus puntuaciones no son comparables. `a` y `b` son las
@@ -254,6 +254,9 @@ pub enum Error {
     /// `Collection::train` necesita los vectores int8 guardados: la colección
     /// está vacía o se creó sin re-rank (`diseno-vectorial.md` §4.3).
     TrainNeedsVectors,
+    /// Búsqueda léxica en una base creada sin índice léxico
+    /// (`CollectionOpts::lexical`). `base` es su posición en la lista.
+    LexicalDisabled { base: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

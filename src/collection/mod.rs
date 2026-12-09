@@ -14,6 +14,7 @@ mod budget;
 mod check;
 mod hot;
 pub mod ivf;
+pub mod lexical;
 pub(crate) mod records;
 mod search;
 mod train;
@@ -29,12 +30,19 @@ use crate::{Error, Result, Storage};
 use records::*;
 
 pub use budget::Budget;
+pub use lexical::search_text;
 pub use search::search;
 pub use train::{TrainOpts, TrainReport};
 
-/// Versión del esquema de la colección que escribe este binario. Va en META,
-/// aparte de la versión de formato del motor.
-pub const SCHEMA: u32 = 2;
+/// Versión de esquema más nueva que lee y escribe este binario. Va en META,
+/// aparte de la versión de formato del motor. Una colección sin índice
+/// léxico se escribe con el esquema 2, para que la sigan abriendo binarios
+/// anteriores; con índice léxico, con el 3, que esos binarios rechazan en
+/// vez de escribir fragmentos sin indexar su texto.
+pub const SCHEMA: u32 = 3;
+
+/// Esquema más antiguo que se lee: el 2, sin índice léxico.
+pub const MIN_SCHEMA: u32 = 2;
 
 /// Semilla de rotación por defecto. Fija a propósito: con la misma semilla
 /// y la misma dimensión, una búsqueda sobre varias bases rota la consulta
@@ -62,6 +70,10 @@ pub struct CollectionOpts {
     pub rerank: bool,
     pub ivf_threshold: u32,
     pub seed: u64,
+    /// Indexar también el texto para la búsqueda léxica BM25
+    /// ([`search_text`]). Se fija al crear. Cuesta disco (unos 4 bytes por
+    /// término distinto de cada fragmento) y tiempo al escribir.
+    pub lexical: bool,
 }
 
 impl CollectionOpts {
@@ -73,6 +85,7 @@ impl CollectionOpts {
             rerank: true,
             ivf_threshold: DEFAULT_IVF_THRESHOLD,
             seed: DEFAULT_SEED,
+            lexical: false,
         }
     }
 }
@@ -86,6 +99,7 @@ pub struct Info {
     pub rerank: bool,
     pub ivf_threshold: u32,
     pub seed: u64,
+    pub lexical: bool,
 }
 
 /// Fuente de la que salen los fragmentos de una inserción.
@@ -204,6 +218,7 @@ pub(crate) const M_NLIST: &[u8] = b"nlist";
 pub(crate) const M_N_AT_LAST_TRAIN: &[u8] = b"n_at_last_train";
 const M_MIN_SCORE: &[u8] = b"min_score";
 const M_PROBE: &[u8] = b"probe";
+const M_LEXICAL: &[u8] = b"lexical";
 
 fn metric_byte(m: Metric) -> u8 {
     match m {
@@ -252,7 +267,8 @@ impl Collection {
         if opts.rerank && have < need {
             return Err(Error::PageTooSmall { need, have });
         }
-        tx.put(NS_META, M_SCHEMA, &SCHEMA.to_le_bytes())?;
+        let schema = if opts.lexical { SCHEMA } else { MIN_SCHEMA };
+        tx.put(NS_META, M_SCHEMA, &schema.to_le_bytes())?;
         tx.put(NS_META, M_MODEL, opts.model.as_bytes())?;
         tx.put(NS_META, M_DIM, &opts.dim.to_le_bytes())?;
         tx.put(NS_META, M_METRIC, &[metric_byte(opts.metric)])?;
@@ -265,6 +281,11 @@ impl Collection {
         tx.put(NS_META, M_SOURCES, &0u64.to_le_bytes())?;
         tx.put(NS_META, M_NLIST, &0u32.to_le_bytes())?;
         tx.put(NS_META, M_N_AT_LAST_TRAIN, &0u64.to_le_bytes())?;
+        if opts.lexical {
+            tx.put(NS_META, M_LEXICAL, &[1])?;
+            tx.put(NS_META, lexical::M_LEX_DOCS, &0u64.to_le_bytes())?;
+            tx.put(NS_META, lexical::M_LEX_TOKENS, &0u64.to_le_bytes())?;
+        }
         tx.commit()?;
         let info = Info {
             model: opts.model,
@@ -273,6 +294,7 @@ impl Collection {
             rerank: opts.rerank,
             ivf_threshold: opts.ivf_threshold,
             seed: opts.seed,
+            lexical: opts.lexical,
         };
         Ok(Self { db, info, rot, hot: Arc::default(), budget: None })
     }
@@ -291,8 +313,8 @@ impl Collection {
         if schema > SCHEMA {
             return Err(Error::SchemaTooNew { found: schema, supported: SCHEMA });
         }
-        if schema < SCHEMA {
-            return Err(Error::SchemaTooOld { found: schema, supported: SCHEMA });
+        if schema < MIN_SCHEMA {
+            return Err(Error::SchemaTooOld { found: schema, supported: MIN_SCHEMA });
         }
         let model = String::from_utf8(get(M_MODEL)?).map_err(|_| Error::CorruptRecord { ns: NS_META })?;
         let dim = decode_u32(&get(M_DIM)?, NS_META)?;
@@ -304,9 +326,15 @@ impl Collection {
         };
         let seed = decode_u64(&get(M_SEED)?, NS_META)?;
         let ivf_threshold = decode_u32(&get(M_IVF_THRESHOLD)?, NS_META)?;
+        // El esquema 3 es exactamente «con índice léxico».
+        let lexical = match (schema, r.get(NS_META, M_LEXICAL)?.as_deref()) {
+            (2, None) => false,
+            (3, Some([1])) => true,
+            _ => return Err(Error::CorruptRecord { ns: NS_META }),
+        };
         drop(r);
         let rot = Rotation::new(dim as usize, seed)?;
-        let info = Info { model, dim, metric, rerank, ivf_threshold, seed };
+        let info = Info { model, dim, metric, rerank, ivf_threshold, seed, lexical };
         Ok(Self { db, info, rot, hot: Arc::default(), budget: None })
     }
 

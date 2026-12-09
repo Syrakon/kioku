@@ -42,6 +42,9 @@ calculados. Lo que griu tiene que darle o decidir:
   defecto, o cuando la base ha doblado su tamaño desde el último
   entrenamiento), y griu llama a `train`. Por debajo del umbral la búsqueda es
   plana: recorre toda la base.
+- **Búsqueda léxica:** si la base se crea con `CollectionOpts { lexical:
+  true, .. }`, kioku indexa también `Chunk::text` con BM25. No se puede
+  activar después.
 - **RAM:** si griu abre muchas bases a la vez, un `Budget` compartido acota la
   RAM total. Sin él no hay límite.
 
@@ -62,6 +65,10 @@ c.delete(id)?;
 let hits = c.search(&q, &SearchOpts { k: 8, min_score: None, nprobe: None })?;
 let hits = kioku::search(&[&a, &b], &q, &opts)?;
 // Hit { base, id, score, uri, chunk, span, text, content_hash, indexed_at }
+
+// Búsqueda léxica BM25 (solo bases creadas con `lexical: true`)
+let hits = c.search_text("parseKeyValue E4021", 8)?;
+let hits = kioku::search_text(&[&a, &b], "retry policy", 8)?;
 
 c.stats()?; c.train_advised()?; c.train(&TrainOpts::default())?; c.check()?;
 ```
@@ -134,6 +141,10 @@ las bases ociosas, en orden LRU.
   reales, recall en el escenario de muchas bases.
 - **Por decidir en griu:** si el paso a IVF debe ser automático dentro del
   `commit` (es poco código) y si se baja `ivf_threshold`.
-- **Aún no hay búsqueda léxica (BM25).** Los embeddings fallan con nombres
-  exactos, identificadores y cifras; es lo siguiente que griu va a echar en
-  falta.
+- **Búsqueda léxica (BM25), hecha; la híbrida no.** El tokenizador es
+  para inglés: Porter, stopwords de Lucene, y los identificadores se indexan
+  enteros y por partes. Con 100.000 textos de DBpedia: 1.081 consultas/s y
+  ~470 B de disco por fragmento. Construir es lento, ~1 ms por fragmento
+  frente a ~0,06 ms sin índice léxico. Falta combinar vectorial y BM25 en
+  una sola búsqueda (*Reciprocal Rank Fusion*); mientras, griu puede hacer
+  las dos y mezclarlas por posición. Detalle en `diseno-vectorial.md` §13.

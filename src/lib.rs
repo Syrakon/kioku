@@ -117,7 +117,7 @@ pub mod ojime;
 
 pub use error::{CorruptKind, Error, IoError, Result};
 #[cfg(feature = "std")]
-pub use collection::{search, Budget, Chunk, Collection, CollectionOpts, Hit, SearchOpts, SourceRef, TrainOpts, TrainReport};
+pub use collection::{search, search_text, Budget, Chunk, Collection, CollectionOpts, Hit, SearchOpts, SourceRef, TrainOpts, TrainReport};
 pub use quant::Metric;
 pub use storage::Storage;
 pub use header::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};

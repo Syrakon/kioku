@@ -274,7 +274,7 @@ mantenimiento escondido dentro de un `insert`.
   su cuenta.
 - `nprobe` por defecto: `max(8, ⌈nlist / 6⌉)`, recortado a `nlist` (53 de
   316 listas con 100.000 vectores). Fijado en la fase 5 con embeddings
-  reales; ver la fila de la fase 5 en §10.
+  reales; ver la fila de la fase 5 en §12.
 
 **Pregunta abierta para griu**: si preferís que el paso de plano a IVF sea
 automático al cruzar `ivf_threshold` dentro del `commit`, es poco código.
@@ -375,6 +375,8 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 | `0x07` SOURCE_URI | `uri` | `[source u32]` |
 | `0x08` SOURCE_IDS | `[source u32][chunk u32]` | `[id u64]` |
 | `0x09` LISTS | `[id u64]` | `[lista u16]` |
+| `0x0A` TERMS | término (UTF-8) | `[df u32][último id u64]`; solo con índice léxico (§13) |
+| `0x0B` POSTINGS | `término ++ 0x00 ++ [último id del bloque u64]` | bloque de hasta 128 apariciones, varints (§13) |
 
 Los enteros de las claves van en big-endian para que el orden de bytes sea el
 numérico; los de los valores, en little-endian. LISTS existe porque borrar un vector
@@ -422,7 +424,10 @@ El magic del fichero ya distingue kioku de inro (`"KIOKUDB\x01"`). La
 versión de esquema de la colección va en META (`schema = 2`), aparte de la
 versión de formato del motor. El esquema 1 guardaba la lista en el valor de
 VECS; no hay migración porque no llegó a haber bases en uso, y `open` lo
-rechaza con `SchemaTooOld`.
+rechaza con `SchemaTooOld`. El esquema 3 es el 2 más el índice léxico
+(§13): una base sin índice léxico se sigue escribiendo como 2, para que la
+abran binarios anteriores, y una con índice léxico como 3, que esos binarios
+rechazan con `SchemaTooNew` en vez de escribir fragmentos sin indexar.
 
 ## 10. Invariantes nuevos
 
@@ -445,6 +450,10 @@ páginas.
    `l` vigente. `train` reescribe centroides y códigos en la misma transacción.
 6. SOURCE_URI y SOURCES son inversos exactos. SOURCE_IDS enumera exactamente
    los ids cuyo PAYLOAD apunta a esa fuente.
+7. Con índice léxico, TERMS, POSTINGS, `lex_docs` y `lex_tokens` son
+   exactamente los que salen de tokenizar los textos de PAYLOAD; sin él,
+   TERMS y POSTINGS están vacíos. `check()` lo comprueba reconstruyendo el
+   índice desde los textos.
 
 ## 11. API
 
@@ -511,7 +520,7 @@ necesita `Db` y por tanto `std`.
 | 3 ✅ | IVF: `train`, asignación al insertar, `nprobe` | Cumplido: recall@10 **0,999** frente a la plana con 100.000 vectores (D = 128, nlist 316, nprobe 40); 0,955 con nprobe 8 y 0,986 con 16. Datos de dimensión intrínseca baja (racimos en 16 dimensiones proyectados a 128), con los parámetros fijados antes de medir. Con datos casi isótropos (5.000 racimos solapados) el recall cae a 0,18–0,67: ahí no hay vecinos significativamente más cercanos y ningún índice aproximado lo arregla. En release: entrenar 7,2 s, 4,4 ms por consulta IVF frente a 22 ms plana |
 | 4 ✅ | Medidas | Hecho con `cargo run --release --example medidas`, sobre datos sintéticos con la estructura de los de la fase 3. El recall con embeddings reales queda pendiente de que griu elija modelo. Disco y RAM en §9 y §3. Latencia con el fichero en la caché del sistema operativo y lecturas por consulta en la tabla de abajo |
 | 5 | Ajuste | `ivf_threshold` y `nprobe` por defecto fijados con las medidas de la fase 4; decisión sobre RaBitQ extendido (§4.4). Objetivo de rendimiento: **≥ 1.000 consultas/s en un solo hilo** (p50 ≤ 1 ms) con 100.000 vectores, IVF con el `nprobe` por defecto y recall@10 ≥ 0,99, a D = 384, 768 y 1024. En la fase 4 se midieron 170–240. **Con embeddings reales** (MiniLM, D = 384, `bench/rivales/`) las dos cosas a la vez no se alcanzan con este IVF: recorriendo todas las listas el recall es 0,994, así que lo que se pierde es la partición, no la cuantización; y llegar a 0,99 pide `nprobe` ≈ 250 de 316. Un k-means más largo (25 iteraciones, muestra ×4) da +0,004; 1.000 listas, +0,01 a igual velocidad con un entrenamiento 6 veces más largo. Se fija `nprobe` = ⌈nlist / 6⌉: 0,948 a ~1.020 consultas/s. A `nprobe` 40, de ~870 µs por consulta, 467 µs son las ~170 lecturas de VECS del re-rank y 269 µs el escaneo; abaratar el re-rank (opción pendiente) dejaría llegar a ~0,96 sin bajar de 1.000, y asignar cada vector a dos listas (SOAR), más |
-| 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | Fuera del alcance inicial. Los embeddings fallan con nombres exactos, identificadores y cifras, y es lo siguiente que griu va a echar en falta |
+| 6 | Búsqueda léxica (BM25) en la misma base, híbrida con la vectorial | BM25 hecho (§13), con `search_text` sobre una base o varias. Falta la búsqueda híbrida |
 
 **Fase 4, consultas** (k = 10, 200 consultas; la caché del sistema
 operativo está caliente, así que las lecturas son las que irían a disco
@@ -669,3 +678,72 @@ Datos de prueba: la fase 2 usa vectores sintéticos con semilla fija. Las fases
 embebido con el modelo de griu), porque los vectores aleatorios uniformes no
 tienen la estructura de cluster que hace funcionar a IVF, y medir con ellos
 daría un recall engañosamente malo.
+
+## 13. Búsqueda léxica (BM25)
+
+Los embeddings fallan con nombres exactos, identificadores, códigos y
+cifras. Para eso la colección puede llevar un índice invertido BM25 sobre
+`Chunk::text`, en el mismo fichero. Se activa al crear, con
+`CollectionOpts::lexical`, y no cambia después.
+
+**Mismas transacciones.** `insert`, `replace_source`, `delete_source` y
+`delete` actualizan el índice léxico dentro de su transacción (invariante
+4), así que un lector nunca ve un fragmento con vector y sin términos, ni al
+revés. Al borrar, los términos se recalculan desde el texto de PAYLOAD: no
+se guarda una lista de términos por fragmento.
+
+**Tokenizador** (`collection/lexical/tokenize.rs`), pensado para inglés,
+que es el idioma inicial de griu:
+
+- palabras: tramos de letras, dígitos y `_`;
+- minúsculas Unicode y acentos latinos plegados a ASCII;
+- identificadores (`snake_case`, `parseKeyValue`, `HTTPServer`): el entero,
+  sin raíz, más cada parte como palabra suelta;
+- las 33 stopwords de Lucene para inglés, solo en palabras sueltas;
+- raíz de Porter (el algoritmo original) en palabras ASCII de solo letras;
+- términos de más de 64 bytes, fuera.
+
+El tokenizador es parte del formato: cambiarlo cambia los términos ya
+indexados, así que exige otro esquema.
+
+**Disposición.** TERMS guarda por término su `df` y el último id. POSTINGS
+guarda las apariciones en bloques de hasta 128, bajo la clave
+`término ++ 0x00 ++ último id del bloque`. Cada aparición lleva id (como
+diferencia con la anterior), `tf` y la longitud del fragmento, en varints:
+BM25 puntúa con un solo recorrido de cada bloque, sin una lectura por
+candidato. Los ids solo crecen, así que insertar anexa al último bloque de
+cada término. Borrar deja bloques a medio llenar, que no se fusionan. META
+lleva `lex_docs` y `lex_tokens` para la longitud media.
+
+**Búsqueda.** `search_text(bases, query, k)` y `Collection::search_text`.
+BM25 con `k1 = 1,2` y `b = 0,75`. Las estadísticas del corpus (fragmentos,
+longitud media y `df`) se suman entre las bases de la consulta, así que las
+puntuaciones son las de una sola base con todo y se pueden mezclar. Solo
+se devuelven fragmentos con algún término de la consulta. No hay umbral:
+BM25 no tiene escala absoluta. Una base sin índice léxico da
+`LexicalDisabled`.
+
+**Medido** con 100.000 textos de DBpedia (~50 palabras, ~315 bytes) y
+`Sync::Commit`, Ryzen 7 3700X:
+
+| | sin índice léxico | con índice léxico |
+|---|---|---|
+| fichero | 83,3 MiB | 128,5 MiB (+470 B por fragmento) |
+| páginas vivas | 21.302 | 28.018 (+275 B por fragmento) |
+| construir, fuentes de 1.000 | 6,3 s | 100 s |
+| `search_text`, consultas de 4 palabras, 1 hilo | — | 1.081 consultas/s, 0,92 ms |
+| `delete_source` de 1.000 fragmentos | — | 1,6 s |
+| `check()` | — | 3,3 s |
+
+- **La construcción es el punto débil:** ~1 ms por fragmento, porque cada
+  término nuevo es una escritura aleatoria en el árbol (TERMS y su bloque).
+  Al ritmo de griu, que indexa unos pocos documentos cada vez, pesa mucho
+  menos que calcular el embedding del fragmento.
+- **Con `Sync::Never` el fichero crece a 375 MiB:** las páginas que libera
+  cada transacción no se reutilizan hasta el siguiente punto durable (hasta
+  16 transacciones), y cada carga de 1.000 fragmentos reescribe miles de
+  hojas. Las páginas vivas son las mismas.
+
+**Pendiente:** la búsqueda híbrida (vectorial + BM25), con fusión por
+posición (*Reciprocal Rank Fusion*), porque las dos puntuaciones no son
+comparables.

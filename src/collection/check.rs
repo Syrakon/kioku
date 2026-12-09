@@ -3,7 +3,7 @@
 //! memoria (conjuntos de ids); es una auditoría, no un camino caliente, igual
 //! que `Db::audit_pages` para las páginas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::records::*;
 use super::ivf::Centroids;
@@ -24,6 +24,9 @@ impl Collection {
     ///    ninguno y todo en la lista 0 con índice plano;
     /// 6. SOURCE_URI y SOURCES son inversos exactos, y SOURCE_IDS enumera
     ///    exactamente los ids cuyo PAYLOAD apunta a esa fuente;
+    ///
+    /// 7. con índice léxico, TERMS y POSTINGS son exactamente los que salen
+    ///    de tokenizar los textos de PAYLOAD (`lexical::check`);
     ///
     /// más `next_id` y `next_source` por encima de todo id usado.
     ///
@@ -93,6 +96,7 @@ impl Collection {
 
         // 1 y 6: PAYLOAD biyectivo con LISTS; recoge (fuente, fragmento) -> id.
         let mut by_chunk: HashMap<(u32, u32), u64> = HashMap::new();
+        let mut texts: BTreeMap<u64, std::string::String> = BTreeMap::new();
         let mut payloads = 0usize;
         let mut cur = r.scan(NS_PAYLOAD, &[], &upper(8))?;
         while let Some((k, v)) = cur.next()? {
@@ -100,6 +104,9 @@ impl Collection {
             let p = decode_payload(&v)?;
             if !lists.contains_key(&id) || by_chunk.insert((p.source, p.chunk), id).is_some() {
                 return Ok(false);
+            }
+            if self.info.lexical {
+                texts.insert(id, p.text);
             }
             payloads += 1;
         }
@@ -155,6 +162,17 @@ impl Collection {
         let next_source = meta_u32(r.get(NS_META, M_NEXT_SOURCE)?)?;
         if lists.keys().any(|&id| id >= next_id) || sources.keys().any(|&s| s >= next_source) {
             return Ok(false);
+        }
+
+        // 7: con índice léxico, TERMS, POSTINGS y sus contadores son
+        // exactamente los que salen de los textos de PAYLOAD; sin él, vacíos.
+        if self.info.lexical {
+            return super::lexical::check(&r, &texts);
+        }
+        for ns in [NS_TERMS, NS_POSTINGS] {
+            if r.scan(ns, &[], &upper(super::lexical::MAX_TERM + 9))?.next()?.is_some() {
+                return Ok(false);
+            }
         }
         Ok(true)
     }

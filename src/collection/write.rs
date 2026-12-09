@@ -9,6 +9,7 @@ use std::vec::Vec;
 
 use super::records::*;
 use super::ivf::Centroids;
+use super::lexical::{self, Analyzed, Delta};
 use super::{meta_u32, meta_u64, Chunk, Collection, SourceRef, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_NLIST, M_SOURCES};
 use crate::quant::{self, rabitq};
 use crate::tx::WriteTxn;
@@ -23,6 +24,8 @@ struct Encoded<'a> {
     int8: Option<Vec<u8>>,
     text: &'a str,
     span: (u64, u64),
+    /// Términos del texto, solo con índice léxico.
+    terms: Option<Analyzed>,
 }
 
 impl Collection {
@@ -68,8 +71,10 @@ impl Collection {
     pub fn delete(&self, id: u64) -> Result<bool> {
         let _in_use = self.enter_budget(super::budget::tick());
         let mut tx = self.db.begin_write()?;
-        let found = self.delete_id_in(&mut tx, id, true)?;
+        let mut lex = Delta::default();
+        let found = self.delete_id_in(&mut tx, id, true, &mut lex)?;
         if found {
+            lex.apply(&mut tx)?;
             tx.commit()?;
         }
         Ok(found)
@@ -81,7 +86,8 @@ impl Collection {
             .map(|c| {
                 let v = self.prepare(c.embedding)?;
                 let int8 = if self.info.rerank { Some(quant::int8::encode(&v, v.len())?) } else { None };
-                Ok(Encoded { rotated: v, int8, text: c.text, span: c.span })
+                let terms = self.info.lexical.then(|| lexical::analyze(c.text));
+                Ok(Encoded { rotated: v, int8, text: c.text, span: c.span, terms })
             })
             .collect()
     }
@@ -103,6 +109,7 @@ impl Collection {
         tx.put(NS_SOURCE_URI, source.uri.as_bytes(), &sid.to_le_bytes())?;
 
         let mut ids = Vec::with_capacity(chunks.len());
+        let mut lex = Delta::default();
         for (i, c) in chunks.iter().enumerate() {
             let chunk = u32::try_from(i).map_err(|_| Error::Full)?;
             let id = next_id;
@@ -127,8 +134,12 @@ impl Collection {
             }
             tx.put(NS_PAYLOAD, &id_key(id), &encode_payload(sid, chunk, c.span, c.text))?;
             tx.put(NS_SOURCE_IDS, &source_chunk_key(sid, chunk), &id.to_le_bytes())?;
+            if let Some(a) = &c.terms {
+                lex.add(id, a);
+            }
             ids.push(id);
         }
+        lex.apply(tx)?;
 
         let next_sid = sid.checked_add(1).ok_or(Error::Full)?;
         tx.put(NS_META, M_NEXT_SOURCE, &next_sid.to_le_bytes())?;
@@ -152,10 +163,12 @@ impl Collection {
                 ids.push(decode_u64(&v, NS_SOURCE_IDS)?);
             }
         }
+        let mut lex = Delta::default();
         for &id in &ids {
             // SOURCE_IDS se borra entero con un rango justo después.
-            self.delete_id_in(tx, id, false)?;
+            self.delete_id_in(tx, id, false, &mut lex)?;
         }
+        lex.apply(tx)?;
         tx.delete_range(NS_SOURCE_IDS, &from, &upper_of(&to))?;
         tx.delete(NS_SOURCES, &source_key(sid))?;
         tx.delete(NS_SOURCE_URI, uri.as_bytes())?;
@@ -165,8 +178,9 @@ impl Collection {
     }
 
     /// Borra LISTS, CODES, VECS y PAYLOAD de `id` y descuenta `count`. Con
-    /// `unlink`, también su entrada de SOURCE_IDS.
-    fn delete_id_in(&self, tx: &mut WriteTxn<'_>, id: u64, unlink: bool) -> Result<bool> {
+    /// `unlink`, también su entrada de SOURCE_IDS. Con índice léxico, anota
+    /// en `lex` sus términos, que quien llama aplica.
+    fn delete_id_in(&self, tx: &mut WriteTxn<'_>, id: u64, unlink: bool, lex: &mut Delta) -> Result<bool> {
         let Some(list) = tx.get(NS_LISTS, &id_key(id))? else {
             return Ok(false);
         };
@@ -181,6 +195,9 @@ impl Collection {
         tx.delete(NS_PAYLOAD, &id_key(id))?;
         if unlink {
             tx.delete(NS_SOURCE_IDS, &source_chunk_key(p.source, p.chunk))?;
+        }
+        if self.info.lexical {
+            lex.remove(id, &p.text);
         }
         let count = meta_u64(tx.get(NS_META, M_COUNT)?)?;
         tx.put(NS_META, M_COUNT, &count.saturating_sub(1).to_le_bytes())?;

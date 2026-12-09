@@ -76,6 +76,7 @@ fn create_open_roundtrip_keeps_the_pinned_model() {
             rerank: true,
             ivf_threshold: 1234,
             seed: DEFAULT_SEED,
+            lexical: false,
         }
     );
     assert_eq!(c.stats().unwrap().count, 2);
@@ -107,11 +108,14 @@ fn a_bare_database_or_another_schema_is_refused() {
     drop(kioku::Db::create(Box::new(s.clone()), Options::default()).unwrap());
     assert_eq!(Collection::open(Box::new(s.clone())).err(), Some(Error::NotACollection));
 
-    // Esquema 3 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
-    // migración): los dos se rechazan sin leer nada más.
+    // Esquema 4 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
+    // migración): los dos se rechazan sin leer nada más. Un 3 sin la marca
+    // del índice léxico es corrupción: el 3 es exactamente «con índice
+    // léxico».
     for (schema, want) in [
-        (3u32, Error::SchemaTooNew { found: 3, supported: 2 }),
+        (4u32, Error::SchemaTooNew { found: 4, supported: 3 }),
         (1u32, Error::SchemaTooOld { found: 1, supported: 2 }),
+        (3u32, Error::CorruptRecord { ns: 0x01 }),
     ] {
         let s = Arc::new(MemStorage::new());
         {
