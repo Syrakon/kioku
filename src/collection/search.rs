@@ -40,7 +40,7 @@ pub const RERANK_EPS: f32 = 3.0;
 
 /// Pide a la caché las líneas de `bytes` sin esperar a que lleguen. Es una
 /// pista: sin efecto en el resultado, y nada fuera de x86_64.
-fn prefetch(bytes: &[u8]) {
+pub(crate) fn prefetch(bytes: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     for line in bytes.chunks(64) {
         if let Some(b) = line.first() {
@@ -137,7 +137,7 @@ fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize, vecs: Option<&Vecs>) ->
 
 /// Lee VECS entero, en orden de id, para el re-rank en RAM. Valida la
 /// clave y la longitud de cada vector aquí, una vez.
-fn load_vecs(r: &ReadTxn<'_>, len: usize) -> Result<Vecs> {
+pub(super) fn load_vecs(r: &ReadTxn<'_>, len: usize) -> Result<Vecs> {
     let (mut ids, mut data) = (Vec::new(), Vec::new());
     r.scan(NS_VECS, &[], &upper(8))?.for_each(|key, val| {
         ids.push(parse_id_key(key, NS_VECS)?);
@@ -145,6 +145,12 @@ fn load_vecs(r: &ReadTxn<'_>, len: usize) -> Result<Vecs> {
         Ok(())
     })?;
     Ok(Vecs::new(ids, data, len))
+}
+
+/// Puntuación exacta del int8 `v` frente a la consulta `qv` (`qn = ‖qv‖²`):
+/// el producto escalar o, en L2, `−‖v − q‖²`.
+pub(super) fn exact_score(v: &Int8<'_>, qv: &[f32], qn: f32, l2: bool) -> f32 {
+    if l2 { -(v.norm_sq() + qn - 2.0 * v.dot_fast(qv)).max(0.0) } else { v.dot_fast(qv) }
 }
 
 impl Collection {
@@ -180,6 +186,9 @@ impl Collection {
         // del producto escalar se dobla.
         let bound_scale = if l2 { 2.0 } else { 1.0 };
 
+        if let Some(m) = super::graph::meta(r)? {
+            return self.top_ids_graph(r, &m, qv, opts, max_rerank, clk);
+        }
         let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
         let mut segments: Vec<Segment> = Vec::new();
         if nlist == 0 {
@@ -339,7 +348,7 @@ impl Collection {
             let bytes = vecs.at(c.slot).ok_or(Error::CorruptRecord { ns: NS_VECS })?;
             let v = Int8::parse(bytes, qv.len())?;
             clk.lap(Phase::RerankRead);
-            let s = if l2 { -(v.norm_sq() + q_norm_sq - 2.0 * v.dot_fast(qv)).max(0.0) } else { v.dot_fast(qv) };
+            let s = exact_score(&v, qv, q_norm_sq, l2);
             exact.push(s);
             scored.push((c.id, s));
             clk.lap(Phase::RerankScore);

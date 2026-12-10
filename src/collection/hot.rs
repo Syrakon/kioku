@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
+use super::graph::Graph;
 use super::ivf::Centroids;
 use crate::TxnId;
 use crate::quant::rabitq::BlockFactors;
@@ -118,6 +119,10 @@ struct State {
     vecs: Option<Arc<Vecs>>,
     /// Por lista IVF, o [`FLAT`].
     lists: HashMap<u32, Arc<List>>,
+    /// El grafo, con su generación (`graph.rs`). No pertenece a `txn`:
+    /// una generación no cambia nunca, así que sirve a cualquier lectura
+    /// que vea esa misma generación, y sobrevive a los commits.
+    graph: Option<(u64, Arc<Graph>)>,
 }
 
 impl State {
@@ -125,7 +130,8 @@ impl State {
     /// vieja que lo guardado: entonces no se guarda.
     fn adopt(&mut self, txn: TxnId) -> bool {
         if txn > self.txn {
-            *self = State { txn, ..State::default() };
+            let graph = self.graph.take();
+            *self = State { txn, graph, ..State::default() };
         }
         txn == self.txn
     }
@@ -198,12 +204,34 @@ impl Hot {
         Ok(l)
     }
 
-    /// Bytes de vectores guardados ahora mismo: códigos, ids, centroides y
-    /// vectores int8.
+    /// El grafo de la generación `generation`: el guardado si es esa, o el que
+    /// cargue `load`. Se guarda si es más nuevo que el que hay.
+    pub(crate) fn graph(&self, generation: u64, load: impl FnOnce() -> crate::Result<Graph>) -> crate::Result<Arc<Graph>> {
+        {
+            let st = self.lock();
+            if let Some((g, graph)) = &st.graph
+                && *g == generation
+            {
+                return Ok(Arc::clone(graph));
+            }
+        }
+        let graph = Arc::new(load()?);
+        let mut st = self.lock();
+        if st.graph.as_ref().is_none_or(|(g, _)| *g < generation) {
+            st.graph = Some((generation, Arc::clone(&graph)));
+        }
+        Ok(graph)
+    }
+
+    /// Bytes de vectores guardados ahora mismo: códigos, ids, centroides,
+    /// vectores int8 y grafo.
     pub(crate) fn bytes(&self) -> usize {
         let st = self.lock();
         let lists: usize = st.lists.values().map(|l| l.blocks.len() + l.ids.len() * 8 + l.slots.len() * 4 + l.factors.len() * core::mem::size_of::<BlockFactors>()).sum();
-        lists + st.centroids.as_ref().map_or(0, |c| c.bytes()) + st.vecs.as_ref().map_or(0, |v| v.bytes())
+        lists
+            + st.centroids.as_ref().map_or(0, |c| c.bytes())
+            + st.vecs.as_ref().map_or(0, |v| v.bytes())
+            + st.graph.as_ref().map_or(0, |(_, g)| g.bytes())
     }
 
     pub(crate) fn clear(&self) {

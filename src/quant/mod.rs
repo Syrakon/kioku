@@ -18,6 +18,7 @@
 //! bytes en un binario `no_std` que en uno con `std`.
 
 pub(crate) mod fmath;
+pub mod int4;
 pub mod int8;
 pub mod rabitq;
 pub(crate) mod rng;

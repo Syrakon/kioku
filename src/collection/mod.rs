@@ -12,7 +12,9 @@
 
 mod budget;
 mod check;
+pub mod graph;
 mod hot;
+pub mod hnsw;
 mod hybrid;
 pub mod ivf;
 pub mod lexical;
@@ -34,7 +36,7 @@ pub use budget::Budget;
 pub use hybrid::{search_hybrid, HybridOpts};
 pub use lexical::search_text;
 pub use search::search;
-pub use train::{TrainOpts, TrainReport};
+pub use train::{IndexKind, TrainOpts, TrainReport};
 
 /// Versión de esquema más nueva que lee y escribe este binario. Va en META,
 /// aparte de la versión de formato del motor. Una colección sin índice
@@ -133,13 +135,17 @@ pub struct SearchOpts {
     /// tenga una, `Some(f32::NEG_INFINITY)`.
     pub min_score: Option<f32>,
     /// Listas IVF a recorrer. `None`: [`ivf::default_nprobe`]. Sin efecto
-    /// mientras el índice es plano.
+    /// mientras el índice es plano o de grafo.
     pub nprobe: Option<u32>,
+    /// Anchura de la búsqueda en el grafo HNSW: cuántos candidatos se
+    /// mantienen al recorrerlo y se puntúan luego con el int8. `None`:
+    /// [`graph::DEFAULT_EF`]. Nunca menos que `k`. Sin efecto sin grafo.
+    pub ef: Option<u32>,
 }
 
 impl Default for SearchOpts {
     fn default() -> Self {
-        Self { k: 8, min_score: None, nprobe: None }
+        Self { k: 8, min_score: None, nprobe: None, ef: None }
     }
 }
 
@@ -169,6 +175,9 @@ pub struct Stats {
     pub nlist: u32,
     /// `count` en el último `train`; 0 si nunca se entrenó.
     pub n_at_last_train: u64,
+    /// Nodos del grafo HNSW; 0 sin grafo. Los vectores insertados después
+    /// de construirlo no están en él.
+    pub graph_nodes: u64,
 }
 
 /// Páginas de caché por base abierta con [`Collection::create`] y
@@ -408,15 +417,25 @@ impl Collection {
         let sources = meta_u64(r.get(NS_META, M_SOURCES)?)?;
         let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
         let n_at_last_train = meta_u64(r.get(NS_META, M_N_AT_LAST_TRAIN)?)?;
-        Ok(Stats { count, sources, nlist, n_at_last_train })
+        let graph_nodes = graph::meta(&r)?.map_or(0, |m| m.nodes);
+        Ok(Stats { count, sources, nlist, n_at_last_train, graph_nodes })
     }
 
     /// ¿Conviene llamar a [`train`](Self::train)? Sí cuando el índice es
     /// plano y `count` alcanzó `ivf_threshold`, o cuando ya hay IVF y
-    /// `count` se ha duplicado desde el último entrenamiento. Es un
+    /// `count` se ha duplicado desde el último entrenamiento. Con grafo,
+    /// cuando los insertados después de construirlo, que se buscan en
+    /// plano, llegan a `ivf_threshold`, o `count` se ha duplicado. Es un
     /// consejo: kioku no entrena por su cuenta (§5.4).
     pub fn train_advised(&self) -> Result<bool> {
         let s = self.stats()?;
+        let r = self.db.begin_read();
+        if let Some(m) = graph::meta(&r)? {
+            let next_id = meta_u64(r.get(NS_META, M_NEXT_ID)?)?;
+            let since = next_id.saturating_sub(m.watermark);
+            return Ok(since >= u64::from(self.info.ivf_threshold) || s.count >= 2 * s.n_at_last_train.max(1));
+        }
+        drop(r);
         Ok(self.info.rerank
             && if s.nlist == 0 {
                 s.count >= u64::from(self.info.ivf_threshold)

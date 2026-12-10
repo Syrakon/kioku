@@ -36,6 +36,25 @@ pub fn encode(v: &[f32], dim: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Mayor `|qᵢ|` de una consulta `i16` con la que [`Int8::dot_i16`] no
+/// desborda a dimensión `dim`: `127 · qmax · dim ≤ i32::MAX`.
+pub fn i16_query_max(dim: usize) -> i16 {
+    let m = i32::MAX as usize / (127 * dim.max(1));
+    m.min(i16::MAX as usize) as i16
+}
+
+/// Cuantiza `q` a `i16` con la mayor escala que admite
+/// [`i16_query_max`]. Devuelve la escala: `qᵢ ≈ escala · out[i]`.
+pub fn quantize_query(q: &[f32], out: &mut Vec<i16>) -> f32 {
+    let qmax = f32::from(i16_query_max(q.len()));
+    let max = q.iter().fold(0.0f32, |m, &x| m.max(fmath::abs(x)));
+    let scale = if max > 0.0 { max / qmax } else { 0.0 };
+    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    out.clear();
+    out.extend(q.iter().map(|&x| fmath::round_i32(x * inv).clamp(-(qmax as i32), qmax as i32) as i16));
+    scale
+}
+
 /// Vista de un vector int8 guardado.
 #[derive(Debug, Clone, Copy)]
 pub struct Int8<'a> {
@@ -140,6 +159,33 @@ impl<'a> Int8<'a> {
         s * self.scale
     }
 
+    /// `Σ vᵢ·qᵢ` en enteros, sin escalas: quien llama multiplica por
+    /// `scale` y por la de `q`. Con `|qᵢ| ≤ i32::MAX / (127·dim)` no
+    /// desborda (ver [`i16_query_max`]). De 16 en 16 coordenadas, con una
+    /// multiplicación y suma por pares (`vpmaddwd` en AVX2).
+    pub fn dot_i16(&self, q: &[i16]) -> i32 {
+        let n = self.data.len().min(q.len());
+        let (d16, dr) = self.data[..n].as_chunks::<16>();
+        let (q16, qr) = q[..n].as_chunks::<16>();
+        let mut acc = [i32x8::ZERO; 2];
+        for (j, (d, x)) in d16.iter().zip(q16).enumerate() {
+            let dv = i16x16::from_i8x16(i8x16::new(cast::<[u8; 16], [i8; 16]>(*d)));
+            acc[j & 1] += dv.dot(cast::<[i16; 16], i16x16>(*x));
+        }
+        let mut s = (acc[0] + acc[1]).reduce_add();
+        for (&d, &x) in dr.iter().zip(qr) {
+            s += i32::from(d as i8) * i32::from(x);
+        }
+        s
+    }
+
+    /// Las coordenadas sin escalar, ensanchadas a `i16`, para usar este
+    /// vector como consulta de [`dot_i16`](Self::dot_i16).
+    pub fn widen(&self, out: &mut Vec<i16>) {
+        out.clear();
+        out.extend(self.data.iter().map(|&b| i16::from(b as i8)));
+    }
+
     /// `‖v‖²` del vector decuantizado. Exacto: suma de enteros.
     pub fn norm_sq(&self) -> f32 {
         let s: i64 = self.data.iter().map(|&b| i64::from(b as i8) * i64::from(b as i8)).sum();
@@ -204,6 +250,27 @@ mod tests {
             let (a, b) = (q8.dot(&q), q8.dot_fast(&q));
             assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "dim={dim}: {a} vs {b}");
         }
+    }
+
+    /// `dot_i16` es la suma entera exacta, y con la consulta cuantizada se
+    /// acerca a `dot`.
+    #[test]
+    fn dot_i16_is_exact_and_close_to_dot() {
+        for dim in [1usize, 15, 16, 17, 33, 384, 768] {
+            let v = sample(dim);
+            let bytes = encode(&v, dim).unwrap();
+            let q8 = Int8::parse(&bytes, dim).unwrap();
+            let q: Vec<f32> = (0..dim).map(|i| ((i * 31 % 97) as f32 - 48.0) / 29.0).collect();
+            let mut qi = Vec::new();
+            let qs = quantize_query(&q, &mut qi);
+            let want: i64 = bytes[4..].iter().zip(&qi).map(|(&a, &b)| i64::from(a as i8) * i64::from(b)).sum();
+            assert_eq!(i64::from(q8.dot_i16(&qi)), want, "dim={dim}");
+            let (a, b) = (q8.dot(&q), q8.dot_i16(&qi) as f32 * q8.scale * qs);
+            assert!((a - b).abs() <= 1e-3 * (1.0 + a.abs()), "dim={dim}: {a} vs {b}");
+        }
+        assert_eq!(i16_query_max(384), i16::MAX);
+        let big = 1 << 16;
+        assert!(127i64 * i64::from(i16_query_max(big)) * big as i64 <= i64::from(i32::MAX));
     }
 
     #[test]

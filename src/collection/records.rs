@@ -21,6 +21,9 @@ pub(crate) const NS_TERMS: u8 = 0x0A;
 /// Índice léxico: `término ++ 0x00 ++ último id del bloque (u64 BE)` → bloque
 /// de apariciones (`lexical/block.rs`).
 pub(crate) const NS_POSTINGS: u8 = 0x0B;
+/// Grafo HNSW (`graph.rs`): el grafo serializado, partido en trozos bajo
+/// claves `u32` BE consecutivas desde 0.
+pub(crate) const NS_GRAPH: u8 = 0x0C;
 
 /// Cota superior exclusiva para recorrer un espacio entero cuyas claves
 /// miden como mucho `len` bytes: `[0xff; len + 1]` es mayor que cualquiera.

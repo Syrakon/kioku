@@ -265,7 +265,7 @@ struct QueryStats {
 }
 
 fn run_queries(c: &Collection, counter: &Counting, queries: &[Vec<f32>], nprobe: Option<u32>) -> R<QueryStats> {
-    let opts = SearchOpts { k: K, min_score: None, nprobe };
+    let opts = SearchOpts { k: K, min_score: None, nprobe, ef: None };
     // Una pasada de calentamiento: la caché del sistema operativo ya tiene
     // el fichero; esta deja la caché de páginas de la base en régimen.
     for q in queries.iter().take(10) {
@@ -372,7 +372,7 @@ fn ram_child(dir: &Path, dim: usize) -> R<()> {
     let cold = rss_bytes().unwrap_or(base).saturating_sub(base);
     let q = LowRank::new(dim, 99).point();
     for c in &open {
-        c.search(&q, &SearchOpts { k: K, min_score: None, nprobe: None })?;
+        c.search(&q, &SearchOpts { k: K, min_score: None, nprobe: None, ef: None })?;
     }
     let warm = rss_bytes().unwrap_or(base).saturating_sub(base);
     println!("KIOKU_RAM cold={cold} warm={warm}");
@@ -544,7 +544,7 @@ fn build_fixture(path: &Path, dim: usize, n: usize, queries: &[Vec<f32>]) -> R<T
         }
         done += batch.len();
     }
-    let opts = SearchOpts { k: K, min_score: None, nprobe: None };
+    let opts = SearchOpts { k: K, min_score: None, nprobe: None, ef: None };
     let mut flat = Vec::with_capacity(queries.len());
     for q in queries {
         flat.push(c.search(q, &opts)?.iter().map(|h| h.id).collect());
@@ -628,7 +628,7 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
         None => default_nprobe(nlist),
     };
     let passes = env_usize("KIOKU_PASSES")?.unwrap_or(DEFAULT_PASSES).max(1);
-    let opts = SearchOpts { k: K, min_score: None, nprobe: Some(nprobe) };
+    let opts = SearchOpts { k: K, min_score: None, nprobe: Some(nprobe), ef: None };
 
     // Pasada de calentamiento, medida aparte: llena el índice en RAM de la
     // base (`Collection::hot_bytes`) con las listas que tocan estas
@@ -1042,7 +1042,7 @@ fn many_phase(bases: Vec<Collection>, counters: &[Arc<Counting>], budget: &Budge
     for c in &bases {
         c.drop_caches();
     }
-    let opts = SearchOpts { k: K, min_score: None, nprobe: None };
+    let opts = SearchOpts { k: K, min_score: None, nprobe: None, ef: None };
     let warm = order.len() / 4;
     for (i, &b) in order[..warm].iter().enumerate() {
         bases[b].search(&queries[i % queries.len()], &opts)?;

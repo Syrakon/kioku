@@ -9,6 +9,9 @@
 //!    `[lista][id]`, así que el árbol los recibe como anexados. La lista de
 //!    cada id va en LISTS (esquema 2), así que VECS no se reescribe.
 //!
+//! Con [`IndexKind::Graph`] no se toca el IVF: se construye el grafo HNSW
+//! sobre VECS (`graph.rs`). Entrenar IVF borra el grafo que hubiera.
+//!
 //! El residuo sale del int8 guardado, no del `f32` original, que ya no
 //! existe: el código entrenado codifica la aproximación int8 del vector. El
 //! error que añade (~3·10⁻⁴ en un coseno) queda muy por debajo del de
@@ -18,13 +21,28 @@ use std::vec::Vec;
 
 use super::ivf::{kmeans, Centroids, MAX_NLIST};
 use super::records::*;
-use super::{meta_u64, Collection, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN};
+use super::graph::GRAPH_THRESHOLD;
+use super::hnsw::Params;
+use super::{meta_u32, meta_u64, Collection, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN};
 use crate::quant::rng::SplitMix64;
 use crate::quant::{self, int8, rabitq};
 use crate::{Error, Result};
 
+/// Qué índice construye [`Collection::train`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKind {
+    /// Grafo desde [`GRAPH_THRESHOLD`] vectores; IVF por debajo.
+    Auto,
+    Ivf,
+    /// Grafo HNSW (`graph.rs`).
+    Graph,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrainOpts {
+    pub index: IndexKind,
+    /// Parámetros del grafo, si se construye.
+    pub graph: Params,
     /// Número de listas. `None`: `round(√count)`. Se recorta a
     /// `1..=min(count, MAX_NLIST)`.
     pub nlist: Option<u32>,
@@ -36,22 +54,33 @@ pub struct TrainOpts {
 
 impl Default for TrainOpts {
     fn default() -> Self {
-        Self { nlist: None, iterations: 10, sample_per_list: 64, seed: 0x7472_6169_6E00_0001 }
+        Self {
+            index: IndexKind::Auto,
+            graph: Params { m: 16, ef_construction: 256, ..Params::default() },
+            nlist: None,
+            iterations: 10,
+            sample_per_list: 64,
+            seed: 0x7472_6169_6E00_0001,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrainReport {
+    /// El índice construido: [`IndexKind::Ivf`] o [`IndexKind::Graph`].
+    pub index: IndexKind,
+    /// Listas IVF vigentes. Con grafo, las que ya había.
     pub nlist: u32,
     pub sampled: u64,
     pub vectors: u64,
-    /// Tamaño de la lista más grande tras reasignar.
+    /// Tamaño de la lista más grande tras reasignar; 0 con grafo.
     pub largest_list: u64,
 }
 
 impl Collection {
-    /// Entrena (o reentrena) el índice IVF. Necesita los vectores int8:
-    /// `TrainNeedsVectors` si la colección está vacía o no guarda re-rank.
+    /// Entrena (o reentrena) el índice IVF, o construye el grafo, según
+    /// `opts.index`. Necesita los vectores int8: `TrainNeedsVectors` si la
+    /// colección está vacía o no guarda re-rank.
     pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport> {
         let _in_use = self.enter_budget(super::budget::tick());
         if !self.info.rerank {
@@ -63,6 +92,17 @@ impl Collection {
         let count = meta_u64(tx.get(NS_META, M_COUNT)?)?;
         if count == 0 {
             return Err(Error::TrainNeedsVectors);
+        }
+        let graph = match opts.index {
+            IndexKind::Auto => count >= GRAPH_THRESHOLD,
+            IndexKind::Ivf => false,
+            IndexKind::Graph => true,
+        };
+        if graph {
+            let vectors = self.build_graph(&mut tx, &opts.graph)?;
+            let nlist = meta_u32(tx.get(NS_META, M_NLIST)?)?;
+            tx.commit()?;
+            return Ok(TrainReport { index: IndexKind::Graph, nlist, sampled: 0, vectors, largest_list: 0 });
         }
         let sqrt = quant::fmath::sqrt_f64(count as f64).round() as u32;
         let nlist = opts.nlist.unwrap_or(sqrt).clamp(1, MAX_NLIST.min(u32::try_from(count).unwrap_or(MAX_NLIST)));
@@ -146,8 +186,10 @@ impl Collection {
         }
         tx.put(NS_META, M_NLIST, &nlist.to_le_bytes())?;
         tx.put(NS_META, M_N_AT_LAST_TRAIN, &count.to_le_bytes())?;
+        super::graph::remove(&mut tx)?;
         tx.commit()?;
         Ok(TrainReport {
+            index: IndexKind::Ivf,
             nlist,
             sampled: sample.len() as u64,
             vectors: codes.len() as u64,

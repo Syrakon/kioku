@@ -119,10 +119,11 @@ fn build_una(data: &Path, work: &Path) -> R<String> {
     std::fs::write(work.join("una.ids"), ids_bytes).map_err(io("ids"))?;
     let disk = std::fs::metadata(una_path(work)).map_err(io("metadata"))?.len();
     Ok(format!(
-        "{{\"build_s\": {:.3}, \"disk_bytes\": {disk}, \"vectors\": {}, \"nlist\": {}}}",
+        "{{\"build_s\": {:.3}, \"disk_bytes\": {disk}, \"vectors\": {}, \"nlist\": {}, \"index\": \"{:?}\"}}",
         build.as_secs_f64(),
         rows.len(),
-        report.nlist
+        report.nlist,
+        report.index
     ))
 }
 
@@ -147,14 +148,27 @@ fn query_una(data: &Path, work: &Path, nprobe: Option<u32>) -> R<String> {
     let storage = FileStorage::open(&una_path(work)).map_err(kk)?;
     let c = Collection::open(Box::new(storage)).map_err(kk)?;
     let rss_open = rss_bytes();
-    let opts = SearchOpts { k: K, min_score: Some(f32::NEG_INFINITY), nprobe };
+    // `KIOKU_EF`: anchura de la búsqueda en el grafo, si la base lo tiene.
+    let ef = std::env::var("KIOKU_EF").ok().map(|s| s.parse::<u32>().map_err(io("KIOKU_EF"))).transpose()?;
+    let opts = SearchOpts { k: K, min_score: Some(f32::NEG_INFINITY), nprobe, ef };
 
     let mut hits = 0usize;
+    #[cfg(feature = "profile")]
+    kioku::profile::reset();
     for (q, t) in queries.iter().zip(&truth) {
         let got = c.search(q, &opts).map_err(kk)?;
         hits += got.iter().filter(|h| row_of.get(&h.id).is_some_and(|&r| t.contains(&(r as i32)))).count();
     }
     let recall = hits as f64 / (queries.len() * K) as f64;
+    #[cfg(feature = "profile")]
+    {
+        let prof = kioku::profile::take();
+        let n = queries.len() as f64;
+        eprintln!("re-rank: {:.1} vectores por consulta", prof.count(kioku::profile::Count::Reranked) as f64 / n);
+        for p in kioku::profile::Phase::ALL {
+            eprintln!("  {}: {:.1} µs", p.name(), prof.nanos(p) as f64 / n / 1000.0);
+        }
+    }
 
     let mut lat = Vec::with_capacity(queries.len() * PASSES);
     let t = Instant::now();
@@ -202,7 +216,7 @@ fn query_muchas(data: &Path, work: &Path) -> R<String> {
         bases.push(Collection::open(Box::new(storage)).map_err(kk)?);
     }
     let rss_open = rss_bytes();
-    let opts = SearchOpts { k: K, min_score: Some(f32::NEG_INFINITY), nprobe: None };
+    let opts = SearchOpts { k: K, min_score: Some(f32::NEG_INFINITY), nprobe: None, ef: None };
     let mut lat = Vec::with_capacity(order.len());
     let t = Instant::now();
     for pair in &order {

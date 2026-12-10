@@ -67,7 +67,7 @@ fn fill(c: &Collection, data: &[Vec<f32>], batch: usize) {
 }
 
 fn opts(k: usize, nprobe: Option<u32>) -> SearchOpts {
-    SearchOpts { k, min_score: None, nprobe }
+    SearchOpts { k, min_score: None, nprobe, ef: None }
 }
 
 fn ids(c: &Collection, q: &[f32], o: &SearchOpts) -> Vec<u64> {

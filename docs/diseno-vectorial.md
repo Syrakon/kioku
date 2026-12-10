@@ -217,6 +217,10 @@ amplificación de escritura y desgaste de flash, y la alternativa (el grafo en
 RAM) rompe el requisito 1. IVF escribe **una** clave de código por inserción,
 al final de su lista, que es el camino de anexado en el sitio de inro.
 
+Revisado en §16: para bases grandes (≥ 200.000 vectores) hay un grafo HNSW
+opcional que no se toca al insertar. Se construye en `train`, como el IVF,
+y lo insertado después se busca en plano hasta el siguiente `train`.
+
 ### 5.3 IVF
 
 - `nlist ≈ √N` centroides, con k-means sobre los vectores int8.
@@ -377,6 +381,7 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 | `0x09` LISTS | `[id u64]` | `[lista u16]` |
 | `0x0A` TERMS | término (UTF-8) | `[df u32][último id u64]`; solo con índice léxico (§13) |
 | `0x0B` POSTINGS | `término ++ 0x00 ++ [último id del bloque u64]` | bloque de hasta 128 apariciones, varints (§13) |
+| `0x0C` GRAPH | `[trozo u32]` | 256 KiB del grafo serializado; solo con grafo (§16) |
 
 Los enteros de las claves van en big-endian para que el orden de bytes sea el
 numérico; los de los valores, en little-endian. LISTS existe porque borrar un vector
@@ -454,6 +459,9 @@ páginas.
    exactamente los que salen de tokenizar los textos de PAYLOAD; sin él,
    TERMS y POSTINGS están vacíos. `check()` lo comprueba reconstruyendo el
    índice desde los textos.
+8. Con grafo (`graph` en META), GRAPH se lee entero, valida, tiene tantos
+   nodos como dice META, sus ids están por debajo de la marca y la marca no
+   pasa de `next_id`. Sin grafo, GRAPH está vacío.
 
 ## 11. API
 
@@ -960,3 +968,108 @@ no compensa la RAM), el re-rank ~10 µs, `probe` ~6 µs y preparar la
 consulta ~5 µs. Probado sin ganancia: dos bloques por pasada por las tablas
 (la versión genérica salía más lenta), y leer un byte del vector siguiente
 en vez de `prefetch`.
+
+## 16. Grafo HNSW para bases grandes
+
+Con ~1M de vectores, el IVF se queda en ~2.500 consultas/s por hilo con
+recall@10 0,95 (§15.1 y `bench/rivales`, MiniLM de DBpedia, D = 384, Zen 3).
+Las palancas del IVF (más listas, k-means más largo, `nprobe` adaptativo,
+precarga) no movían esa cifra. Un grafo sí.
+
+**Qué es.** `train` con `IndexKind::Graph`, o con `Auto` desde
+`GRAPH_THRESHOLD` (200.000) vectores, construye un HNSW (`hnsw.rs`) sobre los
+int8 de VECS, con M = 16 y `ef_construction` = 256, en paralelo, con un
+cerrojo por nodo. La construcción navega con distancias int8 × i16
+(`Int8::dot_i16`, `vpmaddwd`). Al congelarlo, una pasada hace alcanzable desde la entrada a todo nodo. La
+poda heurística dejaba sin aristas de entrada al 0,5 % de los nodos con
+puntos casi duplicados, y a veces grupos de dos o tres que solo se apuntan
+entre sí: inalcanzables para siempre.
+
+**Cómo se recorre.** No con los int8, sino con códigos RaBitQ de 1 bit
+propios del grafo, respecto al más cercano de 256 centroides de k-means.
+Cada nodo es un registro alineado de `D/8 + 16` bytes:
+`[bits][unos][escala][centroide][‖v‖²]`. A D = 384 es una línea de caché,
+frente a las siete del int8. Con un único centro (la media), los datos
+agrupados de `tests/graph.rs` daban recall 0,6 con `ef` = 128: el error de
+la estimación crece con la norma del residuo.
+
+**Cómo se puntúa.** Los `ef` mejores por estimación (por defecto 128,
+`SearchOpts::ef`) pasan por dos filtros:
+1. Un vector de 4 bits por nodo, en RAM con el grafo (`quant::int4`:
+   `[escala][‖v‖²][D/2 bytes]`, 200 B a D = 384), sacado del int8 con una
+   escala por vector. Da una estimación y una cota:
+   `estimación + Z · escala · ‖q‖ / √12`, con `Z` = 3 (`REFINE_Z`).
+2. De mayor a menor cota, se lee del árbol el int8 de VECS y se puntúa,
+   hasta que la cota del siguiente no llega al `k`-ésimo exacto. Con
+   `k` = 10 son ~17 lecturas por consulta.
+
+El int8 no se puede sustituir por algo más pequeño: las puntuaciones de los
+diez mejores están a ~0,005 unas de otras, y con 4 bits por coordenada solo
+coinciden 9,1 de los 10 del int8; con 7 bits, 9,85. Recortar la escala lo
+empeora, porque las coordenadas grandes llevan la señal. Como filtro sí
+sirve: los 24 mejores con 4 bits contienen a los 10 del int8 el 99,98 % de
+las veces, frente a 96 con los códigos de 1 bit.
+
+**Escrituras.** El grafo no se toca al insertar ni al borrar.
+- Un nodo borrado sigue sirviendo de paso: el grafo lleva sus propios
+  códigos. Se descarta al puntuar, porque su int8 ya no está en VECS.
+- Lo insertado después (id ≥ la marca, el `next_id` al construirlo) se
+  puntúa entero, recorriendo VECS desde la marca.
+- `train_advised` pide reconstruir cuando eso pasa de `ivf_threshold`, el
+  mismo tamaño hasta el que se busca en plano sin índice.
+- Entrenar IVF borra el grafo.
+
+**RAM entre commits.** El grafo se guarda en GRAPH, en trozos de 256 KiB, y
+en META `graph` = `[generación][marca][nodos][bytes]`. La generación es la
+transacción que lo escribió. En RAM se guarda por generación, no por
+transacción: sobrevive a los commits, porque su contenido no cambia hasta
+el siguiente `train`. Con grafo, la búsqueda no carga el int8 de VECS en
+RAM (`hot::Vecs`), que sí se tira en cada commit: antes eran 385 MiB que
+volver a leer tras cada escritura.
+
+**Aristas.** Las del nivel 0 van empaquetadas en un hueco fijo por nodo:
+`m0` vecinos de los bits justos para numerar los nodos más el relleno
+(todo unos). A 1M son 20 bits: 80 B por nodo en vez de 128. Probado sin
+hueco fijo (desplazamiento por nodo y solo los ~23 vecinos reales, ~62 B):
+cada expansión eran dos fallos de caché encadenados y la búsqueda perdía un
+13 %.
+
+**Medido a 1M** (980.300 vectores, 1 hilo fijado, `k` = 10, `rivales` de
+punta a punta):
+
+| `ef` | recall@10 | consultas/s | p50 |
+|---|---|---|---|
+| 96 | 0,944 | ~4.580 | 216 µs |
+| 128 (defecto) | 0,959 | ~4.050–4.130 | 242 µs |
+| 160 | 0,967 | ~3.660 | 272 µs |
+
+Frente a ~2.500 del IVF con recall 0,95 (`nprobe` 70). Por consulta, con
+`ef` 128: recorrido ~128 µs, estimación con 4 bits ~9 µs, ~17 lecturas del
+int8 ~62 µs (~3,6 µs cada una: descenso del árbol, `pread` de la hoja y su
+validación) y lectura de los aciertos ~35 µs.
+
+| | RSS de consulta | disco | construcción |
+|---|---|---|---|
+| IVF | 516 MiB | 563 MiB | 112 s |
+| grafo, con el int8 en RAM | 629 MiB | 690 MiB | 131 s |
+| grafo, aristas compactas | 586 MiB | 644 MiB | 123 s |
+| grafo, 4 bits en RAM e int8 leído (el actual) | 395 MiB | 834 MiB | 123 s |
+
+La RSS actual: ~187 MiB de 4 bits, ~75 de aristas, ~61 de códigos, ~8 de
+ids y ~48 del proceso. Con el int8 en RAM se llegaba a ~5.200–5.500
+consultas/s: los 4 bits cambian un 25 % de velocidad por un 37 % de RAM.
+
+**Lo que más rindió**, medido con el prototipo (`examples/hnsw.rs`):
+- Distancias en enteros, con la consulta cuantizada a `i16`: +35 %.
+- Precargar solo unos pocos vecinos por delante (`Scorer::AHEAD`: 4 con
+  int8, 8 con los registros de una línea) en vez de todos de golpe: +21–32 %.
+  Pedirlos todos desborda los búferes de fallos de la caché.
+
+M = 32 da ~10 % más a igual recall con el doble de aristas. 1.024
+centroides en vez de 256 no mejora el recall y tarda 10× más en codificar.
+
+**Pendiente.** Cada lectura del árbol cuesta ~3,6 µs y hay ~27 por
+consulta (int8 y aciertos): abaratar `get` es lo que más subiría las
+consultas/s. Un filtro más fino (4 bits sobre el residuo respecto al
+centroide del nodo) bajaría las ~17 lecturas del int8.
+

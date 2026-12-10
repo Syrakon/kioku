@@ -209,7 +209,7 @@ fn recall_against_int8_and_f32_brute_force() {
             idx.into_iter().map(|i| i as u64).collect::<Vec<u64>>()
         };
         let got: Vec<u64> = c
-            .search(&q, &SearchOpts { k, min_score: None, nprobe: None })
+            .search(&q, &SearchOpts { k, min_score: None, nprobe: None, ef: None })
             .unwrap()
             .iter()
             .map(|h| h.id)
@@ -243,7 +243,7 @@ fn hits_carry_their_provenance() {
     insert(&c, "notas/a.md", &a);
     insert(&c, "notas/b.md", &b);
     // La consulta es el propio fragmento 7 de b: tiene que salir primero.
-    let hits = c.search(&b[7], &SearchOpts { k: 3, min_score: None, nprobe: None }).unwrap();
+    let hits = c.search(&b[7], &SearchOpts { k: 3, min_score: None, nprobe: None, ef: None }).unwrap();
     let h = &hits[0];
     assert_eq!((h.base, h.id, h.uri.as_str(), h.chunk, h.span), (0, 27, "notas/b.md", 7, (700, 799)));
     assert_eq!(h.text, "notas/b.md#7");
@@ -262,7 +262,7 @@ fn l2_and_no_rerank_rank_the_query_itself_first() {
         let c = Collection::create(mem(), opts).unwrap();
         insert(&c, "d", &data);
         for probe in [0usize, 150, 299] {
-            let hits = c.search(&data[probe], &SearchOpts { k: 5, min_score: None, nprobe: None }).unwrap();
+            let hits = c.search(&data[probe], &SearchOpts { k: 5, min_score: None, nprobe: None, ef: None }).unwrap();
             assert_eq!(hits[0].id, probe as u64, "{metric:?} rerank={rerank}");
         }
         assert!(c.check().unwrap());
@@ -278,16 +278,16 @@ fn the_threshold_turns_weak_matches_into_nothing() {
     insert(&c, "d", &data);
     // Una consulta opuesta a todo: cosenos negativos.
     let away: Vec<f32> = data[0].iter().map(|x| -x).collect();
-    assert!(!c.search(&away, &SearchOpts { k: 5, min_score: None, nprobe: None }).unwrap().is_empty());
-    assert!(c.search(&away, &SearchOpts { k: 5, min_score: Some(0.5), nprobe: None }).unwrap().is_empty());
+    assert!(!c.search(&away, &SearchOpts { k: 5, min_score: None, nprobe: None, ef: None }).unwrap().is_empty());
+    assert!(c.search(&away, &SearchOpts { k: 5, min_score: Some(0.5), nprobe: None, ef: None }).unwrap().is_empty());
 
     // El umbral por defecto de la base se aplica con `None` y se puede saltar.
     c.set_default_min_score(Some(0.5)).unwrap();
     assert_eq!(c.default_min_score().unwrap(), Some(0.5));
-    assert!(c.search(&away, &SearchOpts { k: 5, min_score: None, nprobe: None }).unwrap().is_empty());
-    assert!(!c.search(&away, &SearchOpts { k: 5, min_score: Some(f32::NEG_INFINITY), nprobe: None }).unwrap().is_empty());
+    assert!(c.search(&away, &SearchOpts { k: 5, min_score: None, nprobe: None, ef: None }).unwrap().is_empty());
+    assert!(!c.search(&away, &SearchOpts { k: 5, min_score: Some(f32::NEG_INFINITY), nprobe: None, ef: None }).unwrap().is_empty());
     // Y lo que sí es relevante sigue saliendo.
-    let hits = c.search(&data[3], &SearchOpts { k: 5, min_score: None, nprobe: None }).unwrap();
+    let hits = c.search(&data[3], &SearchOpts { k: 5, min_score: None, nprobe: None, ef: None }).unwrap();
     assert_eq!(hits[0].id, 3);
     assert!(hits.iter().all(|h| h.score >= 0.5));
     c.set_default_min_score(None).unwrap();
@@ -306,14 +306,14 @@ fn search_across_bases_merges_and_refuses_mixed_models() {
     insert(&proyecto, "p.md", &p);
     insert(&tema, "t.md", &t);
 
-    let hits = search(&[&proyecto, &tema], &t[4], &SearchOpts { k: 6, min_score: None, nprobe: None }).unwrap();
+    let hits = search(&[&proyecto, &tema], &t[4], &SearchOpts { k: 6, min_score: None, nprobe: None, ef: None }).unwrap();
     assert_eq!(hits.len(), 6);
     assert_eq!((hits[0].base, hits[0].uri.as_str(), hits[0].chunk), (1, "t.md", 4));
     assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
     // Mezcla de verdad: el top-6 conjunto es el top-6 de la unión.
     let mut all: Vec<f32> = [&proyecto, &tema]
         .iter()
-        .flat_map(|b| b.search(&t[4], &SearchOpts { k: 6, min_score: None, nprobe: None }).unwrap())
+        .flat_map(|b| b.search(&t[4], &SearchOpts { k: 6, min_score: None, nprobe: None, ef: None }).unwrap())
         .map(|h| h.score)
         .collect();
     all.sort_by(|a, b| b.total_cmp(a));
@@ -348,7 +348,7 @@ fn writes_keep_every_invariant() {
     assert!(!c.delete(3).unwrap());
     assert!(c.check().unwrap());
     assert_eq!(c.stats().unwrap().count, 14);
-    assert!(c.search(&a[3], &SearchOpts { k: 20, min_score: None, nprobe: None }).unwrap().iter().all(|h| h.id != 3));
+    assert!(c.search(&a[3], &SearchOpts { k: 20, min_score: None, nprobe: None, ef: None }).unwrap().iter().all(|h| h.id != 3));
 
     // Reindexar `a` con tres fragmentos: ids nuevos, los viejos fuera.
     let a2: Vec<Vec<f32>> = (0..3).map(|_| g.embedding(dim)).collect();
@@ -359,7 +359,7 @@ fn writes_keep_every_invariant() {
     assert_eq!(ids, vec![15, 16, 17]);
     assert!(c.check().unwrap());
     assert_eq!((c.stats().unwrap().count, c.stats().unwrap().sources), (8, 2));
-    let hits = c.search(&a2[1], &SearchOpts { k: 1, min_score: None, nprobe: None }).unwrap();
+    let hits = c.search(&a2[1], &SearchOpts { k: 1, min_score: None, nprobe: None, ef: None }).unwrap();
     assert_eq!((hits[0].id, hits[0].text.as_str(), hits[0].chunk), (16, "y", 1));
 
     // `replace_source` sobre una fuente que no existe la crea.
@@ -414,7 +414,7 @@ fn replace_source_is_atomic_under_injected_faults() {
         let c = Collection::open(Box::new(s.clone())).unwrap();
         assert!(c.check().unwrap(), "invariantes rotos con fallo en la escritura {at}");
         let stats = c.stats().unwrap();
-        let top = c.search(&new[0], &SearchOpts { k: 1, min_score: None, nprobe: None }).unwrap();
+        let top = c.search(&new[0], &SearchOpts { k: 1, min_score: None, nprobe: None, ef: None }).unwrap();
         if stats.count == (old.len() + 5) as u64 {
             assert_ne!(top[0].text, "nuevo 0", "escritura {at}: cuenta vieja con datos nuevos");
             saw_old = true;

@@ -88,7 +88,7 @@ pub fn search_hybrid(bases: &[&Collection], embedding: &[f32], text: &str, opts:
     let depth = opts.depth.max(opts.k);
 
     let vector = if opts.vector_weight > 0.0 {
-        let o = SearchOpts { k: depth, min_score: opts.min_score, nprobe: opts.nprobe };
+        let o = SearchOpts { k: depth, min_score: opts.min_score, nprobe: opts.nprobe, ef: None };
         search::ranked(bases, &readers, embedding, &o, opts.max_rerank.map(|m| m.max(depth)), &mut Clock::start())?
     } else {
         Vec::new()

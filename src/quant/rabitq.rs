@@ -243,6 +243,42 @@ pub struct Factors {
     spread: f32,
 }
 
+impl Factors {
+    /// Bits a 1 del código.
+    pub fn ones(&self) -> u32 {
+        self.ones
+    }
+
+    /// `rnorm / ipo`, o 0 con un `ipo` no válido.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Bytes de [`to_bytes`](Self::to_bytes).
+    pub const LEN: usize = 16;
+
+    /// `[ones u32][rnorm f32][scale f32][spread f32]`, LE: para guardar los
+    /// factores ya calculados en vez de recalcularlos al cargar.
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[..4].copy_from_slice(&self.ones.to_le_bytes());
+        out[4..8].copy_from_slice(&self.rnorm.to_le_bytes());
+        out[8..12].copy_from_slice(&self.scale.to_le_bytes());
+        out[12..].copy_from_slice(&self.spread.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::LEN]) -> Self {
+        let (w, _) = b.as_chunks::<4>();
+        Self {
+            ones: u32::from_le_bytes(w[0]),
+            rnorm: f32::from_le_bytes(w[1]),
+            scale: f32::from_le_bytes(w[2]),
+            spread: f32::from_le_bytes(w[3]),
+        }
+    }
+}
+
 /// Consulta preparada para estimar contra códigos de una rotación dada.
 ///
 /// Prepararla cuesta una rotación (O(n log n)) y es lo único que asigna
@@ -357,6 +393,15 @@ impl Query {
     /// válido, donde puede dar −0 en vez de 0.
     pub fn estimate_scan(&self, bits: &[u8], f: &Factors) -> f32 {
         self.finish_scan(self.weighted(bits), f)
+    }
+
+    /// [`estimate_scan`](Self::estimate_scan) con solo los dos factores que
+    /// usa, [`Factors::ones`] y [`Factors::scale`]: para quien los guarda
+    /// junto a los bits en vez de guardar los [`Factors`] enteros. El mismo
+    /// valor, bit a bit.
+    pub fn estimate_parts(&self, bits: &[u8], ones: u32, scale: f32) -> f32 {
+        let s = self.lo * ones as f32 + self.delta * self.weighted(bits) as f32;
+        scale * (2.0 * s - self.sum_quant) * self.inv_sqrt_n
     }
 
     /// `Σ u_i` sobre los bits a 1 de `bits`, con un popcount por plano de

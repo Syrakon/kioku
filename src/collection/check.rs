@@ -27,6 +27,9 @@ impl Collection {
     ///
     /// 7. con índice léxico, TERMS y POSTINGS son exactamente los que salen
     ///    de tokenizar los textos de PAYLOAD (`lexical::check`);
+    /// 8. con grafo, que se lea entero y valide, con sus ids por debajo de
+    ///    su marca y la marca no por encima de `next_id`; sin él, NS_GRAPH
+    ///    vacío (`graph.rs`);
     ///
     /// más `next_id` y `next_source` por encima de todo id usado.
     ///
@@ -161,6 +164,11 @@ impl Collection {
         let next_id = meta_u64(r.get(NS_META, M_NEXT_ID)?)?;
         let next_source = meta_u32(r.get(NS_META, M_NEXT_SOURCE)?)?;
         if lists.keys().any(|&id| id >= next_id) || sources.keys().any(|&s| s >= next_source) {
+            return Ok(false);
+        }
+
+        // 8: el grafo.
+        if !self.check_graph(&r)? {
             return Ok(false);
         }
 
