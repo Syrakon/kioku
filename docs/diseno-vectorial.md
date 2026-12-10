@@ -373,7 +373,7 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 | `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema` |
 | `0x02` CENTROIDS | `[lista u16]` | `[escala f32][n × i8]`, rotado |
 | `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1) |
-| `0x04` VECS | `[id u64]` | `[escala f32][n × i8]`, rotado; solo con re-rank |
+| `0x04` VECS | `[id u64]` | `[escala f32][n × i8]`, rotado; solo con re-rank, esquemas 2 y 3 |
 | `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]` |
 | `0x06` SOURCES | `[source u32]` | `[content_hash 32 B][indexed_at u64][uri]` |
 | `0x07` SOURCE_URI | `uri` | `[source u32]` |
@@ -382,6 +382,7 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 | `0x0A` TERMS | término (UTF-8) | `[df u32][último id u64]`; solo con índice léxico (§13) |
 | `0x0B` POSTINGS | `término ++ 0x00 ++ [último id del bloque u64]` | bloque de hasta 128 apariciones, varints (§13) |
 | `0x0C` GRAPH | `[trozo u32]` | 256 KiB del grafo serializado; solo con grafo (§16) |
+| `0x0D` REGION | `[página u32]` | exactamente `region_cap` bytes de la región plana de int8; solo con re-rank, esquema 4 |
 
 Los enteros de las claves van en big-endian para que el orden de bytes sea el
 numérico; los de los valores, en little-endian. LISTS existe porque borrar un vector
@@ -390,11 +391,38 @@ así `train` reescribe CODES y LISTS, ~130 B por vector a D = 768, y no los
 int8, que no cambian. Sus claves son el conjunto de ids vivos, también sin
 re-rank, cuando VECS está vacío.
 
-**Tamaño de página por dimensión.** El motor saca a overflow todo valor de
-más de `page_size / 4`, y un vector int8 en overflow ocupa una página entera
-para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
-`Collection::create` elige la página como la potencia de dos más pequeña
-**≥ 4 KB** con `n + 4 ≤ page_size / 4` (`n` = D rellenada a múltiplo de 64):
+**Región plana (esquema 4).** Desde el esquema 4 los int8 no van en VECS,
+uno por id, sino en un único array de bytes virtual: el del id `i` ocupa
+`[i·len, (i+1)·len)`, con `len = n + 4`. El array se parte en páginas de
+región de `region_cap` bytes (en META), y cada una se guarda en REGION como
+un valor de exactamente ese tamaño. `region_cap` es la capacidad de una
+página de overflow del motor con la página lógica de la base, así que cada
+página de región ocupa justo una página de overflow, sin desperdicio, y
+hereda el CRC, el cifrado y las transacciones. Un int8 puede cruzar el borde
+entre páginas, y por eso la dimensión ya no la limita la página: con el
+esquema 2 el int8 tenía que caber en línea, D ≤ ~8.100.
+
+- **Insertar** reescribe solo la última página a medias, porque los ids
+  crecen y no se reutilizan. Una página nueva se rellena con `0xFF`.
+- **Borrar** pone `0xFF × 4` en la escala (una lápida: `int8::encode` solo
+  acepta vectores finitos y nunca escribe ese NaN) y borra la página que se
+  queda sin vivos. Una página que falta también se lee como «sin vector»: el
+  grafo guarda ids borrados y los salta así. Los huecos de una página con
+  algún vivo no se recuperan.
+- **Re-rank:** si los int8 de la base caben en `RERANK_RAM_MAX` (256 MiB,
+  ajustable con `Collection::set_rerank_ram_max`), se cargan enteros en RAM
+  como antes; si no, cada candidato se lee de la región.
+- Las bases de los esquemas 2 y 3 con re-rank siguen con VECS, y se leen y
+  escriben igual que antes. Una base sin re-rank no tiene int8 y sigue
+  escribiéndose con el esquema 2 o 3.
+
+**Tamaño de página por dimensión.** Antes del esquema 4 era un requisito; ahora
+es una recomendación (`required_page_size`). El motor saca a overflow todo
+valor de más de `page_size / 4`, y en VECS un vector int8 en overflow ocupaba
+una página entera para él solo (4× de desperdicio a D = 1024 con páginas de
+4 KB). Por eso `Collection::create` elige la página como la potencia de dos
+más pequeña **≥ 4 KB** con `n + 4 ≤ page_size / 4` (`n` = D rellenada a
+múltiplo de 64), hasta el máximo del motor:
 
 | D | página |
 |---|---|
@@ -402,7 +430,8 @@ para él solo (4× de desperdicio a D = 1024 con páginas de 4 KB). Por eso
 | 1024, 1536 | 8 KB |
 | 3072 | 16 KB |
 
-El máximo del motor (32 KB) admite D hasta ~8.180. El texto del payload sí
+Con VECS, el máximo del motor (32 KB) admitía D hasta ~8.100. Con la región,
+D llega a `MAX_DIM` (65.536) con páginas de 32 KB. El texto del payload sí
 puede ir a overflow: es una lectura por resultado devuelto, no por candidato.
 
 **Medido por vector, sin texto** (100.000 vectores, tamaño de fichero entre
@@ -447,7 +476,9 @@ páginas.
 
 1. Cada `id` en LISTS tiene exactamente un código en CODES, bajo la lista
    que dice LISTS, exactamente un PAYLOAD y, con re-rank, exactamente un
-   int8 en VECS. Con `rerank: false`, VECS está vacío.
+   int8: en VECS (esquemas 2 y 3) o legible entero y sin lápida en la región
+   (esquema 4). En la región no hay páginas sin ningún vivo, y el espacio del
+   otro formato está vacío. Con `rerank: false`, los dos están vacíos.
 2. `count` en META es igual al número de entradas de LISTS.
 3. `model`, `dim`, `metric`, `rerank` y `seed` no cambian tras la creación.
 4. Cada inserción, borrado, `replace_source` y `train` es **una** transacción.

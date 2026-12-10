@@ -1,5 +1,30 @@
 # Changelog
 
+## Sin publicar (kioku)
+
+### Formato
+
+- Esquema de colección 4: con re-rank, los int8 van en una región plana
+  (espacio `0x0D` REGION) en vez de uno por id en VECS. Cada página de región
+  es un valor de exactamente una página de overflow. La dimensión deja de
+  estar limitada por el tamaño de página: antes, con re-rank, D ≤ ~8.100; ahora
+  llega a `MAX_DIM`. Un binario anterior dice `SchemaTooNew` sobre una base 4.
+  Las bases 2 y 3 se siguen leyendo y escribiendo con VECS. Las bases sin
+  re-rank se siguen creando con el esquema 2 o 3. Ver
+  `docs/diseno-vectorial.md` §9.
+
+### Añadido
+
+- `RERANK_RAM_MAX` y `Collection::set_rerank_ram_max`: por encima de ese
+  tamaño, los int8 no se cargan en RAM y el re-rank lee cada candidato de la
+  región.
+
+### Cambiado
+
+- `Collection::create_with` ya no falla con `PageTooSmall` cuando el int8 no
+  cabe en línea en la página: con la región plana cualquier página sirve.
+  `required_page_size` pasa a ser una recomendación.
+
 ## 0.8.0
 
 > **`ojime` es experimental.** Su API puede cambiar en una versión menor. El

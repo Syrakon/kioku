@@ -15,8 +15,9 @@ impl Collection {
     /// `true` si se cumplen todos los invariantes:
     ///
     /// 1. cada id de LISTS tiene exactamente un código en CODES, bajo la
-    ///    lista que dice LISTS, un PAYLOAD y, con re-rank, un int8 en VECS;
-    ///    y no hay códigos, payloads ni int8 sueltos;
+    ///    lista que dice LISTS, un PAYLOAD y, con re-rank, un int8 (en VECS o
+    ///    en la región plana); y no hay códigos, payloads ni int8 sueltos,
+    ///    ni páginas de región sin ningún vivo;
     /// 2. `count` es el número de entradas de LISTS (y `sources` el de
     ///    SOURCES);
     /// 3. todo código y todo int8 mide lo que pide la dimensión;
@@ -38,7 +39,6 @@ impl Collection {
     pub fn check(&self) -> Result<bool> {
         let r = self.db.begin_read();
         let dim = self.info.dim as usize;
-        let int8_len = self.int8_len();
 
         // LISTS: id -> lista. Sus claves son el conjunto de ids vivos.
         let mut lists: HashMap<u64, u16> = HashMap::new();
@@ -47,19 +47,12 @@ impl Collection {
             lists.insert(parse_id_key(&k, NS_LISTS)?, decode_list(&v)?);
         }
 
-        // 1 y 3: con re-rank, VECS tiene un int8 de la longitud exacta por
-        // cada id de LISTS y ninguno más; sin re-rank, VECS está vacío.
-        let mut vecs = 0usize;
-        let mut cur = r.scan(NS_VECS, &[], &upper(8))?;
-        while let Some((k, v)) = cur.next()? {
-            let id = parse_id_key(&k, NS_VECS)?;
-            decode_vec(&v, int8_len)?;
-            if !self.info.rerank || !lists.contains_key(&id) {
-                return Ok(false);
-            }
-            vecs += 1;
-        }
-        if vecs != if self.info.rerank { lists.len() } else { 0 } {
+        // 1 y 3: con re-rank, un int8 de la longitud exacta por cada id de
+        // LISTS y ninguno más, en VECS o en la región según el esquema (en la
+        // región, además, ninguna página sin vivos); sin re-rank, nada.
+        let mut alive: std::vec::Vec<u64> = lists.keys().copied().collect();
+        alive.sort_unstable();
+        if !self.store.audit(&r, &alive)? {
             return Ok(false);
         }
 

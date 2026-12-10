@@ -253,19 +253,16 @@ pub(crate) fn remove(tx: &mut WriteTxn<'_>) -> Result<()> {
 }
 
 impl Collection {
-    /// Construye el grafo sobre todo VECS y lo escribe en `tx`, en lugar
+    /// Construye el grafo sobre todos los int8 y lo escribe en `tx`, en lugar
     /// del que hubiera. Devuelve los nodos.
     pub(crate) fn build_graph(&self, tx: &mut WriteTxn<'_>, p: &Params) -> Result<u64> {
         let n = self.padded();
-        let int8_len = self.int8_len();
         let (mut ids, mut data) = (Vec::new(), Vec::new());
-        {
-            let mut cur = tx.scan(NS_VECS, &[], &upper(8))?;
-            while let Some((k, v)) = cur.next()? {
-                ids.push(parse_id_key(&k, NS_VECS)?);
-                data.extend_from_slice(decode_vec(&v, int8_len)?);
-            }
-        }
+        self.store.for_each(&*tx, 0, |id, v| {
+            ids.push(id);
+            data.extend_from_slice(v);
+            Ok(())
+        })?;
         let nodes = ids.len() as u64;
         let blob = Graph::build(&data, ids, n, self.info.metric, p)?.to_bytes();
         drop(data);
@@ -296,7 +293,6 @@ impl Collection {
         }
         let dim = self.padded();
         let g = self.hot.graph(m.generation, || load(r, m, dim))?;
-        let int8_len = int8::encoded_len(dim);
         clk.lap(Phase::Cursor);
         let k = opts.k;
         let ef = opts.ef.map_or(DEFAULT_EF as usize, |e| e as usize).max(k);
@@ -309,13 +305,11 @@ impl Collection {
         let mut read = 0u64;
         // Los insertados después del grafo, todos: además dan pronto un
         // `k`-ésimo con el que cortar.
-        let mut cur = r.scan(NS_VECS, &id_key(m.watermark), &upper(8))?;
-        while let Some((key, v)) = cur.next()? {
-            let v = Int8::parse(decode_vec(&v, int8_len)?, dim)?;
-            top.offer(parse_id_key(&key, NS_VECS)?, exact_score(&v, qv, qn, l2));
+        self.store.for_each(r, m.watermark, |id, v| {
+            top.offer(id, exact_score(&Int8::parse(v, dim)?, qv, qn, l2));
             read += 1;
-        }
-        drop(cur);
+            Ok(())
+        })?;
         clk.lap(Phase::RerankRead);
 
         // Estimación con 4 bits y su cota superior.
@@ -337,15 +331,14 @@ impl Collection {
         clk.lap(Phase::Select);
 
         // Se leen del árbol, de mayor a menor cota, mientras puedan entrar.
-        // Un nodo borrado no está en VECS y se salta.
+        // Un nodo borrado no tiene int8 (`Store::get` da `None`) y se salta.
         for &(upper_bound, node) in cands.iter().take(max_rerank.unwrap_or(usize::MAX)) {
             if top.full() && upper_bound < top.worst() {
                 break;
             }
             let id = *g.ids.get(node as usize).ok_or(Error::CorruptRecord { ns: NS_GRAPH })?;
-            if let Some(v) = r.get(NS_VECS, &id_key(id))? {
-                let v = Int8::parse(decode_vec(&v, int8_len)?, dim)?;
-                top.offer(id, exact_score(&v, qv, qn, l2));
+            if let Some(v) = self.store.get(r, id)? {
+                top.offer(id, exact_score(&Int8::parse(&v, dim)?, qv, qn, l2));
                 read += 1;
             }
         }

@@ -182,7 +182,7 @@ pub fn overflow_threshold(page_size: u32) -> usize {
 
 /// Bytes de datos que caben en una página de overflow: la página menos su
 /// cabecera estándar, cuyo campo `extra` encadena con la siguiente.
-fn overflow_capacity(page_size: u32) -> usize {
+pub(crate) fn overflow_capacity(page_size: u32) -> usize {
     page_size as usize - PAGE_HEADER_SIZE
 }
 

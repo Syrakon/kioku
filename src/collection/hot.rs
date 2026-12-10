@@ -21,7 +21,8 @@
 //!
 //! Los vectores int8 del re-rank ([`Vecs`]) se cargan enteros en la primera
 //! búsqueda con re-rank: `dim + 4` bytes por vector (~39 MiB con 100.000 a
-//! D = 384, ~77 MiB a D = 768). El resto es proporcional a lo recorrido:
+//! D = 384, ~77 MiB a D = 768). Si pasan de `RERANK_RAM_MAX` no se cargan, y
+//! el re-rank lee cada candidato de la región. El resto es proporcional a lo recorrido:
 //! como mucho, por vector, los bits del código
 //! (96 B a D = 768, más el relleno del último bloque de 32 de cada lista), su id (8 B) y sus factores (16 B), más los centroides
 //! en f32. Con 100.000 vectores a D = 768, ~12,6 MiB. Se libera al cerrar la base o con
@@ -116,7 +117,9 @@ impl Vecs {
 struct State {
     txn: TxnId,
     centroids: Option<Arc<Centroids>>,
-    vecs: Option<Arc<Vecs>>,
+    /// `Some(None)`: decidido no cargarlos, la base es demasiado grande
+    /// (`RERANK_RAM_MAX`); el re-rank los lee del almacenamiento.
+    vecs: Option<Option<Arc<Vecs>>>,
     /// Por lista IVF, o [`FLAT`].
     lists: HashMap<u32, Arc<List>>,
     /// El grafo, con su generación (`graph.rs`). No pertenece a `txn`:
@@ -170,19 +173,20 @@ impl Hot {
         Ok(c)
     }
 
-    pub(crate) fn vecs(&self, txn: TxnId, load: impl FnOnce() -> crate::Result<Vecs>) -> crate::Result<Arc<Vecs>> {
+    /// Los int8 en RAM, o `None` si `load` decide que no caben.
+    pub(crate) fn vecs(&self, txn: TxnId, load: impl FnOnce() -> crate::Result<Option<Vecs>>) -> crate::Result<Option<Arc<Vecs>>> {
         {
             let st = self.lock();
             if st.txn == txn
                 && let Some(v) = &st.vecs
             {
-                return Ok(Arc::clone(v));
+                return Ok(v.clone());
             }
         }
-        let v = Arc::new(load()?);
+        let v = load()?.map(Arc::new);
         let mut st = self.lock();
         if st.adopt(txn) {
-            st.vecs = Some(Arc::clone(&v));
+            st.vecs = Some(v.clone());
         }
         Ok(v)
     }
@@ -230,7 +234,7 @@ impl Hot {
         let lists: usize = st.lists.values().map(|l| l.blocks.len() + l.ids.len() * 8 + l.slots.len() * 4 + l.factors.len() * core::mem::size_of::<BlockFactors>()).sum();
         lists
             + st.centroids.as_ref().map_or(0, |c| c.bytes())
-            + st.vecs.as_ref().map_or(0, |v| v.bytes())
+            + st.vecs.as_ref().and_then(Option::as_ref).map_or(0, |v| v.bytes())
             + st.graph.as_ref().map_or(0, |(_, g)| g.bytes())
     }
 

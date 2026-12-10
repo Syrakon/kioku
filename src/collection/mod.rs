@@ -19,11 +19,13 @@ mod hybrid;
 pub mod ivf;
 pub mod lexical;
 pub(crate) mod records;
+mod region;
 mod search;
 mod train;
 mod write;
 
 use std::string::String;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::vec::Vec;
 
@@ -39,14 +41,29 @@ pub use search::search;
 pub use train::{IndexKind, TrainOpts, TrainReport};
 
 /// Versión de esquema más nueva que lee y escribe este binario. Va en META,
-/// aparte de la versión de formato del motor. Una colección sin índice
-/// léxico se escribe con el esquema 2, para que la sigan abriendo binarios
-/// anteriores; con índice léxico, con el 3, que esos binarios rechazan en
-/// vez de escribir fragmentos sin indexar su texto.
-pub const SCHEMA: u32 = 3;
+/// aparte de la versión de formato del motor. Una colección con re-rank se
+/// escribe con el esquema 4: sus int8 van en la región plana (`region.rs`),
+/// que los binarios anteriores no saben leer. Sin re-rank no hay int8, y se
+/// sigue escribiendo como antes: el esquema 2 sin índice léxico, para que la
+/// sigan abriendo binarios anteriores, y el 3 con él, que esos binarios
+/// rechazan en vez de escribir fragmentos sin indexar su texto.
+///
+/// Las bases de los esquemas 2 y 3 con re-rank guardan sus int8 en VECS y
+/// se siguen leyendo y escribiendo así.
+pub const SCHEMA: u32 = 4;
 
 /// Esquema más antiguo que se lee: el 2, sin índice léxico.
 pub const MIN_SCHEMA: u32 = 2;
+
+/// Esquema de una colección con índice léxico y sin región plana.
+const LEXICAL_SCHEMA: u32 = 3;
+
+/// Tamaño máximo de los int8 de una base para cargarlos enteros en RAM al
+/// re-rankear (`hot::Vecs`). Por encima, cada candidato se lee de la región
+/// en el almacenamiento: menos RAM y más lento. 256 MiB son 1M de vectores
+/// a D = 256, o 330.000 a D = 768; los 25.000 de D = 32.768 (~820 MB) ya se
+/// leen del disco.
+pub const RERANK_RAM_MAX: u64 = 256 << 20;
 
 /// Semilla de rotación por defecto. Fija a propósito: con la misma semilla
 /// y la misma dimensión, una búsqueda sobre varias bases rota la consulta
@@ -191,8 +208,11 @@ pub struct Stats {
 /// cifra la da con `create_with`/`open_with`.
 pub const DEFAULT_CACHE_PAGES: usize = 1024;
 
-/// Tamaño de página mínimo que guarda en línea el int8 de `dim`: la menor
-/// potencia de dos ≥ 4 KB con `n + 4 ≤ (página − holgura) / 4`.
+/// Tamaño de página recomendado para `dim`: la menor potencia de dos ≥ 4 KB
+/// con `n + 4 ≤ (página − holgura) / 4`, hasta el máximo del motor (32 KB).
+/// Así un int8 cruza el borde de una página de región en como mucho una de
+/// cada cuatro lecturas, y el código RaBitQ cabe en línea hasta D ≈ 65.000.
+/// Desde el esquema 4 no es un requisito: cualquier página sirve.
 pub fn required_page_size(dim: u32) -> u32 {
     let n = quant::padded_dim(dim as usize) as u32;
     let mut p = 4096u32;
@@ -206,6 +226,11 @@ pub struct Collection {
     db: Db,
     info: Info,
     rot: Rotation,
+    /// Dónde están los int8, según el esquema.
+    store: region::Store,
+    /// Hasta cuántos bytes de int8 se cargan en RAM para el re-rank.
+    /// Empieza en [`RERANK_RAM_MAX`]; no se guarda en la base.
+    rerank_ram_max: AtomicU64,
     /// Centroides y códigos ya leídos, por instantánea. Ver `hot.rs`. En
     /// `Arc` para que el presupuesto de RAM lo alcance (`budget.rs`).
     hot: Arc<hot::Hot>,
@@ -230,6 +255,8 @@ pub(crate) const M_N_AT_LAST_TRAIN: &[u8] = b"n_at_last_train";
 const M_MIN_SCORE: &[u8] = b"min_score";
 const M_PROBE: &[u8] = b"probe";
 const M_LEXICAL: &[u8] = b"lexical";
+/// Bytes por página de la región plana (esquema 4 con re-rank).
+const M_REGION_CAP: &[u8] = b"region_cap";
 
 fn metric_byte(m: Metric) -> u8 {
     match m {
@@ -258,28 +285,29 @@ impl Collection {
     }
 
     /// Crea una colección con opciones de motor explícitas (sincronización,
-    /// caché, cifrado). Falla con `PageTooSmall` si la página no guarda en
-    /// línea un vector int8 de esta dimensión.
+    /// caché, cifrado).
     pub fn create_with(storage: Box<dyn Storage>, opts: CollectionOpts, engine: Options) -> Result<Self> {
         quant::check_dim(opts.dim as usize)?;
         let rot = Rotation::new(opts.dim as usize, opts.seed)?;
-        // Comprobación previa, antes de tocar el almacenamiento: con cifrado
-        // se descuenta la holgura del prefijo. La de después, con el tamaño
-        // lógico real, es la que manda; esta solo evita dejar un fichero
-        // creado sin META en el caso evidente.
-        let need = 4 * (vec_value_len(&opts) as u32);
-        let usable = engine.page_size.saturating_sub(if engine.encryption.is_some() { CIPHER_SLACK } else { 0 });
-        if opts.rerank && usable < need {
-            return Err(Error::PageTooSmall { need, have: usable });
-        }
         let db = Db::create(storage, engine)?;
         let mut tx = db.begin_write()?;
-        let have = tx.logical_page_size();
-        if opts.rerank && have < need {
-            return Err(Error::PageTooSmall { need, have });
-        }
-        let schema = if opts.lexical { SCHEMA } else { MIN_SCHEMA };
+        // Una página de región por página de overflow, con el tamaño lógico
+        // real (el cifrado descuenta su prefijo).
+        let cap = crate::tree::overflow_capacity(tx.logical_page_size());
+        let store = if opts.rerank {
+            region::Store::Region(region::Region::new(quant::int8::encoded_len(rot.padded_dim()), cap)?)
+        } else {
+            region::Store::None
+        };
+        let schema = match (opts.rerank, opts.lexical) {
+            (true, _) => SCHEMA,
+            (false, true) => LEXICAL_SCHEMA,
+            (false, false) => MIN_SCHEMA,
+        };
         tx.put(NS_META, M_SCHEMA, &schema.to_le_bytes())?;
+        if opts.rerank {
+            tx.put(NS_META, M_REGION_CAP, &u32::try_from(cap).map_err(|_| Error::Full)?.to_le_bytes())?;
+        }
         tx.put(NS_META, M_MODEL, opts.model.as_bytes())?;
         tx.put(NS_META, M_DIM, &opts.dim.to_le_bytes())?;
         tx.put(NS_META, M_METRIC, &[metric_byte(opts.metric)])?;
@@ -307,7 +335,7 @@ impl Collection {
             seed: opts.seed,
             lexical: opts.lexical,
         };
-        Ok(Self { db, info, rot, hot: Arc::default(), budget: None })
+        Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None })
     }
 
     /// Abre una colección con las opciones de motor por defecto y
@@ -337,16 +365,25 @@ impl Collection {
         };
         let seed = decode_u64(&get(M_SEED)?, NS_META)?;
         let ivf_threshold = decode_u32(&get(M_IVF_THRESHOLD)?, NS_META)?;
-        // El esquema 3 es exactamente «con índice léxico».
+        // El esquema 3 es exactamente «con índice léxico»; el 4 lo dice con
+        // la marca o su ausencia.
         let lexical = match (schema, r.get(NS_META, M_LEXICAL)?.as_deref()) {
-            (2, None) => false,
-            (3, Some([1])) => true,
+            (2 | 4, None) => false,
+            (3 | 4, Some([1])) => true,
             _ => return Err(Error::CorruptRecord { ns: NS_META }),
         };
-        drop(r);
         let rot = Rotation::new(dim as usize, seed)?;
+        let len = quant::int8::encoded_len(rot.padded_dim());
+        // El esquema 4 es exactamente «con re-rank, en la región plana».
+        let store = match (schema, rerank) {
+            (4, true) => region::Store::Region(region::Region::new(len, decode_u32(&get(M_REGION_CAP)?, NS_META)? as usize)?),
+            (4, false) => return Err(Error::CorruptRecord { ns: NS_META }),
+            (_, true) => region::Store::Vecs { len },
+            (_, false) => region::Store::None,
+        };
+        drop(r);
         let info = Info { model, dim, metric, rerank, ivf_threshold, seed, lexical };
-        Ok(Self { db, info, rot, hot: Arc::default(), budget: None })
+        Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None })
     }
 
     /// Une la base a un presupuesto de RAM compartido con otras bases
@@ -399,6 +436,20 @@ impl Collection {
     /// llenar desde el árbol, lista a lista.
     pub fn drop_hot(&self) {
         self.hot.clear();
+    }
+
+    /// Cambia hasta cuántos bytes de int8 se cargan enteros en RAM para el
+    /// re-rank (por defecto [`RERANK_RAM_MAX`]). Por encima, cada candidato
+    /// se lee del almacenamiento. Suelta el índice en memoria, para que la
+    /// siguiente búsqueda decida con el valor nuevo. Solo dura mientras la
+    /// base esté abierta.
+    pub fn set_rerank_ram_max(&self, bytes: u64) {
+        self.rerank_ram_max.store(bytes, Ordering::Relaxed);
+        self.hot.clear();
+    }
+
+    pub(crate) fn rerank_ram_max(&self) -> u64 {
+        self.rerank_ram_max.load(Ordering::Relaxed)
     }
 
     pub fn info(&self) -> &Info {
@@ -531,12 +582,6 @@ impl Collection {
     pub(crate) fn int8_len(&self) -> usize {
         if self.info.rerank { quant::int8::encoded_len(self.padded()) } else { 0 }
     }
-}
-
-/// Longitud del valor de VECS para estas opciones (0 sin re-rank: no hay
-/// VECS).
-fn vec_value_len(opts: &CollectionOpts) -> usize {
-    if opts.rerank { quant::int8::encoded_len(quant::padded_dim(opts.dim as usize)) } else { 0 }
 }
 
 pub(crate) fn meta_u64(v: Option<Vec<u8>>) -> Result<u64> {

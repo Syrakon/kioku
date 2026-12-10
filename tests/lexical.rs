@@ -145,12 +145,16 @@ fn survives_reopen_and_needs_the_option() {
     assert!(c.info().lexical);
     assert_eq!(uris(&c, "lexical", 10), ["a#0"]);
 
-    // Sin la opción no hay índice: error, no un vacío engañoso. Y la base
-    // sigue en el esquema 2, que leen binarios anteriores.
+    // Sin la opción no hay índice: error, no un vacío engañoso. Con re-rank
+    // la base va al esquema 4 por la región plana; sin re-rank, sigue en el
+    // 2, que leen binarios anteriores.
     let plain = Collection::create(Box::new(MemStorage::new()), opts(false)).unwrap();
     put(&plain, "a", &["persistent lexical index"]);
     assert_eq!(plain.search_text("lexical", 10).err(), Some(Error::LexicalDisabled { base: 0 }));
     assert_eq!(search_text(&[&c, &plain], "lexical", 10).err(), Some(Error::LexicalDisabled { base: 1 }));
     let schema = plain.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
+    assert_eq!(schema, 4u32.to_le_bytes());
+    let bare = Collection::create(Box::new(MemStorage::new()), CollectionOpts { rerank: false, ..opts(false) }).unwrap();
+    let schema = bare.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
     assert_eq!(schema, 2u32.to_le_bytes());
 }

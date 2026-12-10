@@ -91,13 +91,25 @@ fn page_size_follows_the_dimension() {
     assert_eq!(required_page_size(1536), 8192);
     assert_eq!(required_page_size(3072), 16384);
 
+    // Por encima del máximo del motor ya no crece: la región plana no pide
+    // que el int8 quepa en línea.
+    assert_eq!(required_page_size(9000), 32768);
+    assert_eq!(required_page_size(32768), 32768);
+
+    // Es una recomendación, no un requisito (esquema 4): con páginas de
+    // 4 KB el int8 de D = 1024 (1.028 B) no cabe en línea y la base
+    // funciona igual, con cada int8 repartido por la región.
     let opts = CollectionOpts::new("m", 1024, Metric::Dot);
     let small = Options { page_size: 4096, ..Options::default() };
-    assert_eq!(
-        Collection::create_with(mem(), opts.clone(), small).err(),
-        Some(Error::PageTooSmall { need: 4 * (4 + 1024), have: 4096 })
-    );
-    // Sin re-rank no hay int8 que guardar en línea.
+    let c = Collection::create_with(mem(), opts.clone(), small).unwrap();
+    let rows: Vec<Vec<f32>> = (0..40).map(|i| (0..1024).map(|j| ((i * 7 + j * 3) % 11) as f32 - 5.0).collect()).collect();
+    let chunks: Vec<Chunk<'_>> = rows.iter().map(|v| Chunk { embedding: v, text: "t", span: (0, 1) }).collect();
+    let ids = c.insert(&src("a"), &chunks).unwrap();
+    assert!(c.check().unwrap());
+    let opts1 = SearchOpts { k: 1, min_score: Some(f32::NEG_INFINITY), ..SearchOpts::default() };
+    for (v, id) in rows.iter().zip(&ids).take(5) {
+        assert_eq!(c.search(v, &opts1).unwrap()[0].id, *id);
+    }
     let no_rerank = CollectionOpts { rerank: false, ..opts };
     assert!(Collection::create_with(mem(), no_rerank, small).is_ok());
 }
@@ -108,12 +120,12 @@ fn a_bare_database_or_another_schema_is_refused() {
     drop(kioku::Db::create(Box::new(s.clone()), Options::default()).unwrap());
     assert_eq!(Collection::open(Box::new(s.clone())).err(), Some(Error::NotACollection));
 
-    // Esquema 4 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
+    // Esquema 5 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
     // migración): los dos se rechazan sin leer nada más. Un 3 sin la marca
     // del índice léxico es corrupción: el 3 es exactamente «con índice
     // léxico».
     for (schema, want) in [
-        (4u32, Error::SchemaTooNew { found: 4, supported: 3 }),
+        (5u32, Error::SchemaTooNew { found: 5, supported: 4 }),
         (1u32, Error::SchemaTooOld { found: 1, supported: 2 }),
         (3u32, Error::CorruptRecord { ns: 0x01 }),
     ] {

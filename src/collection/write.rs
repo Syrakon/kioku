@@ -75,6 +75,7 @@ impl Collection {
         let found = self.delete_id_in(&mut tx, id, true, &mut lex)?;
         if found {
             lex.apply(&mut tx)?;
+            self.store.kill(&mut tx, &[id])?;
             tx.commit()?;
         }
         Ok(found)
@@ -110,6 +111,7 @@ impl Collection {
 
         let mut ids = Vec::with_capacity(chunks.len());
         let mut lex = Delta::default();
+        let first_id = next_id;
         for (i, c) in chunks.iter().enumerate() {
             let chunk = u32::try_from(i).map_err(|_| Error::Full)?;
             let id = next_id;
@@ -129,9 +131,6 @@ impl Collection {
             let next_list = (u32::from(list) + 1).to_be_bytes();
             tx.put_within(NS_CODES, &code_key(list, id), &code, &next_list[2..])?;
             tx.put(NS_LISTS, &id_key(id), &encode_list(list))?;
-            if let Some(b) = &c.int8 {
-                tx.put(NS_VECS, &id_key(id), b)?;
-            }
             tx.put(NS_PAYLOAD, &id_key(id), &encode_payload(sid, chunk, c.span, c.text))?;
             tx.put(NS_SOURCE_IDS, &source_chunk_key(sid, chunk), &id.to_le_bytes())?;
             if let Some(a) = &c.terms {
@@ -140,6 +139,10 @@ impl Collection {
             ids.push(id);
         }
         lex.apply(tx)?;
+        // Los int8 de los ids nuevos, seguidos: en la región, cada página se
+        // escribe una vez.
+        let int8: Vec<&[u8]> = chunks.iter().filter_map(|c| c.int8.as_deref()).collect();
+        self.store.append(tx, first_id, &int8)?;
 
         let next_sid = sid.checked_add(1).ok_or(Error::Full)?;
         tx.put(NS_META, M_NEXT_SOURCE, &next_sid.to_le_bytes())?;
@@ -169,6 +172,8 @@ impl Collection {
             self.delete_id_in(tx, id, false, &mut lex)?;
         }
         lex.apply(tx)?;
+        ids.sort_unstable();
+        self.store.kill(tx, &ids)?;
         tx.delete_range(NS_SOURCE_IDS, &from, &upper_of(&to))?;
         tx.delete(NS_SOURCES, &source_key(sid))?;
         tx.delete(NS_SOURCE_URI, uri.as_bytes())?;
@@ -177,9 +182,11 @@ impl Collection {
         Ok(true)
     }
 
-    /// Borra LISTS, CODES, VECS y PAYLOAD de `id` y descuenta `count`. Con
+    /// Borra LISTS, CODES y PAYLOAD de `id` y descuenta `count`. Con
     /// `unlink`, también su entrada de SOURCE_IDS. Con índice léxico, anota
-    /// en `lex` sus términos, que quien llama aplica.
+    /// en `lex` sus términos, que quien llama aplica. El int8 lo borra quien
+    /// llama, después y de una vez para todos los ids (`Store::kill`): en la
+    /// región, saber si una página se queda sin vivos pide LISTS ya al día.
     fn delete_id_in(&self, tx: &mut WriteTxn<'_>, id: u64, unlink: bool, lex: &mut Delta) -> Result<bool> {
         let Some(list) = tx.get(NS_LISTS, &id_key(id))? else {
             return Ok(false);
@@ -189,9 +196,6 @@ impl Collection {
         let p = decode_payload(&payload)?;
         tx.delete(NS_LISTS, &id_key(id))?;
         tx.delete(NS_CODES, &code_key(list, id))?;
-        if self.info.rerank {
-            tx.delete(NS_VECS, &id_key(id))?;
-        }
         tx.delete(NS_PAYLOAD, &id_key(id))?;
         if unlink {
             tx.delete(NS_SOURCE_IDS, &source_chunk_key(p.source, p.chunk))?;

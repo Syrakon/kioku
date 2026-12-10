@@ -119,9 +119,11 @@ fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize, vecs: Option<&Vecs>) ->
         let (_, id) = parse_code_key(key)?;
         let code = Code::parse(val, dim)?;
         list.ids.push(id);
-        if let Some(v) = vecs {
-            list.slots.push(v.slot(id).ok_or(Error::CorruptRecord { ns: NS_VECS })?);
-        }
+        // Sin los int8 en RAM, el re-rank lee por id y la posición no se usa.
+        list.slots.push(match vecs {
+            Some(v) => v.slot(id).ok_or(Error::CorruptRecord { ns: NS_VECS })?,
+            None => 0,
+        });
         bits.extend_from_slice(code.bit_bytes());
         factors.push(code.factors());
         Ok(())
@@ -135,16 +137,24 @@ fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize, vecs: Option<&Vecs>) ->
     Ok(list)
 }
 
-/// Lee VECS entero, en orden de id, para el re-rank en RAM. Valida la
-/// clave y la longitud de cada vector aquí, una vez.
-pub(super) fn load_vecs(r: &ReadTxn<'_>, len: usize) -> Result<Vecs> {
-    let (mut ids, mut data) = (Vec::new(), Vec::new());
-    r.scan(NS_VECS, &[], &upper(8))?.for_each(|key, val| {
-        ids.push(parse_id_key(key, NS_VECS)?);
-        data.extend_from_slice(decode_vec(val, len)?);
-        Ok(())
-    })?;
-    Ok(Vecs::new(ids, data, len))
+impl Collection {
+    /// Todos los int8, en orden de id, para el re-rank en RAM; `None` si
+    /// pasan del límite de la base (`set_rerank_ram_max`). Valida la
+    /// longitud de cada vector aquí, una vez.
+    fn load_vecs(&self, r: &ReadTxn<'_>) -> Result<Option<Vecs>> {
+        let len = self.int8_len();
+        let count = super::meta_u64(r.get(NS_META, super::M_COUNT)?)?;
+        if count.saturating_mul(len as u64) > self.rerank_ram_max() {
+            return Ok(None);
+        }
+        let (mut ids, mut data) = (Vec::new(), Vec::new());
+        self.store.for_each(r, 0, |id, v| {
+            ids.push(id);
+            data.extend_from_slice(v);
+            Ok(())
+        })?;
+        Ok(Some(Vecs::new(ids, data, len)))
+    }
 }
 
 /// Puntuación exacta del int8 `v` frente a la consulta `qv` (`qn = ‖qv‖²`):
@@ -213,8 +223,7 @@ impl Collection {
 
         clk.lap(Phase::Probe);
 
-        let int8_len = self.int8_len();
-        let vecs = if self.info.rerank { Some(self.hot.vecs(r.txn_id(), || load_vecs(r, int8_len))?) } else { None };
+        let vecs = if self.info.rerank { self.hot.vecs(r.txn_id(), || self.load_vecs(r))? } else { None };
         let mut lower = TopK::new(k);
         let mut cands: Vec<Candidate> = Vec::with_capacity(1024);
         let mut codes = 0u64;
@@ -316,9 +325,6 @@ impl Collection {
         let q_norm_sq = crate::quant::dot(qv, qv);
         let mut exact = TopK::new(k);
         let mut scored: Vec<(u64, f32)> = Vec::new();
-        let Some(vecs) = vecs else {
-            return Err(Error::CorruptRecord { ns: NS_VECS });
-        };
         // El vector de cada candidato es un fallo de caché casi seguro (están
         // repartidos por todo `Vecs`, ~80 ns cada uno). Se sacan del
         // montículo con `AHEAD` de adelanto y, al sacar cada uno, se pide
@@ -330,7 +336,7 @@ impl Collection {
         let mut pull = |ahead: &mut std::collections::VecDeque<usize>| {
             if let Some(key) = heap.pop() {
                 let i = (u32::MAX - key as u32) as usize;
-                if let Some(v) = cands.get(i).and_then(|c| vecs.at(c.slot)) {
+                if let Some(v) = cands.get(i).and_then(|c| vecs.as_ref()?.at(c.slot)) {
                     prefetch(v);
                 }
                 ahead.push_back(i);
@@ -345,7 +351,16 @@ impl Collection {
                 break;
             }
             pull(&mut ahead);
-            let bytes = vecs.at(c.slot).ok_or(Error::CorruptRecord { ns: NS_VECS })?;
+            // En RAM, por posición; si no, de la región (un vivo siempre
+            // tiene su int8).
+            let read;
+            let bytes = match &vecs {
+                Some(v) => v.at(c.slot).ok_or(Error::CorruptRecord { ns: NS_VECS })?,
+                None => {
+                    read = self.store.get(r, c.id)?.ok_or(Error::CorruptRecord { ns: NS_REGION })?;
+                    read.as_slice()
+                }
+            };
             let v = Int8::parse(bytes, qv.len())?;
             clk.lap(Phase::RerankRead);
             let s = exact_score(&v, qv, q_norm_sq, l2);

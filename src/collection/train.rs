@@ -1,16 +1,16 @@
 //! `Collection::train` (`diseno-vectorial.md` §5.4): explícito, nunca
 //! automático, y en una sola transacción.
 //!
-//! 1. Muestra reservoir de VECS (`sample_per_list × nlist` vectores int8).
+//! 1. Muestra reservoir de los int8 (VECS o la región, `region.rs`) (`sample_per_list × nlist` vectores int8).
 //! 2. k-means sobre la muestra.
 //! 3. Centroides a int8, y se trabaja con los **decuantizados** desde aquí.
 //! 4. Cada vector se reasigna a su centroide más cercano y su código se
 //!    recalcula sobre el residuo. Los códigos se reescriben ordenados por
 //!    `[lista][id]`, así que el árbol los recibe como anexados. La lista de
-//!    cada id va en LISTS (esquema 2), así que VECS no se reescribe.
+//!    cada id va en LISTS (esquema 2), así que los int8 no se reescriben.
 //!
 //! Con [`IndexKind::Graph`] no se toca el IVF: se construye el grafo HNSW
-//! sobre VECS (`graph.rs`). Entrenar IVF borra el grafo que hubiera.
+//! sobre los int8 (`graph.rs`). Entrenar IVF borra el grafo que hubiera.
 //!
 //! El residuo sale del int8 guardado, no del `f32` original, que ya no
 //! existe: el código entrenado codifica la aproximación int8 del vector. El
@@ -87,7 +87,6 @@ impl Collection {
             return Err(Error::TrainNeedsVectors);
         }
         let n = self.padded();
-        let int8_len = self.int8_len();
         let mut tx = self.db.begin_write()?;
         let count = meta_u64(tx.get(NS_META, M_COUNT)?)?;
         if count == 0 {
@@ -112,21 +111,18 @@ impl Collection {
         let mut rng = SplitMix64::new(opts.seed);
         let mut sample: Vec<Vec<u8>> = Vec::with_capacity(want);
         let mut seen = 0u64;
-        {
-            let mut cur = tx.scan(NS_VECS, &[], &upper(8))?;
-            while let Some((_, v)) = cur.next()? {
-                let bytes = decode_vec(&v, int8_len)?;
-                seen += 1;
-                if sample.len() < want {
-                    sample.push(bytes.to_vec());
-                } else {
-                    let j = rng.next_u64() % seen;
-                    if (j as usize) < want {
-                        sample[j as usize] = bytes.to_vec();
-                    }
+        self.store.for_each(&tx, 0, |_, bytes| {
+            seen += 1;
+            if sample.len() < want {
+                sample.push(bytes.to_vec());
+            } else {
+                let j = rng.next_u64() % seen;
+                if (j as usize) < want {
+                    sample[j as usize] = bytes.to_vec();
                 }
             }
-        }
+            Ok(())
+        })?;
 
         // 2 y 3. k-means y centroides decuantizados.
         let raw = kmeans(&sample, n, nlist as usize, opts.iterations, opts.seed)?;
@@ -150,10 +146,7 @@ impl Collection {
         {
             let mut buf = vec![0.0f32; n];
             let mut residual = vec![0.0f32; n];
-            let mut cur = tx.scan(NS_VECS, &[], &upper(8))?;
-            while let Some((k, v)) = cur.next()? {
-                let id = parse_id_key(&k, NS_VECS)?;
-                let bytes = decode_vec(&v, int8_len)?;
+            self.store.for_each(&tx, 0, |id, bytes| {
                 int8::Int8::parse(bytes, n)?.decode(&mut buf)?;
                 let list = centroids.nearest(&buf);
                 for ((r, x), c) in residual.iter_mut().zip(&buf).zip(centroids.get(usize::from(list))) {
@@ -162,7 +155,8 @@ impl Collection {
                 let rnorm = quant::fmath::sqrt_f64(quant::norm_sq_f64(&residual));
                 codes.push((list, id, rabitq::encode_rotated(&residual, rnorm)));
                 assign.push((id, list));
-            }
+                Ok(())
+            })?;
         }
         codes.sort_unstable_by_key(|(l, id, _)| (*l, *id));
 
