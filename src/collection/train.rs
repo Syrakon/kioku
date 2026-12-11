@@ -25,7 +25,7 @@ use super::graph::GRAPH_THRESHOLD;
 use super::hnsw::Params;
 use super::{meta_u32, meta_u64, Collection, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN};
 use crate::quant::rng::SplitMix64;
-use crate::quant::{self, int8, rabitq};
+use crate::quant::{self, exrabitq, int8};
 use crate::{Error, Result};
 
 /// Qué índice construye [`Collection::train`].
@@ -153,7 +153,7 @@ impl Collection {
                     *r = x - c;
                 }
                 let rnorm = quant::fmath::sqrt_f64(quant::norm_sq_f64(&residual));
-                codes.push((list, id, rabitq::encode_rotated(&residual, rnorm)));
+                codes.push((list, id, exrabitq::encode_rotated(&residual, rnorm, self.info.code_bits)));
                 assign.push((id, list));
                 Ok(())
             })?;

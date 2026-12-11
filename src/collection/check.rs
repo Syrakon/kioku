@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::records::*;
 use super::ivf::Centroids;
 use super::{meta_u32, meta_u64, Collection, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_NLIST, M_SOURCES};
-use crate::quant::rabitq;
-use crate::Result;
+use crate::quant::{exrabitq, rabitq};
+use crate::{Error, Result};
 
 impl Collection {
     /// `true` si se cumplen todos los invariantes:
@@ -80,7 +80,11 @@ impl Collection {
         let mut cur = r.scan(NS_CODES, &[], &upper(10))?;
         while let Some((k, v)) = cur.next()? {
             let (list, id) = parse_code_key(&k)?;
-            rabitq::Code::parse(&v, dim)?;
+            let expected = exrabitq::code_len(dim, self.info.code_bits);
+            if v.len() != expected {
+                return Err(Error::CodeLength { expected: expected as u32, found: v.len() as u32 });
+            }
+            rabitq::Code::parse(&v[..rabitq::code_len(dim)], dim)?;
             if lists.get(&id) != Some(&list) {
                 return Ok(false);
             }

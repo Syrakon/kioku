@@ -50,7 +50,14 @@ pub use train::{IndexKind, TrainOpts, TrainReport};
 ///
 /// Las bases de los esquemas 2 y 3 con re-rank guardan sus int8 en VECS y
 /// se siguen leyendo y escribiendo así.
-pub const SCHEMA: u32 = 4;
+///
+/// El esquema 5 es el 4 con códigos RaBitQ de más de 1 bit por coordenada
+/// (`quant::exrabitq`), con los bits en META. Solo se escribe con
+/// `code_bits > 1`; con 1 bit, la base sigue siendo 2, 3 o 4.
+pub const SCHEMA: u32 = 5;
+
+/// Esquema de una colección con re-rank en la región plana y códigos de 1 bit.
+const REGION_SCHEMA: u32 = 4;
 
 /// Esquema más antiguo que se lee: el 2, sin índice léxico.
 pub const MIN_SCHEMA: u32 = 2;
@@ -95,6 +102,13 @@ pub struct CollectionOpts {
     /// ([`search_text`]). Se fija al crear. Cuesta disco (unos 4 bytes por
     /// término distinto de cada fragmento) y tiempo al escribir.
     pub lexical: bool,
+    /// Bits por coordenada del código RaBitQ, de 1 a
+    /// [`MAX_BITS`](quant::exrabitq::MAX_BITS). Con más de 1, el escaneo
+    /// sigue usando el bit alto y los demás afinan la estimación de los
+    /// candidatos antes del re-rank (`diseno-vectorial.md` §4.4). Por
+    /// defecto, [`default_bits`](quant::exrabitq::default_bits): 3 a
+    /// D = 128, 2 a 192 y 256, 1 desde 384.
+    pub code_bits: u8,
 }
 
 impl CollectionOpts {
@@ -107,6 +121,7 @@ impl CollectionOpts {
             ivf_threshold: DEFAULT_IVF_THRESHOLD,
             seed: DEFAULT_SEED,
             lexical: false,
+            code_bits: quant::exrabitq::default_bits(dim as usize),
         }
     }
 }
@@ -121,6 +136,7 @@ pub struct Info {
     pub ivf_threshold: u32,
     pub seed: u64,
     pub lexical: bool,
+    pub code_bits: u8,
 }
 
 /// Fuente de la que salen los fragmentos de una inserción.
@@ -257,6 +273,8 @@ const M_PROBE: &[u8] = b"probe";
 const M_LEXICAL: &[u8] = b"lexical";
 /// Bytes por página de la región plana (esquema 4 con re-rank).
 const M_REGION_CAP: &[u8] = b"region_cap";
+/// Bits por coordenada del código RaBitQ (esquema 5): un byte, 2 a 4.
+const M_CODE_BITS: &[u8] = b"code_bits";
 
 fn metric_byte(m: Metric) -> u8 {
     match m {
@@ -288,6 +306,7 @@ impl Collection {
     /// caché, cifrado).
     pub fn create_with(storage: Box<dyn Storage>, opts: CollectionOpts, engine: Options) -> Result<Self> {
         quant::check_dim(opts.dim as usize)?;
+        quant::exrabitq::check_bits(opts.code_bits)?;
         let rot = Rotation::new(opts.dim as usize, opts.seed)?;
         let db = Db::create(storage, engine)?;
         let mut tx = db.begin_write()?;
@@ -299,12 +318,16 @@ impl Collection {
         } else {
             region::Store::None
         };
-        let schema = match (opts.rerank, opts.lexical) {
-            (true, _) => SCHEMA,
-            (false, true) => LEXICAL_SCHEMA,
-            (false, false) => MIN_SCHEMA,
+        let schema = match (opts.code_bits > 1, opts.rerank, opts.lexical) {
+            (true, _, _) => SCHEMA,
+            (false, true, _) => REGION_SCHEMA,
+            (false, false, true) => LEXICAL_SCHEMA,
+            (false, false, false) => MIN_SCHEMA,
         };
         tx.put(NS_META, M_SCHEMA, &schema.to_le_bytes())?;
+        if opts.code_bits > 1 {
+            tx.put(NS_META, M_CODE_BITS, &[opts.code_bits])?;
+        }
         if opts.rerank {
             tx.put(NS_META, M_REGION_CAP, &u32::try_from(cap).map_err(|_| Error::Full)?.to_le_bytes())?;
         }
@@ -334,6 +357,7 @@ impl Collection {
             ivf_threshold: opts.ivf_threshold,
             seed: opts.seed,
             lexical: opts.lexical,
+            code_bits: opts.code_bits,
         };
         Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None })
     }
@@ -365,24 +389,33 @@ impl Collection {
         };
         let seed = decode_u64(&get(M_SEED)?, NS_META)?;
         let ivf_threshold = decode_u32(&get(M_IVF_THRESHOLD)?, NS_META)?;
-        // El esquema 3 es exactamente «con índice léxico»; el 4 lo dice con
-        // la marca o su ausencia.
+        // El esquema 3 es exactamente «con índice léxico»; el 4 y el 5 lo
+        // dicen con la marca o su ausencia.
         let lexical = match (schema, r.get(NS_META, M_LEXICAL)?.as_deref()) {
-            (2 | 4, None) => false,
-            (3 | 4, Some([1])) => true,
+            (2 | 4 | 5, None) => false,
+            (3..=5, Some([1])) => true,
+            _ => return Err(Error::CorruptRecord { ns: NS_META }),
+        };
+        // El esquema 5 es exactamente «con más de 1 bit»; los anteriores no
+        // tienen la marca.
+        let code_bits = match (schema, r.get(NS_META, M_CODE_BITS)?.as_deref()) {
+            (5, Some(&[b])) if b > 1 && quant::exrabitq::check_bits(b).is_ok() => b,
+            (2..=4, None) => 1,
             _ => return Err(Error::CorruptRecord { ns: NS_META }),
         };
         let rot = Rotation::new(dim as usize, seed)?;
         let len = quant::int8::encoded_len(rot.padded_dim());
-        // El esquema 4 es exactamente «con re-rank, en la región plana».
+        // El esquema 4 es exactamente «con re-rank, en la región plana»; el
+        // 5 la usa si tiene re-rank.
         let store = match (schema, rerank) {
-            (4, true) => region::Store::Region(region::Region::new(len, decode_u32(&get(M_REGION_CAP)?, NS_META)? as usize)?),
+            (4 | 5, true) => region::Store::Region(region::Region::new(len, decode_u32(&get(M_REGION_CAP)?, NS_META)? as usize)?),
             (4, false) => return Err(Error::CorruptRecord { ns: NS_META }),
+            (5, false) => region::Store::None,
             (_, true) => region::Store::Vecs { len },
             (_, false) => region::Store::None,
         };
         drop(r);
-        let info = Info { model, dim, metric, rerank, ivf_threshold, seed, lexical };
+        let info = Info { model, dim, metric, rerank, ivf_threshold, seed, lexical, code_bits };
         Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None })
     }
 

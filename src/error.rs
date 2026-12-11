@@ -226,6 +226,9 @@ pub enum Error {
     /// Un código guardado no mide lo que su dimensión exige. Es corrupción o
     /// un código de otra colección, nunca algo que se pueda leer a medias.
     CodeLength { expected: u32, found: u32 },
+    /// Bits por coordenada del código RaBitQ fuera de `1..=max`
+    /// (`quant::exrabitq::MAX_BITS`).
+    InvalidCodeBits { bits: u8, max: u8 },
     /// Vector nulo con métrica coseno: su dirección no está definida.
     ZeroVector,
     /// La base es un fichero kioku válido pero no tiene la META de una

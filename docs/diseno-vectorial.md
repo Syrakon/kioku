@@ -189,13 +189,76 @@ Con `rerank: false` en la creación no se guarda el int8:
 La opción queda para bases muy grandes o dispositivos con poco disco, no como
 valor por defecto.
 
-### 4.4 Lo que se descarta y por qué
+### 4.4 RaBitQ extendido: más bits a D baja
+
+El error del código de 1 bit crece como 1/√D. A D = 128 la cota con ε₀ = 3
+es tan ancha que casi no poda: con 100.000 vectores reales, IVF y el
+`nprobe` por defecto, de ~16.800 códigos recorridos quedan ~3.700
+candidatos y se re-rankean ~720 por consulta (a D = 384, ~170). Lo que
+falta son bytes por vector, no otro cuantizador: medido con
+`examples/pq.rs`, con los mismos bytes RaBitQ empata o gana a PQ, y con
+unos 48 B por vector cualquiera de los dos llega al techo de recall con
+20–40 re-ranks.
+
+**Código** (`src/quant/exrabitq.rs`, Gao et al., 2025). Con `b` bits por
+coordenada, cada coordenada del residuo rotado se guarda como
+`u_i ∈ [0, 2^b)`, con `y_i = u_i − (2^b − 1)/2`. Los `u_i` salen de
+redondear el residuo escalado, con la escala (entre 64) que maximiza el
+coseno entre `y` y el residuo. El bit alto de `u_i` es el signo, así que el
+código de 1 bit de §4.1 va entero delante y se escanea igual. Detrás van
+los `b − 1` planos de bits bajos y `cos f32`:
+`code_len = ceil(D/64)·8·b + 12`. A D = 128 con 3 bits, 60 B.
+
+**Estimación y cota.** `⟨r, q⟩ ≈ ‖r‖ · ⟨y, q'⟩ / ⟨y, o⟩`, con la misma forma
+de cota que la de 1 bit, cambiando `ipo` por `cos`. `Σ u_i q'_i` se calcula
+con la consulta cuantizada a 8 bits y popcount: `b · 8` por palabra de 64
+coordenadas. Medido (`the_bound_covers_like_one_bit`): con ε₀ = 3 la
+cobertura sigue por encima del 99,5 % con 2, 3 y 4 bits, y el error medio
+cae al menos un 25 % por cada bit más.
+
+**Dónde se usa.** No en el escaneo: FastScan sigue sobre el bit alto, con
+su cota. Los candidatos se afinan bajo demanda, con dos montículos por
+cota superior: la de 1 bit sin afinar y la afinada. Se toma siempre el de
+cota más alta: del primero se afina y pasa al segundo; del segundo se
+re-rankea en int8. Se para en cuanto los dos quedan por debajo de la
+k-ésima puntuación exacta. Sin re-rank, se afinan todos los candidatos que
+deja la poda de 1 bit y la puntuación es la estimación afinada. En RAM,
+cada código guarda sus `b` planos y 16 B de factores en un registro
+(64 B a D = 128 con 3 bits: una línea de caché), y se pide a la caché con
+ocho de adelanto.
+
+**Por defecto**, `code_bits = ⌈384 / padded_dim(D)⌉` entre 1 y 4: 3 a
+D = 128, 2 a 192 y 256, 1 desde 384. Con 1 bit nada cambia, ni el formato
+ni la búsqueda. Con más, la base es del esquema 5 (§9).
+
+Medido con 100.000 vectores reales a D = 128 (IVF, nlist 316, `nprobe`
+53, un hilo fijo, recall@10 0,9696 en todos los casos):
+
+| | 1 bit | 3 bits |
+|---|---|---|
+| re-ranks por consulta | 719 | 31 |
+| int8 en RAM | ~5.250 consultas/s | ~5.350 |
+| int8 leído del almacenamiento | ~810 | ~3.900 |
+| disco | 26,3 MB | 33,6 MB |
+
+Con el int8 en RAM apenas se gana: afinar un candidato cuesta casi lo mismo
+que re-rankearlo cuando el int8 mide 132 B, y siguen siendo ~720 los que
+hay que tocar. Afinar en el propio escaneo los códigos que entran en el
+top-k de cotas inferiores, para que `τ` suba antes, bajaba los candidatos
+de 3.700 a 2.400 pero encarecía el escaneo más de lo que ahorraba, y se
+descartó. Donde el código extendido rinde es cuando cada re-rank es una
+lectura del árbol (bases cuyos int8 no caben en `RERANK_RAM_MAX`) y sin
+re-rank: en `tests/code_bits.rs`, el recall sin re-rank pasa de ~0,26 con
+1 bit a ~0,70 con 3. A D = 384 con 1 bit no hay regresión medible: ~7.260
+frente a ~7.290 consultas/s, en medianas de seis ejecuciones alternas.
+
+### 4.5 Lo que se descarta y por qué
 
 | Alternativa | Motivo |
 |---|---|
 | f32 sin comprimir | 3.072 B por vector a D = 768: 4× el int8 y sin ganancia de recall que lo justifique |
-| PQ | Necesita entrenar codebooks antes del primer vector, y a esta escala RaBitQ + int8 da igual o mejor recall sin entrenamiento |
-| RaBitQ extendido (4–8 bits, sin re-rank) | Candidato serio para una v2: D/2 bytes y recall alto sin la segunda lectura. Se mide en la fase 5 contra 1 bit + int8 |
+| PQ | Necesita entrenar codebooks antes del primer vector. Medido en `examples/pq.rs` (IVF-ADC como el de arkeion): con los mismos bytes, RaBitQ empata o gana a PQ en recall frente a re-ranks, a D = 128 y 384, sin entrenamiento |
+| RaBitQ extendido sin re-rank como modo por defecto | D/2 bytes a 4 bits y recall alto sin segunda lectura, pero con el int8 en RAM el re-rank es barato. Se usa como filtro fino entre el escaneo y el re-rank (§4.4) |
 
 ## 5. Índice
 
@@ -370,9 +433,9 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 
 | ns | Clave | Valor |
 |---|---|---|
-| `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema` |
+| `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema`; `code_bits` (un byte, 2 a 4) solo en el esquema 5 |
 | `0x02` CENTROIDS | `[lista u16]` | `[escala f32][n × i8]`, rotado |
-| `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1) |
+| `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1); con `code_bits = b > 1`, además `[b − 1 planos][cos f32]` (§4.4, esquema 5) |
 | `0x04` VECS | `[id u64]` | `[escala f32][n × i8]`, rotado; solo con re-rank, esquemas 2 y 3 |
 | `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]` |
 | `0x06` SOURCES | `[source u32]` | `[content_hash 32 B][indexed_at u64][uri]` |
@@ -415,6 +478,13 @@ esquema 2 el int8 tenía que caber en línea, D ≤ ~8.100.
 - Las bases de los esquemas 2 y 3 con re-rank siguen con VECS, y se leen y
   escriben igual que antes. Una base sin re-rank no tiene int8 y sigue
   escribiéndose con el esquema 2 o 3.
+
+**Códigos de más de 1 bit (esquema 5).** Una base con `code_bits > 1`
+(§4.4) se escribe con el esquema 5: el 4, con o sin re-rank, más
+`code_bits` en META, y cada código de CODES alargado con los planos bajos y
+`cos`. Un binario anterior dice `SchemaTooNew`. Con 1 bit la base sigue
+siendo del 2, 3 o 4, y la marca `code_bits` en cualquiera de ellos es
+corrupción, como su ausencia en el 5.
 
 **Tamaño de página por dimensión.** Antes del esquema 4 era un requisito; ahora
 es una recomendación (`required_page_size`). El motor saca a overflow todo

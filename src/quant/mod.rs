@@ -10,6 +10,8 @@
 //! - [`rabitq`]: código de 1 bit por coordenada más dos `f32`. Es la
 //!   representación que se escanea; el producto escalar se estima con popcount
 //!   y con cota de error conocida.
+//! - [`exrabitq`]: RaBitQ extendido, 2 a 4 bits por coordenada sobre el
+//!   código de 1 bit. Afina la estimación de los candidatos del escaneo.
 //! - [`int8`]: cuantización escalar simétrica por vector. Es la que se lee
 //!   para re-rankear los candidatos.
 //!
@@ -17,6 +19,7 @@
 //! `sqrt` viene de `std` (ver `fmath`), para que el mismo vector dé los mismos
 //! bytes en un binario `no_std` que en uno con `std`.
 
+pub mod exrabitq;
 pub(crate) mod fmath;
 pub mod int4;
 pub mod int8;

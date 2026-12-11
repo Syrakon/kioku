@@ -11,7 +11,7 @@ use super::records::*;
 use super::ivf::Centroids;
 use super::lexical::{self, Analyzed, Delta};
 use super::{meta_u32, meta_u64, Chunk, Collection, SourceRef, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_NLIST, M_SOURCES};
-use crate::quant::{self, rabitq};
+use crate::quant::{self, exrabitq};
 use crate::tx::WriteTxn;
 use crate::{Error, Result};
 
@@ -118,11 +118,11 @@ impl Collection {
             next_id += 1;
             // Plano: lista 0 y centroide cero, el residuo es el vector.
             let (list, code) = match &centroids {
-                None => (0u16, encode_residual(&c.rotated)),
+                None => (0u16, encode_residual(&c.rotated, self.info.code_bits)),
                 Some(cs) => {
                     let l = cs.nearest(&c.rotated);
                     let r: Vec<f32> = c.rotated.iter().zip(cs.get(usize::from(l))).map(|(x, y)| x - y).collect();
-                    (l, encode_residual(&r))
+                    (l, encode_residual(&r, self.info.code_bits))
                 }
             };
             // Cada id nuevo es el mayor de SU lista, no del espacio entero:
@@ -209,8 +209,8 @@ impl Collection {
     }
 }
 
-fn encode_residual(r: &[f32]) -> Vec<u8> {
-    rabitq::encode_rotated(r, quant::fmath::sqrt_f64(quant::norm_sq_f64(r)))
+fn encode_residual(r: &[f32], bits: u8) -> Vec<u8> {
+    exrabitq::encode_rotated(r, quant::fmath::sqrt_f64(quant::norm_sq_f64(r)), bits)
 }
 
 /// La clave inmediatamente posterior a `k` en el orden del árbol: `k ++ 0`.

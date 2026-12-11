@@ -24,7 +24,8 @@
 //! D = 384, ~77 MiB a D = 768). Si pasan de `RERANK_RAM_MAX` no se cargan, y
 //! el re-rank lee cada candidato de la región. El resto es proporcional a lo recorrido:
 //! como mucho, por vector, los bits del código
-//! (96 B a D = 768, más el relleno del último bloque de 32 de cada lista), su id (8 B) y sus factores (16 B), más los centroides
+//! (96 B a D = 768, más el relleno del último bloque de 32 de cada lista), su id (8 B) y sus factores (16 B)
+//! (con `b > 1` bits, además `b · D/8` bytes de planos y 16 de factores: 64 B a D = 128 con 3 bits), más los centroides
 //! en f32. Con 100.000 vectores a D = 768, ~12,6 MiB. Se libera al cerrar la base o con
 //! [`Collection::drop_hot`](super::Collection::drop_hot).
 
@@ -47,11 +48,17 @@ pub(crate) const FLAT: u32 = u32::MAX;
 /// relleno) y `factors`, por bloque, lo que no depende de la consulta.
 /// Con re-rank, `slots` es la posición en [`Vecs`] del vector de cada id:
 /// así el re-rank no busca el id. Vacío sin re-rank.
+///
+/// Con códigos de más de 1 bit (`quant::exrabitq`), `ext` es un registro
+/// por código, en el orden de `ids`: sus planos y sus factores seguidos
+/// (`exrabitq::record_len`), lo que afina la estimación de un candidato.
+/// Vacío con 1 bit.
 pub(crate) struct List {
     pub(crate) ids: Vec<u64>,
     pub(crate) slots: Vec<u32>,
     pub(crate) blocks: Vec<u8>,
     pub(crate) factors: Vec<BlockFactors>,
+    pub(crate) ext: Vec<u8>,
 }
 
 /// Los vectores int8 del re-rank de toda la base (VECS), en RAM: lo que
@@ -231,7 +238,17 @@ impl Hot {
     /// vectores int8 y grafo.
     pub(crate) fn bytes(&self) -> usize {
         let st = self.lock();
-        let lists: usize = st.lists.values().map(|l| l.blocks.len() + l.ids.len() * 8 + l.slots.len() * 4 + l.factors.len() * core::mem::size_of::<BlockFactors>()).sum();
+        let lists: usize = st
+            .lists
+            .values()
+            .map(|l| {
+                l.blocks.len()
+                    + l.ids.len() * 8
+                    + l.slots.len() * 4
+                    + l.factors.len() * core::mem::size_of::<BlockFactors>()
+                    + l.ext.len()
+            })
+            .sum();
         lists
             + st.centroids.as_ref().map_or(0, |c| c.bytes())
             + st.vecs.as_ref().and_then(Option::as_ref).map_or(0, |v| v.bytes())
@@ -248,7 +265,7 @@ mod tests {
     use super::*;
 
     fn list(id: u64) -> List {
-        List { ids: vec![id], slots: Vec::new(), blocks: Vec::new(), factors: Vec::new() }
+        List { ids: vec![id], slots: Vec::new(), blocks: Vec::new(), factors: Vec::new(), ext: Vec::new() }
     }
 
     fn cached(h: &Hot, txn: TxnId, key: u32) -> Option<u64> {

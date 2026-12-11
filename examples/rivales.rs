@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use kioku::collection::{required_page_size, DEFAULT_CACHE_PAGES};
 use kioku::storage::FileStorage;
-use kioku::{Chunk, Collection, CollectionOpts, Metric, Options, SearchOpts, SourceRef, Sync, TrainOpts};
+use kioku::{Chunk, Collection, CollectionOpts, IndexKind, Metric, Options, SearchOpts, SourceRef, Sync, TrainOpts};
 
 type R<T> = Result<T, String>;
 
@@ -93,7 +93,18 @@ fn fill(path: &Path, dim: usize, rows: &[Vec<f32>]) -> R<(Collection, Vec<u64>)>
         std::fs::remove_file(path).map_err(io("remove_file"))?;
     }
     let storage = FileStorage::open(path).map_err(kk)?;
-    let opts = CollectionOpts::new("all-MiniLM-L6-v2", dim as u32, Metric::Cosine);
+    // `KIOKU_METRIC`: `l2` para datos euclídeos como SIFT; coseno por defecto.
+    let metric = match std::env::var("KIOKU_METRIC").as_deref() {
+        Ok("l2") => Metric::L2,
+        Ok("cosine") | Err(_) => Metric::Cosine,
+        Ok(other) => return Err(format!("KIOKU_METRIC: {other} no es l2 ni cosine")),
+    };
+    let mut opts = CollectionOpts::new("all-MiniLM-L6-v2", dim as u32, metric);
+    // `KIOKU_BITS`: bits por coordenada del código RaBitQ; sin ella, los de
+    // `exrabitq::default_bits`.
+    if let Ok(b) = std::env::var("KIOKU_BITS") {
+        opts.code_bits = b.parse().map_err(io("KIOKU_BITS"))?;
+    }
     let c = Collection::create_with(Box::new(storage), opts, engine(dim, Sync::Never)).map_err(kk)?;
     let mut ids = Vec::with_capacity(rows.len());
     for (s, batch) in rows.chunks(1000).enumerate() {
@@ -112,7 +123,14 @@ fn build_una(data: &Path, work: &Path) -> R<String> {
     let (dim, rows) = fvecs(&data.join("una_base.fvecs"))?;
     let t = Instant::now();
     let (c, ids) = fill(&una_path(work), dim, &rows)?;
-    let report = c.train(&TrainOpts::default()).map_err(kk)?;
+    // `KIOKU_INDEX`: `ivf` o `graph` fuerzan el índice; sin ella, `Auto`.
+    let index = match std::env::var("KIOKU_INDEX").as_deref() {
+        Ok("ivf") => IndexKind::Ivf,
+        Ok("graph") => IndexKind::Graph,
+        Ok(other) => return Err(format!("KIOKU_INDEX: {other} no es ivf ni graph")),
+        Err(_) => IndexKind::Auto,
+    };
+    let report = c.train(&TrainOpts { index, ..TrainOpts::default() }).map_err(kk)?;
     let build = t.elapsed();
     drop(c);
     let ids_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
@@ -127,9 +145,11 @@ fn build_una(data: &Path, work: &Path) -> R<String> {
     ))
 }
 
-fn p50(mut lat: Vec<Duration>) -> f64 {
+/// Percentiles de latencia en µs, como claves JSON `"pNN_us"` separadas por comas.
+fn percentiles(mut lat: Vec<Duration>) -> String {
     lat.sort_unstable();
-    lat.get(lat.len() / 2).map_or(0.0, |d| d.as_secs_f64() * 1e6)
+    let at = |p: usize| lat.get((lat.len() * p / 100).min(lat.len().saturating_sub(1))).map_or(0.0, |d| d.as_secs_f64() * 1e6);
+    [50, 90, 95, 99].iter().map(|&p| format!("\"p{p}_us\": {:.1}", at(p))).collect::<Vec<_>>().join(", ")
 }
 
 fn query_una(data: &Path, work: &Path, nprobe: Option<u32>) -> R<String> {
@@ -147,6 +167,11 @@ fn query_una(data: &Path, work: &Path, nprobe: Option<u32>) -> R<String> {
     let rss0 = rss_bytes();
     let storage = FileStorage::open(&una_path(work)).map_err(kk)?;
     let c = Collection::open(Box::new(storage)).map_err(kk)?;
+    // `KIOKU_RERANK_RAM`: bytes máximos de int8 en RAM; 0 lee cada candidato
+    // del almacenamiento.
+    if let Ok(m) = std::env::var("KIOKU_RERANK_RAM") {
+        c.set_rerank_ram_max(m.parse().map_err(io("KIOKU_RERANK_RAM"))?);
+    }
     let rss_open = rss_bytes();
     // `KIOKU_EF`: anchura de la búsqueda en el grafo, si la base lo tiene.
     let ef = std::env::var("KIOKU_EF").ok().map(|s| s.parse::<u32>().map_err(io("KIOKU_EF"))).transpose()?;
@@ -165,6 +190,8 @@ fn query_una(data: &Path, work: &Path, nprobe: Option<u32>) -> R<String> {
         let prof = kioku::profile::take();
         let n = queries.len() as f64;
         eprintln!("re-rank: {:.1} vectores por consulta", prof.count(kioku::profile::Count::Reranked) as f64 / n);
+        eprintln!("candidatos: {:.1} por consulta", prof.count(kioku::profile::Count::Candidates) as f64 / n);
+        eprintln!("afinados: {:.1} por consulta", prof.count(kioku::profile::Count::Refined) as f64 / n);
         for p in kioku::profile::Phase::ALL {
             eprintln!("  {}: {:.1} µs", p.name(), prof.nanos(p) as f64 / n / 1000.0);
         }
@@ -182,8 +209,8 @@ fn query_una(data: &Path, work: &Path, nprobe: Option<u32>) -> R<String> {
     let qps = lat.len() as f64 / t.elapsed().as_secs_f64();
     let rss_end = rss_bytes();
     Ok(format!(
-        "{{\"recall\": {recall:.4}, \"qps\": {qps:.1}, \"p50_us\": {:.1}, \"rss_base\": {rss0}, \"rss_open\": {rss_open}, \"rss_end\": {rss_end}}}",
-        p50(lat)
+        "{{\"recall\": {recall:.4}, \"qps\": {qps:.1}, {}, \"rss_base\": {rss0}, \"rss_open\": {rss_open}, \"rss_end\": {rss_end}}}",
+        percentiles(lat)
     ))
 }
 
@@ -228,8 +255,8 @@ fn query_muchas(data: &Path, work: &Path) -> R<String> {
     let qps = lat.len() as f64 / t.elapsed().as_secs_f64();
     let rss_end = rss_bytes();
     Ok(format!(
-        "{{\"qps\": {qps:.1}, \"p50_us\": {:.1}, \"rss_base\": {rss0}, \"rss_open\": {rss_open}, \"rss_end\": {rss_end}}}",
-        p50(lat)
+        "{{\"qps\": {qps:.1}, {}, \"rss_base\": {rss0}, \"rss_open\": {rss_open}, \"rss_end\": {rss_end}}}",
+        percentiles(lat)
     ))
 }
 

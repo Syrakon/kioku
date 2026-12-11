@@ -12,15 +12,33 @@
   Las bases 2 y 3 se siguen leyendo y escribiendo con VECS. Las bases sin
   re-rank se siguen creando con el esquema 2 o 3. Ver
   `docs/diseno-vectorial.md` §9.
+- Esquema de colección 5: códigos RaBitQ de 2 a 4 bits por coordenada
+  (`CollectionOpts::code_bits`, guardado en META). El código de 1 bit va
+  delante sin cambios; detrás, los planos de bits bajos y un `f32`. Solo se
+  escribe con `code_bits > 1`; con 1 bit la base sigue siendo del esquema
+  2, 3 o 4. Ver `docs/diseno-vectorial.md` §4.4 y §9.
 
 ### Añadido
 
 - `RERANK_RAM_MAX` y `Collection::set_rerank_ram_max`: por encima de ese
   tamaño, los int8 no se cargan en RAM y el re-rank lee cada candidato de la
   región.
+- `CollectionOpts::code_bits` y `quant::exrabitq` (RaBitQ extendido). Por
+  defecto `⌈384 / padded_dim(D)⌉` bits, entre 1 y 4: 3 a D = 128, 2 a 192 y
+  256, 1 desde 384. El escaneo sigue sobre el bit alto; los demás afinan la
+  estimación y la cota de los candidatos antes del re-rank. A D = 128 con
+  100.000 vectores: de 719 a 31 re-ranks por consulta con el mismo recall,
+  ~810 → ~3.900 consultas/s con el int8 leído del almacenamiento y +2 % con
+  el int8 en RAM. Sin re-rank, el recall sube mucho (~0,26 → ~0,70 en
+  `tests/code_bits.rs`).
+- `Error::InvalidCodeBits`, al crear con `code_bits` fuera de `1..=4`.
+- `profile::Phase::Refine` y `profile::Count::Refined`.
 
 ### Cambiado
 
+- **Las colecciones nuevas de D < 384 se crean con el esquema 5** por el
+  valor por defecto de `code_bits`, y los binarios anteriores no las abren.
+  `code_bits: 1` mantiene el comportamiento anterior.
 - `Collection::create_with` ya no falla con `PageTooSmall` cuando el int8 no
   cabe en línea en la página: con la región plana cualquier página sirve.
   `required_page_size` pasa a ser una recomendación.

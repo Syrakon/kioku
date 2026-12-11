@@ -551,6 +551,17 @@ impl Query {
         self.norm_sq
     }
 
+    /// `q'`, la consulta rotada.
+    pub fn rotated(&self) -> &[f32] {
+        &self.rotated
+    }
+
+    /// `‖q‖ / √(n − 1)`, la parte de la cota que solo depende de la
+    /// consulta; ∞ con n < 2.
+    pub fn bound_q(&self) -> f32 {
+        self.bound_q
+    }
+
     /// Estimación rápida de `⟨r, q⟩` (popcount sobre la consulta de 4 bits).
     pub fn estimate(&self, code: &Code<'_>) -> f32 {
         let words = code.words().min(self.planes.len() / QUERY_BITS);

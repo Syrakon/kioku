@@ -177,9 +177,10 @@ fn a_schema_2_base_with_vecs_keeps_working() {
     let s = Arc::new(MemStorage::new());
     let rows = Gen(9).rows(80, D, 8);
     {
-        // Se fabrica a mano: una base sin re-rank (esquema 2) a la que se
-        // le añaden los int8 en VECS y la marca de re-rank.
-        let opts = CollectionOpts { rerank: false, ..CollectionOpts::new("m", D as u32, Metric::Dot) };
+        // Se fabrica a mano: una base sin re-rank (esquema 2, que solo
+        // tiene códigos de 1 bit) a la que se le añaden los int8 en VECS y
+        // la marca de re-rank.
+        let opts = CollectionOpts { rerank: false, code_bits: 1, ..CollectionOpts::new("m", D as u32, Metric::Dot) };
         let c = Collection::create(Box::new(s.clone()), opts).unwrap();
         let ids = insert(&c, "a", &rows[..40]);
         let rot = Rotation::new(D, DEFAULT_SEED).unwrap();

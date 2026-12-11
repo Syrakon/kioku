@@ -32,6 +32,9 @@ pub enum Phase {
     Cursor,
     /// Estimación RaBitQ, cota y poda de cada código.
     Estimate,
+    /// Afinar la estimación de los candidatos con el código extendido
+    /// (`quant::exrabitq`), con más de 1 bit por coordenada.
+    Refine,
     /// Filtrar y ordenar candidatos antes y después del re-rank.
     Select,
     /// Leer de VECS el int8 de cada candidato re-rankeado.
@@ -53,6 +56,8 @@ pub enum Count {
     Candidates,
     /// Candidatos efectivamente re-rankeados (lecturas de VECS).
     Reranked,
+    /// Candidatos afinados con el código extendido (`quant::exrabitq`).
+    Refined,
     /// Resultados para los que se leyó PAYLOAD y SOURCES.
     Hits,
     /// Consultas (llamadas a `search`).
@@ -68,8 +73,8 @@ mod on {
     use std::cell::RefCell;
     use std::time::Instant;
 
-    const PHASES: usize = 9;
-    const COUNTS: usize = 5;
+    const PHASES: usize = 10;
+    const COUNTS: usize = 6;
 
     impl Phase {
         /// Todas, en orden.
@@ -78,6 +83,7 @@ mod on {
             Phase::Probe,
             Phase::Cursor,
             Phase::Estimate,
+            Phase::Refine,
             Phase::Select,
             Phase::RerankRead,
             Phase::RerankScore,
@@ -91,6 +97,7 @@ mod on {
                 Phase::Probe => "probe",
                 Phase::Cursor => "cursor",
                 Phase::Estimate => "estimate",
+                Phase::Refine => "refine",
                 Phase::Select => "select",
                 Phase::RerankRead => "rerank_read",
                 Phase::RerankScore => "rerank_score",
@@ -102,13 +109,14 @@ mod on {
 
     impl Count {
         pub const ALL: [Count; COUNTS] =
-            [Count::Codes, Count::Candidates, Count::Reranked, Count::Hits, Count::Searches];
+            [Count::Codes, Count::Candidates, Count::Reranked, Count::Refined, Count::Hits, Count::Searches];
 
         pub fn name(self) -> &'static str {
             match self {
                 Count::Codes => "codes",
                 Count::Candidates => "candidates",
                 Count::Reranked => "reranked",
+                Count::Refined => "refined",
                 Count::Hits => "hits",
                 Count::Searches => "searches",
             }
