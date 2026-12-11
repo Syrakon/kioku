@@ -115,6 +115,16 @@ fn fill(path: &Path, dim: usize, rows: &[Vec<f32>]) -> R<(Collection, Vec<u64>)>
     Ok((c, ids))
 }
 
+/// `KIOKU_RERANK_RAM`: bytes máximos de int8 en RAM; 0 lee cada candidato
+/// del almacenamiento. Al construir, también decide si `train` sube los bits
+/// del código (`TrainOpts::disk_bits`).
+fn rerank_ram(c: &Collection) -> R<()> {
+    if let Ok(m) = std::env::var("KIOKU_RERANK_RAM") {
+        c.set_rerank_ram_max(m.parse().map_err(io("KIOKU_RERANK_RAM"))?);
+    }
+    Ok(())
+}
+
 fn una_path(work: &Path) -> PathBuf {
     work.join("una.kioku")
 }
@@ -130,6 +140,7 @@ fn build_una(data: &Path, work: &Path) -> R<String> {
         Ok(other) => return Err(format!("KIOKU_INDEX: {other} no es ivf ni graph")),
         Err(_) => IndexKind::Auto,
     };
+    rerank_ram(&c)?;
     let report = c.train(&TrainOpts { index, ..TrainOpts::default() }).map_err(kk)?;
     let build = t.elapsed();
     drop(c);
@@ -137,11 +148,12 @@ fn build_una(data: &Path, work: &Path) -> R<String> {
     std::fs::write(work.join("una.ids"), ids_bytes).map_err(io("ids"))?;
     let disk = std::fs::metadata(una_path(work)).map_err(io("metadata"))?.len();
     Ok(format!(
-        "{{\"build_s\": {:.3}, \"disk_bytes\": {disk}, \"vectors\": {}, \"nlist\": {}, \"index\": \"{:?}\"}}",
+        "{{\"build_s\": {:.3}, \"disk_bytes\": {disk}, \"vectors\": {}, \"nlist\": {}, \"index\": \"{:?}\", \"code_bits\": {}}}",
         build.as_secs_f64(),
         rows.len(),
         report.nlist,
-        report.index
+        report.index,
+        report.code_bits
     ))
 }
 
@@ -167,11 +179,7 @@ fn query_una(data: &Path, work: &Path, nprobe: Option<u32>) -> R<String> {
     let rss0 = rss_bytes();
     let storage = FileStorage::open(&una_path(work)).map_err(kk)?;
     let c = Collection::open(Box::new(storage)).map_err(kk)?;
-    // `KIOKU_RERANK_RAM`: bytes máximos de int8 en RAM; 0 lee cada candidato
-    // del almacenamiento.
-    if let Ok(m) = std::env::var("KIOKU_RERANK_RAM") {
-        c.set_rerank_ram_max(m.parse().map_err(io("KIOKU_RERANK_RAM"))?);
-    }
+    rerank_ram(&c)?;
     let rss_open = rss_bytes();
     // `KIOKU_EF`: anchura de la búsqueda en el grafo, si la base lo tiene.
     let ef = std::env::var("KIOKU_EF").ok().map(|s| s.parse::<u32>().map_err(io("KIOKU_EF"))).transpose()?;

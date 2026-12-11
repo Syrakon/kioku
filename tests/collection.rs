@@ -77,9 +77,9 @@ fn create_open_roundtrip_keeps_the_pinned_model() {
             ivf_threshold: 1234,
             seed: DEFAULT_SEED,
             lexical: false,
-            code_bits: 1,
         }
     );
+    assert_eq!(c.code_bits().unwrap(), 1);
     assert_eq!(c.stats().unwrap().count, 2);
     assert!(c.check().unwrap());
 }

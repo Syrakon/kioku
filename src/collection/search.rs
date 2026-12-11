@@ -332,7 +332,8 @@ impl Collection {
         clk.lap(Phase::Probe);
 
         let vecs = if self.info.rerank { self.hot.vecs(r.txn_id(), || self.load_vecs(r))? } else { None };
-        let bits = self.info.code_bits;
+        // De la instantánea, como las listas: `train` puede haberlos subido.
+        let bits = super::meta_code_bits(r.get(NS_META, super::M_CODE_BITS)?)?;
         // Sin re-rank y con 1 bit, la puntuación es la estimación del
         // escaneo y no hace falta podar: todos son candidatos. Con más bits
         // se poda con la cota de 1 bit y se afinan los que quedan.

@@ -99,6 +99,7 @@ impl Collection {
         let count = meta_u64(tx.get(NS_META, M_COUNT)?)?;
         let sources = meta_u64(tx.get(NS_META, M_SOURCES)?)?;
         let nlist = meta_u32(tx.get(NS_META, M_NLIST)?)?;
+        let bits = super::meta_code_bits(tx.get(NS_META, super::M_CODE_BITS)?)?;
         let n = self.padded();
         let centroids = if nlist == 0 {
             None
@@ -118,11 +119,11 @@ impl Collection {
             next_id += 1;
             // Plano: lista 0 y centroide cero, el residuo es el vector.
             let (list, code) = match &centroids {
-                None => (0u16, encode_residual(&c.rotated, self.info.code_bits)),
+                None => (0u16, encode_residual(&c.rotated, bits)),
                 Some(cs) => {
                     let l = cs.nearest(&c.rotated);
                     let r: Vec<f32> = c.rotated.iter().zip(cs.get(usize::from(l))).map(|(x, y)| x - y).collect();
-                    (l, encode_residual(&r, self.info.code_bits))
+                    (l, encode_residual(&r, bits))
                 }
             };
             // Cada id nuevo es el mayor de SU lista, no del espacio entero:

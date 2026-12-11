@@ -9,6 +9,11 @@
 //!    `[lista][id]`, así que el árbol los recibe como anexados. La lista de
 //!    cada id va en LISTS (esquema 2), así que los int8 no se reescriben.
 //!
+//! Si los int8 no caben en RAM (`count × int8 > rerank_ram_max`), el re-rank
+//! lee cada candidato del almacenamiento, y el paso 4 sube los códigos a
+//! [`TrainOpts::disk_bits`] bits: afinar un candidato cuesta mucho menos que
+//! leerlo (`diseno-vectorial.md` §4.4).
+//!
 //! Con [`IndexKind::Graph`] no se toca el IVF: se construye el grafo HNSW
 //! sobre los int8 (`graph.rs`). Entrenar IVF borra el grafo que hubiera.
 //!
@@ -23,7 +28,8 @@ use super::ivf::{kmeans, Centroids, MAX_NLIST};
 use super::records::*;
 use super::graph::GRAPH_THRESHOLD;
 use super::hnsw::Params;
-use super::{meta_u32, meta_u64, Collection, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN};
+use super::region::Store;
+use super::{meta_code_bits, meta_u32, meta_u64, Collection, M_CODE_BITS, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN, M_SCHEMA, SCHEMA};
 use crate::quant::rng::SplitMix64;
 use crate::quant::{self, exrabitq, int8};
 use crate::{Error, Result};
@@ -50,6 +56,14 @@ pub struct TrainOpts {
     /// Vectores de muestra por lista para k-means.
     pub sample_per_list: u32,
     pub seed: u64,
+    /// Bits por coordenada a los que se suben los códigos al entrenar IVF
+    /// si los int8 no caben en RAM (más de `rerank_ram_max` bytes, ver
+    /// [`Collection::set_rerank_ram_max`]). Entonces el re-rank lee cada
+    /// candidato del almacenamiento, y los bits de más lo ahorran: a D = 768
+    /// y 100.000 vectores, 2 bits duplican las consultas/s. Nunca se bajan.
+    /// Con 1 no se suben. Solo en bases con región plana (esquemas 4 y 5);
+    /// una del 4 pasa al 5, que los binarios anteriores no abren.
+    pub disk_bits: u8,
 }
 
 impl Default for TrainOpts {
@@ -61,6 +75,7 @@ impl Default for TrainOpts {
             iterations: 10,
             sample_per_list: 64,
             seed: 0x7472_6169_6E00_0001,
+            disk_bits: 2,
         }
     }
 }
@@ -75,6 +90,8 @@ pub struct TrainReport {
     pub vectors: u64,
     /// Tamaño de la lista más grande tras reasignar; 0 con grafo.
     pub largest_list: u64,
+    /// Bits por coordenada de los códigos tras entrenar.
+    pub code_bits: u8,
 }
 
 impl Collection {
@@ -86,6 +103,7 @@ impl Collection {
         if !self.info.rerank {
             return Err(Error::TrainNeedsVectors);
         }
+        exrabitq::check_bits(opts.disk_bits)?;
         let n = self.padded();
         let mut tx = self.db.begin_write()?;
         let count = meta_u64(tx.get(NS_META, M_COUNT)?)?;
@@ -97,11 +115,19 @@ impl Collection {
             IndexKind::Ivf => false,
             IndexKind::Graph => true,
         };
+        let mut bits = meta_code_bits(tx.get(NS_META, M_CODE_BITS)?)?;
         if graph {
             let vectors = self.build_graph(&mut tx, &opts.graph)?;
             let nlist = meta_u32(tx.get(NS_META, M_NLIST)?)?;
             tx.commit()?;
-            return Ok(TrainReport { index: IndexKind::Graph, nlist, sampled: 0, vectors, largest_list: 0 });
+            return Ok(TrainReport { index: IndexKind::Graph, nlist, sampled: 0, vectors, largest_list: 0, code_bits: bits });
+        }
+        // Los bits solo se suben aquí, donde se reescriben todos los códigos.
+        // Con VECS (esquemas 2 y 3) no: el esquema 5 implica la región.
+        let on_disk = count.saturating_mul(self.int8_len() as u64) > self.rerank_ram_max();
+        let raise = on_disk && opts.disk_bits > bits && matches!(self.store, Store::Region(_));
+        if raise {
+            bits = opts.disk_bits;
         }
         let sqrt = quant::fmath::sqrt_f64(count as f64).round() as u32;
         let nlist = opts.nlist.unwrap_or(sqrt).clamp(1, MAX_NLIST.min(u32::try_from(count).unwrap_or(MAX_NLIST)));
@@ -153,7 +179,7 @@ impl Collection {
                     *r = x - c;
                 }
                 let rnorm = quant::fmath::sqrt_f64(quant::norm_sq_f64(&residual));
-                codes.push((list, id, exrabitq::encode_rotated(&residual, rnorm, self.info.code_bits)));
+                codes.push((list, id, exrabitq::encode_rotated(&residual, rnorm, bits)));
                 assign.push((id, list));
                 Ok(())
             })?;
@@ -180,6 +206,10 @@ impl Collection {
         }
         tx.put(NS_META, M_NLIST, &nlist.to_le_bytes())?;
         tx.put(NS_META, M_N_AT_LAST_TRAIN, &count.to_le_bytes())?;
+        if raise {
+            tx.put(NS_META, M_SCHEMA, &SCHEMA.to_le_bytes())?;
+            tx.put(NS_META, M_CODE_BITS, &[bits])?;
+        }
         super::graph::remove(&mut tx)?;
         tx.commit()?;
         Ok(TrainReport {
@@ -188,6 +218,7 @@ impl Collection {
             sampled: sample.len() as u64,
             vectors: codes.len() as u64,
             largest_list: sizes.iter().copied().max().unwrap_or(0),
+            code_bits: bits,
         })
     }
 }

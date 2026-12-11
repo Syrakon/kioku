@@ -252,6 +252,32 @@ re-rank: en `tests/code_bits.rs`, el recall sin re-rank pasa de ~0,26 con
 1 bit a ~0,70 con 3. A D = 384 con 1 bit no hay regresión medible: ~7.260
 frente a ~7.290 consultas/s, en medianas de seis ejecuciones alternas.
 
+**Subida al entrenar si el int8 no cabe en RAM.** Por eso `train`, al
+construir IVF, sube los códigos a `TrainOpts::disk_bits` (2 por defecto)
+cuando `count × int8` pasa de `rerank_ram_max`: ahí el re-rank lee cada
+candidato del árbol. Es el único sitio donde se reescriben todos los
+códigos, así que es donde pueden cambiar los bits. Nunca se bajan, solo se
+hace en bases con región plana (una del esquema 4 pasa al 5 en la misma
+transacción), y con `disk_bits: 1` no se hace. Como los bits pueden cambiar
+con la base abierta, búsqueda, escritura y `check` los leen de META en su
+propia instantánea, no de `Info`; los vigentes los da
+`Collection::code_bits`.
+
+Medido con 100.000 vectores reales a D = 768 (arxiv, IVF, nlist 316,
+`nprobe` 68, recall@10 0,95, un hilo fijo, medianas de tres):
+
+| | 1 bit | 2 bits (subidos en `train`) |
+|---|---|---|
+| int8 leído del almacenamiento | ~1.130 consultas/s, p50 754 µs | ~2.500, p50 379 µs |
+| int8 en RAM | ~4.070 | ~4.000 |
+| entrenamiento (inserción + `train`) | 11,8 s | 29,7 s |
+| disco | 107,7 MB | 118,0 MB |
+
+El entrenamiento es más lento porque buscar la escala de cada código
+extendido cuesta más que el signo. Con 2 bits desde la creación, en vez de
+subidos en `train`, la base ocupa 128,7 MB y tarda 47,6 s: cada inserción
+codifica también en 2 bits.
+
 ### 4.5 Lo que se descarta y por qué
 
 | Alternativa | Motivo |
@@ -484,7 +510,9 @@ esquema 2 el int8 tenía que caber en línea, D ≤ ~8.100.
 `code_bits` en META, y cada código de CODES alargado con los planos bajos y
 `cos`. Un binario anterior dice `SchemaTooNew`. Con 1 bit la base sigue
 siendo del 2, 3 o 4, y la marca `code_bits` en cualquiera de ellos es
-corrupción, como su ausencia en el 5.
+corrupción, como su ausencia en el 5. `train` puede pasar una base del 4 al
+5 al subir sus bits (§4.4); las del 2 y 3 con re-rank no, porque el esquema
+5 implica la región plana.
 
 **Tamaño de página por dimensión.** Antes del esquema 4 era un requisito; ahora
 es una recomendación (`required_page_size`). El motor saca a overflow todo
@@ -600,6 +628,7 @@ impl Collection {
     pub fn set_default_min_score(&self, s: Option<f32>) -> Result<()>;
     pub fn default_min_score(&self) -> Result<Option<f32>>;
     pub fn info(&self) -> &Info;
+    pub fn code_bits(&self) -> Result<u8>;  // train puede subirlos (§4.4)
     pub fn db(&self) -> &Db;
 }
 

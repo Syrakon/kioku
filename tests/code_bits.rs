@@ -1,7 +1,8 @@
 //! Códigos RaBitQ de más de 1 bit (`quant::exrabitq`, esquema 5) vistos
 //! desde fuera: el recall con y sin re-rank, plano e IVF, coseno y L2; los
-//! bits sobreviven a reabrir, borrar y entrenar; y un número de bits fuera
-//! de rango se rechaza al crear.
+//! bits sobreviven a reabrir, borrar y entrenar; `train` los sube cuando los
+//! int8 no caben en RAM (`TrainOpts::disk_bits`); y un número de bits fuera
+//! de rango se rechaza al crear y al entrenar.
 #![cfg(feature = "std")]
 
 use std::sync::Arc;
@@ -103,7 +104,7 @@ fn the_bits_survive_reopen_delete_and_train() {
         insert(&c, "a", &rows)
     };
     let c = Collection::open(Box::new(s.clone())).unwrap();
-    assert_eq!(c.info().code_bits, 3);
+    assert_eq!(c.code_bits().unwrap(), 3);
     let schema = c.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
     assert_eq!(schema, 5u32.to_le_bytes());
     c.delete(ids[0]).unwrap();
@@ -121,5 +122,74 @@ fn bits_out_of_range_are_refused() {
     for bits in [0u8, 5, 255] {
         let opts = CollectionOpts { code_bits: bits, ..CollectionOpts::new("m", D as u32, Metric::Cosine) };
         assert_eq!(Collection::create(Box::new(MemStorage::new()), opts).err(), Some(Error::InvalidCodeBits { bits, max: 4 }));
+    }
+}
+
+fn schema(c: &Collection) -> Vec<u8> {
+    c.db().begin_read().get(0x01, b"schema").unwrap().unwrap()
+}
+
+/// Con los int8 por encima de `rerank_ram_max`, entrenar IVF sube los
+/// códigos de 1 a `disk_bits` y la base pasa al esquema 5. La búsqueda sigue
+/// exacta, la base se reabre con los bits nuevos y las escrituras de después
+/// los usan.
+#[test]
+fn train_raises_the_bits_when_int8_do_not_fit_in_ram() {
+    let mut g = Gen(17);
+    let rows = g.rows(2000, 40, 0.6);
+    let queries = g.rows(30, 40, 0.6);
+    let s = Arc::new(MemStorage::new());
+    let ids = {
+        let c = Collection::create(Box::new(s.clone()), CollectionOpts { code_bits: 1, ..CollectionOpts::new("m", D as u32, Metric::Cosine) }).unwrap();
+        assert_eq!(schema(&c), 4u32.to_le_bytes());
+        let ids = insert(&c, "a", &rows);
+        c.set_rerank_ram_max(1);
+        let rep = c.train(&TrainOpts { index: IndexKind::Ivf, nlist: Some(16), ..TrainOpts::default() }).unwrap();
+        assert_eq!(rep.code_bits, 2);
+        assert_eq!(c.code_bits().unwrap(), 2);
+        assert_eq!(schema(&c), 5u32.to_le_bytes());
+        assert!(c.check().unwrap());
+        let r = recall(&c, Metric::Cosine, &ids, &rows, &queries, Some(16));
+        assert!(r >= 0.97, "int8 del almacenamiento, 2 bits: {r}");
+        ids
+    };
+    let c = Collection::open(Box::new(s.clone())).unwrap();
+    assert_eq!(c.code_bits().unwrap(), 2);
+    let r = recall(&c, Metric::Cosine, &ids, &rows, &queries, Some(16));
+    assert!(r >= 0.97, "reabierta, int8 en RAM: {r}");
+    insert(&c, "b", &g.rows(50, 40, 0.6));
+    assert!(c.check().unwrap());
+}
+
+/// Los bits no se suben si los int8 caben en RAM, con `disk_bits: 1`, ni
+/// por encima de los que ya tiene la base: nunca se bajan.
+#[test]
+fn train_keeps_the_bits_otherwise() {
+    let mut g = Gen(23);
+    let rows = g.rows(600, 12, 0.4);
+    let train = |code_bits: u8, ram: Option<u64>, disk_bits: u8| {
+        let c = Collection::create(Box::new(MemStorage::new()), CollectionOpts { code_bits, ..CollectionOpts::new("m", D as u32, Metric::Dot) }).unwrap();
+        insert(&c, "a", &rows);
+        if let Some(m) = ram {
+            c.set_rerank_ram_max(m);
+        }
+        let rep = c.train(&TrainOpts { index: IndexKind::Ivf, nlist: Some(8), disk_bits, ..TrainOpts::default() }).unwrap();
+        assert!(c.check().unwrap());
+        assert_eq!(rep.code_bits, c.code_bits().unwrap());
+        (rep.code_bits, schema(&c))
+    };
+    assert_eq!(train(1, None, 2), (1, 4u32.to_le_bytes().to_vec()));
+    assert_eq!(train(1, Some(1), 1), (1, 4u32.to_le_bytes().to_vec()));
+    assert_eq!(train(3, Some(1), 2), (3, 5u32.to_le_bytes().to_vec()));
+    assert_eq!(train(1, Some(1), 4), (4, 5u32.to_le_bytes().to_vec()));
+}
+
+#[test]
+fn disk_bits_out_of_range_are_refused() {
+    let c = Collection::create(Box::new(MemStorage::new()), CollectionOpts::new("m", D as u32, Metric::Dot)).unwrap();
+    insert(&c, "a", &Gen(3).rows(50, 4, 0.3));
+    for bits in [0u8, 5] {
+        let opts = TrainOpts { index: IndexKind::Ivf, disk_bits: bits, ..TrainOpts::default() };
+        assert_eq!(c.train(&opts).err(), Some(Error::InvalidCodeBits { bits, max: 4 }));
     }
 }

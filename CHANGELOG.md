@@ -17,6 +17,9 @@
   delante sin cambios; detrás, los planos de bits bajos y un `f32`. Solo se
   escribe con `code_bits > 1`; con 1 bit la base sigue siendo del esquema
   2, 3 o 4. Ver `docs/diseno-vectorial.md` §4.4 y §9.
+- `Collection::train` puede pasar una base del esquema 4 al 5 al subir sus
+  bits (`TrainOpts::disk_bits`), y desde entonces los binarios anteriores no
+  la abren.
 
 ### Añadido
 
@@ -31,10 +34,21 @@
   ~810 → ~3.900 consultas/s con el int8 leído del almacenamiento y +2 % con
   el int8 en RAM. Sin re-rank, el recall sube mucho (~0,26 → ~0,70 en
   `tests/code_bits.rs`).
-- `Error::InvalidCodeBits`, al crear con `code_bits` fuera de `1..=4`.
+- `TrainOpts::disk_bits` (2 por defecto): al entrenar IVF, si los int8 no
+  caben en RAM (`count × int8 > rerank_ram_max`), los códigos de menos bits
+  se suben a esos. A D = 768 con 100.000 vectores y el int8 leído del
+  almacenamiento, ~1.130 → ~2.500 consultas/s con el mismo recall. Nunca se
+  bajan; `disk_bits: 1` lo desactiva. `TrainReport::code_bits` dice con
+  cuántos quedó.
+- `Collection::code_bits`: los bits vigentes del código, leídos de META.
+- `Error::InvalidCodeBits`, al crear con `code_bits` o entrenar con
+  `disk_bits` fuera de `1..=4`.
 - `profile::Phase::Refine` y `profile::Count::Refined`.
 
 ### Cambiado
+
+- `Info` pierde `code_bits`, que `train` puede cambiar con la base abierta:
+  se lee con `Collection::code_bits`.
 
 - **Las colecciones nuevas de D < 384 se crean con el esquema 5** por el
   valor por defecto de `code_bits`, y los binarios anteriores no las abren.

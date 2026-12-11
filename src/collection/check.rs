@@ -77,10 +77,11 @@ impl Collection {
 
         // 1 y 3: CODES biyectivo con LISTS, en la lista correcta.
         let mut codes = 0usize;
+        let bits = super::meta_code_bits(r.get(NS_META, super::M_CODE_BITS)?)?;
         let mut cur = r.scan(NS_CODES, &[], &upper(10))?;
         while let Some((k, v)) = cur.next()? {
             let (list, id) = parse_code_key(&k)?;
-            let expected = exrabitq::code_len(dim, self.info.code_bits);
+            let expected = exrabitq::code_len(dim, bits);
             if v.len() != expected {
                 return Err(Error::CodeLength { expected: expected as u32, found: v.len() as u32 });
             }
