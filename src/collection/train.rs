@@ -29,7 +29,7 @@ use super::records::*;
 use super::graph::GRAPH_THRESHOLD;
 use super::hnsw::Params;
 use super::region::Store;
-use super::{meta_code_bits, meta_u32, meta_u64, Collection, M_CODE_BITS, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN, M_SCHEMA, SCHEMA};
+use super::{meta_code_bits, meta_u32, meta_u64, Collection, M_CODE_BITS, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN, M_SCHEMA, EXT_SCHEMA};
 use crate::quant::rng::SplitMix64;
 use crate::quant::{self, exrabitq, int8};
 use crate::{Error, Result};
@@ -207,7 +207,11 @@ impl Collection {
         tx.put(NS_META, M_NLIST, &nlist.to_le_bytes())?;
         tx.put(NS_META, M_N_AT_LAST_TRAIN, &count.to_le_bytes())?;
         if raise {
-            tx.put(NS_META, M_SCHEMA, &SCHEMA.to_le_bytes())?;
+            // Una base del 4 pasa al 5; la del 6 se queda en el 6, que admite
+            // cualquier número de bits.
+            if !self.compact {
+                tx.put(NS_META, M_SCHEMA, &EXT_SCHEMA.to_le_bytes())?;
+            }
             tx.put(NS_META, M_CODE_BITS, &[bits])?;
         }
         super::graph::remove(&mut tx)?;

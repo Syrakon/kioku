@@ -8,6 +8,7 @@
 use std::vec::Vec;
 
 use super::records::*;
+use super::fragment::after;
 use super::ivf::Centroids;
 use super::lexical::{self, Analyzed, Delta};
 use super::{meta_u32, meta_u64, Chunk, Collection, SourceRef, M_COUNT, M_NEXT_ID, M_NEXT_SOURCE, M_NLIST, M_SOURCES};
@@ -107,12 +108,22 @@ impl Collection {
             Some(Centroids::from_cursor(tx.scan(NS_CENTROIDS, &[], &upper(2))?, n, nlist)?)
         };
 
+        let first_id = next_id;
+        // Esquema 6: los ids de la fuente son `first_id..=last`, y su rango
+        // va en SOURCE_RANGE bajo `last` (`fragment.rs`).
+        let last = match chunks.len() {
+            0 => None,
+            n if self.compact => Some(first_id.checked_add(n as u64 - 1).ok_or(Error::Full)?),
+            _ => None,
+        };
         tx.put(NS_SOURCES, &source_key(sid), &encode_source(&source.content_hash, source.indexed_at, source.uri))?;
-        tx.put(NS_SOURCE_URI, source.uri.as_bytes(), &sid.to_le_bytes())?;
+        tx.put(NS_SOURCE_URI, source.uri.as_bytes(), &encode_uri(sid, last))?;
+        if let Some(last) = last {
+            tx.put(NS_SOURCE_RANGE, &id_key(last), &encode_range(sid, first_id))?;
+        }
 
         let mut ids = Vec::with_capacity(chunks.len());
         let mut lex = Delta::default();
-        let first_id = next_id;
         for (i, c) in chunks.iter().enumerate() {
             let chunk = u32::try_from(i).map_err(|_| Error::Full)?;
             let id = next_id;
@@ -132,8 +143,12 @@ impl Collection {
             let next_list = (u32::from(list) + 1).to_be_bytes();
             tx.put_within(NS_CODES, &code_key(list, id), &code, &next_list[2..])?;
             tx.put(NS_LISTS, &id_key(id), &encode_list(list))?;
-            tx.put(NS_PAYLOAD, &id_key(id), &encode_payload(sid, chunk, c.span, c.text))?;
-            tx.put(NS_SOURCE_IDS, &source_chunk_key(sid, chunk), &id.to_le_bytes())?;
+            if !self.compact {
+                tx.put(NS_PAYLOAD, &id_key(id), &encode_payload(sid, chunk, c.span, c.text))?;
+                tx.put(NS_SOURCE_IDS, &source_chunk_key(sid, chunk), &id.to_le_bytes())?;
+            } else if let Some(v) = encode_text(c.span, c.text) {
+                tx.put(NS_PAYLOAD, &id_key(id), &v)?;
+            }
             if let Some(a) = &c.terms {
                 lex.add(id, a);
             }
@@ -154,28 +169,25 @@ impl Collection {
     }
 
     fn delete_source_in(&self, tx: &mut WriteTxn<'_>, uri: &str) -> Result<bool> {
-        let Some(sid) = tx.get(NS_SOURCE_URI, uri.as_bytes())? else {
+        let Some(v) = tx.get(NS_SOURCE_URI, uri.as_bytes())? else {
             return Ok(false);
         };
-        let sid = decode_u32(&sid, NS_SOURCE_URI)?;
-        let from = source_chunk_key(sid, 0);
-        let to = source_chunk_key(sid, u32::MAX);
-        let mut ids = Vec::new();
-        {
-            let mut cur = tx.scan(NS_SOURCE_IDS, &from, &upper_of(&to))?;
-            while let Some((_, v)) = cur.next()? {
-                ids.push(decode_u64(&v, NS_SOURCE_IDS)?);
-            }
-        }
+        let (sid, last) = decode_uri(&v)?;
+        let mut ids = self.source_ids(tx, sid, &v)?;
         let mut lex = Delta::default();
         for &id in &ids {
-            // SOURCE_IDS se borra entero con un rango justo después.
+            // SOURCE_IDS o SOURCE_RANGE se borran justo después.
             self.delete_id_in(tx, id, false, &mut lex)?;
         }
         lex.apply(tx)?;
         ids.sort_unstable();
         self.store.kill(tx, &ids)?;
-        tx.delete_range(NS_SOURCE_IDS, &from, &upper_of(&to))?;
+        if let Some(last) = last {
+            tx.delete(NS_SOURCE_RANGE, &id_key(last))?;
+        }
+        if !self.compact {
+            tx.delete_range(NS_SOURCE_IDS, &source_chunk_key(sid, 0), &after(&source_chunk_key(sid, u32::MAX)))?;
+        }
         tx.delete(NS_SOURCES, &source_key(sid))?;
         tx.delete(NS_SOURCE_URI, uri.as_bytes())?;
         let sources = meta_u64(tx.get(NS_META, M_SOURCES)?)?;
@@ -184,7 +196,8 @@ impl Collection {
     }
 
     /// Borra LISTS, CODES y PAYLOAD de `id` y descuenta `count`. Con
-    /// `unlink`, también su entrada de SOURCE_IDS. Con índice léxico, anota
+    /// `unlink`, también su entrada de SOURCE_IDS si la base la tiene (el
+    /// rango de SOURCE_RANGE no cambia al borrar un fragmento suelto). Con índice léxico, anota
     /// en `lex` sus términos, que quien llama aplica. El int8 lo borra quien
     /// llama, después y de una vez para todos los ids (`Store::kill`): en la
     /// región, saber si una página se queda sin vivos pide LISTS ya al día.
@@ -193,12 +206,11 @@ impl Collection {
             return Ok(false);
         };
         let list = decode_list(&list)?;
-        let payload = tx.get(NS_PAYLOAD, &id_key(id))?.ok_or(Error::CorruptRecord { ns: NS_PAYLOAD })?;
-        let p = decode_payload(&payload)?;
+        let p = self.payload(tx, id)?;
         tx.delete(NS_LISTS, &id_key(id))?;
         tx.delete(NS_CODES, &code_key(list, id))?;
         tx.delete(NS_PAYLOAD, &id_key(id))?;
-        if unlink {
+        if unlink && !self.compact {
             tx.delete(NS_SOURCE_IDS, &source_chunk_key(p.source, p.chunk))?;
         }
         if self.info.lexical {
@@ -212,13 +224,4 @@ impl Collection {
 
 fn encode_residual(r: &[f32], bits: u8) -> Vec<u8> {
     exrabitq::encode_rotated(r, quant::fmath::sqrt_f64(quant::norm_sq_f64(r)), bits)
-}
-
-/// La clave inmediatamente posterior a `k` en el orden del árbol: `k ++ 0`.
-/// Convierte una cota inclusiva en la exclusiva que piden `scan` y
-/// `delete_range`.
-fn upper_of(k: &[u8]) -> Vec<u8> {
-    let mut v = k.to_vec();
-    v.push(0);
-    v
 }

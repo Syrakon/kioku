@@ -15,16 +15,20 @@ impl Collection {
     /// `true` si se cumplen todos los invariantes:
     ///
     /// 1. cada id de LISTS tiene exactamente un código en CODES, bajo la
-    ///    lista que dice LISTS, un PAYLOAD y, con re-rank, un int8 (en VECS o
-    ///    en la región plana); y no hay códigos, payloads ni int8 sueltos,
-    ///    ni páginas de región sin ningún vivo;
+    ///    lista que dice LISTS, un PAYLOAD (en el esquema 6, como mucho uno,
+    ///    y nunca vacío) y, con re-rank, un int8 (en VECS o en la región
+    ///    plana); y no hay códigos, payloads ni int8 sueltos, ni páginas de
+    ///    región sin ningún vivo;
     /// 2. `count` es el número de entradas de LISTS (y `sources` el de
     ///    SOURCES);
     /// 3. todo código y todo int8 mide lo que pide la dimensión;
     /// 5. (estructural) centroides presentes y listas en rango con IVF;
     ///    ninguno y todo en la lista 0 con índice plano;
     /// 6. SOURCE_URI y SOURCES son inversos exactos, y SOURCE_IDS enumera
-    ///    exactamente los ids cuyo PAYLOAD apunta a esa fuente;
+    ///    exactamente los ids cuyo PAYLOAD apunta a esa fuente; en el
+    ///    esquema 6, SOURCE_IDS vacío y, en su lugar, un rango de
+    ///    SOURCE_RANGE por fuente con fragmentos, sin solaparse, citado por
+    ///    su SOURCE_URI y con todo id vivo dentro de alguno;
     ///
     /// 7. con índice léxico, TERMS y POSTINGS son exactamente los que salen
     ///    de tokenizar los textos de PAYLOAD (`lexical::check`);
@@ -95,38 +99,22 @@ impl Collection {
             return Ok(false);
         }
 
-        // 1 y 6: PAYLOAD biyectivo con LISTS; recoge (fuente, fragmento) -> id.
-        let mut by_chunk: HashMap<(u32, u32), u64> = HashMap::new();
+        // 1 y 6: PAYLOAD y los enlaces de cada id con su fuente, en el
+        // formato de la base (`fragment.rs`). `cited` son las fuentes con
+        // algún fragmento y, en el esquema 6, `ranges` el rango de cada una.
         let mut texts: BTreeMap<u64, std::string::String> = BTreeMap::new();
-        let mut payloads = 0usize;
-        let mut cur = r.scan(NS_PAYLOAD, &[], &upper(8))?;
-        while let Some((k, v)) = cur.next()? {
-            let id = parse_id_key(&k, NS_PAYLOAD)?;
-            let p = decode_payload(&v)?;
-            if !lists.contains_key(&id) || by_chunk.insert((p.source, p.chunk), id).is_some() {
+        let mut ranges: HashMap<u32, u64> = HashMap::new();
+        let cited: HashSet<u32>;
+        if self.compact {
+            if !self.check_compact(&r, &lists, &alive, &mut texts, &mut ranges)? {
                 return Ok(false);
             }
-            if self.info.lexical {
-                texts.insert(id, p.text);
+            cited = ranges.keys().copied().collect();
+        } else {
+            match self.check_full(&r, &lists, &mut texts)? {
+                Some(c) => cited = c,
+                None => return Ok(false),
             }
-            payloads += 1;
-        }
-        if payloads != lists.len() {
-            return Ok(false);
-        }
-
-        // 6: SOURCE_IDS igual a lo que dicen los PAYLOAD.
-        let mut linked = 0usize;
-        let mut cur = r.scan(NS_SOURCE_IDS, &[], &upper(8))?;
-        while let Some((k, v)) = cur.next()? {
-            let key = parse_source_chunk_key(&k)?;
-            if by_chunk.get(&key) != Some(&decode_u64(&v, NS_SOURCE_IDS)?) {
-                return Ok(false);
-            }
-            linked += 1;
-        }
-        if linked != by_chunk.len() {
-            return Ok(false);
         }
 
         // 6: SOURCES y SOURCE_URI inversos; toda fuente citada existe.
@@ -139,8 +127,10 @@ impl Collection {
         let mut uris = 0usize;
         let mut cur = r.scan(NS_SOURCE_URI, &[], URI_UPPER)?;
         while let Some((k, v)) = cur.next()? {
-            let sid = decode_u32(&v, NS_SOURCE_URI)?;
-            if sources.get(&sid).map(|u| u.as_bytes()) != Some(k.as_slice()) {
+            // En el esquema 6, el último id del rango si la fuente tiene
+            // fragmentos, y solo entonces; antes, nunca.
+            let (sid, last) = decode_uri(&v)?;
+            if sources.get(&sid).map(|u| u.as_bytes()) != Some(k.as_slice()) || last != ranges.get(&sid).copied() {
                 return Ok(false);
             }
             uris += 1;
@@ -148,7 +138,6 @@ impl Collection {
         if uris != sources.len() {
             return Ok(false);
         }
-        let cited: HashSet<u32> = by_chunk.keys().map(|(s, _)| *s).collect();
         if !cited.iter().all(|s| sources.contains_key(s)) {
             return Ok(false);
         }
@@ -161,7 +150,7 @@ impl Collection {
         }
         let next_id = meta_u64(r.get(NS_META, M_NEXT_ID)?)?;
         let next_source = meta_u32(r.get(NS_META, M_NEXT_SOURCE)?)?;
-        if lists.keys().any(|&id| id >= next_id) || sources.keys().any(|&s| s >= next_source) {
+        if lists.keys().chain(ranges.values()).any(|&id| id >= next_id) || sources.keys().any(|&s| s >= next_source) {
             return Ok(false);
         }
 
@@ -181,5 +170,91 @@ impl Collection {
             }
         }
         Ok(true)
+    }
+
+    /// Esquema 6: PAYLOAD solo de ids vivos y nunca vacío; SOURCE_IDS vacío;
+    /// los rangos de SOURCE_RANGE, ordenados, sin solaparse, uno por fuente
+    /// y con todo id vivo dentro de alguno. Deja en `texts` el texto de cada
+    /// vivo (vacío si no tiene PAYLOAD) y en `ranges` el último id del rango
+    /// de cada fuente.
+    fn check_compact(
+        &self,
+        r: &crate::tx::ReadTxn<'_>,
+        lists: &HashMap<u64, u16>,
+        alive: &[u64],
+        texts: &mut BTreeMap<u64, std::string::String>,
+        ranges: &mut HashMap<u32, u64>,
+    ) -> Result<bool> {
+        let mut cur = r.scan(NS_PAYLOAD, &[], &upper(8))?;
+        while let Some((k, v)) = cur.next()? {
+            let id = parse_id_key(&k, NS_PAYLOAD)?;
+            let (_, text) = decode_text(Some(&v))?;
+            if !lists.contains_key(&id) {
+                return Ok(false);
+            }
+            if self.info.lexical {
+                texts.insert(id, text);
+            }
+        }
+        if self.info.lexical {
+            for &id in alive {
+                texts.entry(id).or_default();
+            }
+        }
+        if r.scan(NS_SOURCE_IDS, &[], &upper(8))?.next()?.is_some() {
+            return Ok(false);
+        }
+        let (mut prev, mut covered) = (None::<u64>, 0usize);
+        let mut cur = r.scan(NS_SOURCE_RANGE, &[], &upper(8))?;
+        while let Some((k, v)) = cur.next()? {
+            let last = parse_id_key(&k, NS_SOURCE_RANGE)?;
+            let (sid, first) = decode_range(&v)?;
+            let fits = first <= last && u32::try_from(last - first).is_ok();
+            if !fits || prev.is_some_and(|p| first <= p) || ranges.insert(sid, last).is_some() {
+                return Ok(false);
+            }
+            prev = Some(last);
+            covered += alive.partition_point(|&id| id <= last) - alive.partition_point(|&id| id < first);
+        }
+        Ok(covered == alive.len())
+    }
+
+    /// Esquemas 2 a 5: PAYLOAD biyectivo con LISTS, SOURCE_IDS igual a lo
+    /// que dicen los PAYLOAD y SOURCE_RANGE vacío. Deja en `texts` el texto
+    /// de cada vivo y devuelve las fuentes citadas, o `None` si algo falla.
+    fn check_full(
+        &self,
+        r: &crate::tx::ReadTxn<'_>,
+        lists: &HashMap<u64, u16>,
+        texts: &mut BTreeMap<u64, std::string::String>,
+    ) -> Result<Option<HashSet<u32>>> {
+        let mut by_chunk: HashMap<(u32, u32), u64> = HashMap::new();
+        let mut cur = r.scan(NS_PAYLOAD, &[], &upper(8))?;
+        while let Some((k, v)) = cur.next()? {
+            let id = parse_id_key(&k, NS_PAYLOAD)?;
+            let p = decode_payload(&v)?;
+            if !lists.contains_key(&id) || by_chunk.insert((p.source, p.chunk), id).is_some() {
+                return Ok(None);
+            }
+            if self.info.lexical {
+                texts.insert(id, p.text);
+            }
+        }
+        if by_chunk.len() != lists.len() {
+            return Ok(None);
+        }
+        let mut linked = 0usize;
+        let mut cur = r.scan(NS_SOURCE_IDS, &[], &upper(8))?;
+        while let Some((k, v)) = cur.next()? {
+            let key = parse_source_chunk_key(&k)?;
+            if by_chunk.get(&key) != Some(&decode_u64(&v, NS_SOURCE_IDS)?) {
+                return Ok(None);
+            }
+            linked += 1;
+        }
+        if linked != by_chunk.len() || r.scan(NS_SOURCE_RANGE, &[], &upper(8))?.next()?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(by_chunk.keys().map(|(s, _)| *s).collect()))
     }
 }

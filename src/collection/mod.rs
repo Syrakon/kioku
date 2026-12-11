@@ -12,6 +12,7 @@
 
 mod budget;
 mod check;
+mod fragment;
 pub mod graph;
 mod hot;
 pub mod hnsw;
@@ -41,31 +42,31 @@ pub use search::search;
 pub use train::{IndexKind, TrainOpts, TrainReport};
 
 /// Versión de esquema más nueva que lee y escribe este binario. Va en META,
-/// aparte de la versión de formato del motor. Una colección con re-rank se
-/// escribe con el esquema 4: sus int8 van en la región plana (`region.rs`),
-/// que los binarios anteriores no saben leer. Sin re-rank no hay int8, y se
-/// sigue escribiendo como antes: el esquema 2 sin índice léxico, para que la
-/// sigan abriendo binarios anteriores, y el 3 con él, que esos binarios
-/// rechazan en vez de escribir fragmentos sin indexar su texto.
+/// aparte de la versión de formato del motor. Toda base nueva se escribe con
+/// ella, sean cuales sean sus opciones.
 ///
-/// Las bases de los esquemas 2 y 3 con re-rank guardan sus int8 en VECS y
-/// se siguen leyendo y escribiendo así.
+/// El esquema 6 guarda registros compactos por fragmento. La fuente y el
+/// fragmento de un id salen de un rango de ids por fuente (SOURCE_RANGE), no
+/// de SOURCE_IDS, y PAYLOAD guarda solo el span en varints y el texto, sin
+/// registro si los dos están vacíos. Con re-rank, los int8 van en la región
+/// plana (`region.rs`); los bits del código van en META solo si son más de 1.
 ///
-/// El esquema 5 es el 4 con códigos RaBitQ de más de 1 bit por coordenada
-/// (`quant::exrabitq`), con los bits en META. Solo se escribe con
-/// `code_bits > 1`; con 1 bit, la base sigue siendo 2, 3 o 4. Una base del
-/// esquema 4 pasa al 5 si `train` sube sus bits porque los int8 no caben en
-/// RAM ([`TrainOpts::disk_bits`]).
-pub const SCHEMA: u32 = 5;
+/// Las bases anteriores se siguen leyendo y escribiendo en su formato, con
+/// PAYLOAD completo y SOURCE_IDS:
+///
+/// - 2: sin índice léxico; con re-rank, int8 en VECS.
+/// - 3: el 2 con índice léxico.
+/// - 4: con re-rank en la región plana y códigos de 1 bit.
+/// - 5: el 4, con o sin re-rank, con códigos de más de 1 bit
+///   (`quant::exrabitq`). Una base del 4 pasa al 5 si `train` sube sus bits
+///   porque los int8 no caben en RAM ([`TrainOpts::disk_bits`]).
+pub const SCHEMA: u32 = 6;
 
-/// Esquema de una colección con re-rank en la región plana y códigos de 1 bit.
-const REGION_SCHEMA: u32 = 4;
+/// Esquema de una base de registros completos con códigos de más de 1 bit.
+pub(crate) const EXT_SCHEMA: u32 = 5;
 
 /// Esquema más antiguo que se lee: el 2, sin índice léxico.
 pub const MIN_SCHEMA: u32 = 2;
-
-/// Esquema de una colección con índice léxico y sin región plana.
-const LEXICAL_SCHEMA: u32 = 3;
 
 /// Tamaño máximo de los int8 de una base para cargarlos enteros en RAM al
 /// re-rankear (`hot::Vecs`). Por encima, cada candidato se lee de la región
@@ -255,6 +256,9 @@ pub struct Collection {
     hot: Arc<hot::Hot>,
     /// El presupuesto de RAM al que se unió la base, si alguno.
     budget: Option<budget::Membership>,
+    /// Registros compactos (esquema 6): SOURCE_RANGE en vez de SOURCE_IDS,
+    /// y PAYLOAD sin fuente ni fragmento (`records::encode_text`).
+    compact: bool,
 }
 
 // Claves de META.
@@ -321,13 +325,7 @@ impl Collection {
         } else {
             region::Store::None
         };
-        let schema = match (opts.code_bits > 1, opts.rerank, opts.lexical) {
-            (true, _, _) => SCHEMA,
-            (false, true, _) => REGION_SCHEMA,
-            (false, false, true) => LEXICAL_SCHEMA,
-            (false, false, false) => MIN_SCHEMA,
-        };
-        tx.put(NS_META, M_SCHEMA, &schema.to_le_bytes())?;
+        tx.put(NS_META, M_SCHEMA, &SCHEMA.to_le_bytes())?;
         if opts.code_bits > 1 {
             tx.put(NS_META, M_CODE_BITS, &[opts.code_bits])?;
         }
@@ -361,7 +359,7 @@ impl Collection {
             seed: opts.seed,
             lexical: opts.lexical,
         };
-        Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None })
+        Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None, compact: true })
     }
 
     /// Abre una colección con las opciones de motor por defecto y
@@ -391,32 +389,34 @@ impl Collection {
         };
         let seed = decode_u64(&get(M_SEED)?, NS_META)?;
         let ivf_threshold = decode_u32(&get(M_IVF_THRESHOLD)?, NS_META)?;
-        // El esquema 3 es exactamente «con índice léxico»; el 4 y el 5 lo
-        // dicen con la marca o su ausencia.
+        // El esquema 3 es exactamente «con índice léxico»; del 4 en
+        // adelante lo dicen la marca o su ausencia.
         let lexical = match (schema, r.get(NS_META, M_LEXICAL)?.as_deref()) {
-            (2 | 4 | 5, None) => false,
-            (3..=5, Some([1])) => true,
+            (2 | 4..=6, None) => false,
+            (3..=6, Some([1])) => true,
             _ => return Err(Error::CorruptRecord { ns: NS_META }),
         };
-        // El esquema 5 es exactamente «con más de 1 bit»; los anteriores no
-        // tienen la marca.
-        if (meta_code_bits(r.get(NS_META, M_CODE_BITS)?)? > 1) != (schema == SCHEMA) {
+        // El esquema 5 es exactamente «con más de 1 bit», y los anteriores no
+        // tienen la marca. En el 6, la marca o su ausencia.
+        let bits = meta_code_bits(r.get(NS_META, M_CODE_BITS)?)?;
+        if schema < SCHEMA && (bits > 1) != (schema == EXT_SCHEMA) {
             return Err(Error::CorruptRecord { ns: NS_META });
         }
         let rot = Rotation::new(dim as usize, seed)?;
         let len = quant::int8::encoded_len(rot.padded_dim());
         // El esquema 4 es exactamente «con re-rank, en la región plana»; el
-        // 5 la usa si tiene re-rank.
+        // 5 y el 6 la usan si tienen re-rank.
         let store = match (schema, rerank) {
-            (4 | 5, true) => region::Store::Region(region::Region::new(len, decode_u32(&get(M_REGION_CAP)?, NS_META)? as usize)?),
+            (4..=6, true) => region::Store::Region(region::Region::new(len, decode_u32(&get(M_REGION_CAP)?, NS_META)? as usize)?),
             (4, false) => return Err(Error::CorruptRecord { ns: NS_META }),
-            (5, false) => region::Store::None,
+            (5 | 6, false) => region::Store::None,
             (_, true) => region::Store::Vecs { len },
             (_, false) => region::Store::None,
         };
         drop(r);
         let info = Info { model, dim, metric, rerank, ivf_threshold, seed, lexical };
-        Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None })
+        let compact = schema == SCHEMA;
+        Ok(Self { db, info, rot, store, rerank_ram_max: AtomicU64::new(RERANK_RAM_MAX), hot: Arc::default(), budget: None, compact })
     }
 
     /// Une la base a un presupuesto de RAM compartido con otras bases

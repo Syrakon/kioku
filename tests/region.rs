@@ -4,6 +4,8 @@
 //! las bases antiguas con VECS, que siguen funcionando.
 #![cfg(feature = "std")]
 
+mod legacy;
+
 use std::sync::Arc;
 
 use kioku::collection::DEFAULT_SEED;
@@ -177,12 +179,14 @@ fn a_schema_2_base_with_vecs_keeps_working() {
     let s = Arc::new(MemStorage::new());
     let rows = Gen(9).rows(80, D, 8);
     {
-        // Se fabrica a mano: una base sin re-rank (esquema 2, que solo
-        // tiene códigos de 1 bit) a la que se le añaden los int8 en VECS y
-        // la marca de re-rank.
+        // Se fabrica a mano: una base sin re-rank y con códigos de 1 bit,
+        // pasada al esquema 2 (`legacy`), a la que se le añaden los int8 en
+        // VECS y la marca de re-rank.
         let opts = CollectionOpts { rerank: false, code_bits: 1, ..CollectionOpts::new("m", D as u32, Metric::Dot) };
         let c = Collection::create(Box::new(s.clone()), opts).unwrap();
         let ids = insert(&c, "a", &rows[..40]);
+        drop(c);
+        let c = legacy::reopen_as(&s, 2);
         let rot = Rotation::new(D, DEFAULT_SEED).unwrap();
         let mut tx = c.db().begin_write().unwrap();
         for (v, id) in rows.iter().zip(&ids) {

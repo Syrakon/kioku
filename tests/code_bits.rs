@@ -1,9 +1,11 @@
-//! Códigos RaBitQ de más de 1 bit (`quant::exrabitq`, esquema 5) vistos
+//! Códigos RaBitQ de más de 1 bit (`quant::exrabitq`) vistos
 //! desde fuera: el recall con y sin re-rank, plano e IVF, coseno y L2; los
 //! bits sobreviven a reabrir, borrar y entrenar; `train` los sube cuando los
 //! int8 no caben en RAM (`TrainOpts::disk_bits`); y un número de bits fuera
 //! de rango se rechaza al crear y al entrenar.
 #![cfg(feature = "std")]
+
+mod legacy;
 
 use std::sync::Arc;
 
@@ -106,7 +108,7 @@ fn the_bits_survive_reopen_delete_and_train() {
     let c = Collection::open(Box::new(s.clone())).unwrap();
     assert_eq!(c.code_bits().unwrap(), 3);
     let schema = c.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
-    assert_eq!(schema, 5u32.to_le_bytes());
+    assert_eq!(schema, 6u32.to_le_bytes());
     c.delete(ids[0]).unwrap();
     c.train(&TrainOpts { index: IndexKind::Ivf, nlist: Some(4), ..TrainOpts::default() }).unwrap();
     assert!(c.check().unwrap());
@@ -130,24 +132,33 @@ fn schema(c: &Collection) -> Vec<u8> {
 }
 
 /// Con los int8 por encima de `rerank_ram_max`, entrenar IVF sube los
-/// códigos de 1 a `disk_bits` y la base pasa al esquema 5. La búsqueda sigue
-/// exacta, la base se reabre con los bits nuevos y las escrituras de después
-/// los usan.
+/// códigos de 1 a `disk_bits`. Una base del esquema 6 sigue en el 6; una del
+/// 4 pasa al 5. La búsqueda sigue exacta, la base se reabre con los bits
+/// nuevos y las escrituras de después los usan.
 #[test]
 fn train_raises_the_bits_when_int8_do_not_fit_in_ram() {
+    for (before, after) in [(6u32, 6u32), (4, 5)] {
+        raise_from(before, after);
+    }
+}
+
+fn raise_from(before: u32, after: u32) {
     let mut g = Gen(17);
     let rows = g.rows(2000, 40, 0.6);
     let queries = g.rows(30, 40, 0.6);
     let s = Arc::new(MemStorage::new());
     let ids = {
         let c = Collection::create(Box::new(s.clone()), CollectionOpts { code_bits: 1, ..CollectionOpts::new("m", D as u32, Metric::Cosine) }).unwrap();
-        assert_eq!(schema(&c), 4u32.to_le_bytes());
         let ids = insert(&c, "a", &rows);
+        drop(c);
+        let c = if before == 6 { Collection::open(Box::new(s.clone())).unwrap() } else { legacy::reopen_as(&s, before) };
+        assert_eq!(schema(&c), before.to_le_bytes());
+        assert!(c.check().unwrap());
         c.set_rerank_ram_max(1);
         let rep = c.train(&TrainOpts { index: IndexKind::Ivf, nlist: Some(16), ..TrainOpts::default() }).unwrap();
         assert_eq!(rep.code_bits, 2);
         assert_eq!(c.code_bits().unwrap(), 2);
-        assert_eq!(schema(&c), 5u32.to_le_bytes());
+        assert_eq!(schema(&c), after.to_le_bytes());
         assert!(c.check().unwrap());
         let r = recall(&c, Metric::Cosine, &ids, &rows, &queries, Some(16));
         assert!(r >= 0.97, "int8 del almacenamiento, 2 bits: {r}");
@@ -178,10 +189,11 @@ fn train_keeps_the_bits_otherwise() {
         assert_eq!(rep.code_bits, c.code_bits().unwrap());
         (rep.code_bits, schema(&c))
     };
-    assert_eq!(train(1, None, 2), (1, 4u32.to_le_bytes().to_vec()));
-    assert_eq!(train(1, Some(1), 1), (1, 4u32.to_le_bytes().to_vec()));
-    assert_eq!(train(3, Some(1), 2), (3, 5u32.to_le_bytes().to_vec()));
-    assert_eq!(train(1, Some(1), 4), (4, 5u32.to_le_bytes().to_vec()));
+    let six = 6u32.to_le_bytes().to_vec();
+    assert_eq!(train(1, None, 2), (1, six.clone()));
+    assert_eq!(train(1, Some(1), 1), (1, six.clone()));
+    assert_eq!(train(3, Some(1), 2), (3, six.clone()));
+    assert_eq!(train(1, Some(1), 4), (4, six));
 }
 
 #[test]

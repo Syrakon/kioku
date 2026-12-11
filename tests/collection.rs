@@ -121,13 +121,13 @@ fn a_bare_database_or_another_schema_is_refused() {
     drop(kioku::Db::create(Box::new(s.clone()), Options::default()).unwrap());
     assert_eq!(Collection::open(Box::new(s.clone())).err(), Some(Error::NotACollection));
 
-    // Esquema 6 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
+    // Esquema 7 (más nuevo) y esquema 1 (la lista IVF dentro de VECS, sin
     // migración): los dos se rechazan sin leer nada más. Un 3 sin la marca
     // del índice léxico es corrupción: el 3 es exactamente «con índice
-    // léxico». La base es del 5 (D = 8 elige códigos de 4 bits): como 4,
-    // la marca de los bits sobra y también es corrupción.
+    // léxico». La base tiene códigos de 4 bits (los que elige D = 8): como
+    // 4, la marca de los bits sobra y también es corrupción.
     for (schema, want) in [
-        (6u32, Error::SchemaTooNew { found: 6, supported: 5 }),
+        (7u32, Error::SchemaTooNew { found: 7, supported: 6 }),
         (1u32, Error::SchemaTooOld { found: 1, supported: 2 }),
         (3u32, Error::CorruptRecord { ns: 0x01 }),
         (4u32, Error::CorruptRecord { ns: 0x01 }),

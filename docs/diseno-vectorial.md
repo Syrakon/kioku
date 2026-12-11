@@ -229,7 +229,7 @@ ocho de adelanto.
 
 **Por defecto**, `code_bits = ⌈384 / padded_dim(D)⌉` entre 1 y 4: 3 a
 D = 128, 2 a 192 y 256, 1 desde 384. Con 1 bit nada cambia, ni el formato
-ni la búsqueda. Con más, la base es del esquema 5 (§9).
+ni la búsqueda. Con más, los bits van en META (§9).
 
 Medido con 100.000 vectores reales a D = 128 (IVF, nlist 316, `nprobe`
 53, un hilo fijo, recall@10 0,9696 en todos los casos):
@@ -258,7 +258,7 @@ cuando `count × int8` pasa de `rerank_ram_max`: ahí el re-rank lee cada
 candidato del árbol. Es el único sitio donde se reescriben todos los
 códigos, así que es donde pueden cambiar los bits. Nunca se bajan, solo se
 hace en bases con región plana (una del esquema 4 pasa al 5 en la misma
-transacción), y con `disk_bits: 1` no se hace. Como los bits pueden cambiar
+transacción; una del 6 sigue en el 6), y con `disk_bits: 1` no se hace. Como los bits pueden cambiar
 con la base abierta, búsqueda, escritura y `check` los leen de META en su
 propia instantánea, no de `Info`; los vigentes los da
 `Collection::code_bits`.
@@ -459,19 +459,20 @@ Todo vive en espacios de usuario del motor (`0x01`..`0x7F`). `0x00` y
 
 | ns | Clave | Valor |
 |---|---|---|
-| `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema`; `code_bits` (un byte, 2 a 4) solo en el esquema 5 |
+| `0x01` META | nombre del campo (ASCII) | campos de §6, `next_id`, `count`, `nlist`, `n_at_last_train`, `min_score`, `schema`; `code_bits` (un byte, 2 a 4) en el esquema 5 y, si son más de 1, en el 6 |
 | `0x02` CENTROIDS | `[lista u16]` | `[escala f32][n × i8]`, rotado |
 | `0x03` CODES | `[lista u16][id u64]` | `[bits][f32][f32]` (§4.1); con `code_bits = b > 1`, además `[b − 1 planos][cos f32]` (§4.4, esquema 5) |
 | `0x04` VECS | `[id u64]` | `[escala f32][n × i8]`, rotado; solo con re-rank, esquemas 2 y 3 |
-| `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]` |
+| `0x05` PAYLOAD | `[id u64]` | `[source u32][chunk u32][span 2×u64][text]`; en el esquema 6, `[inicio varint][fin varint][text]`, y ningún registro si el span es `(0, 0)` y el texto está vacío |
 | `0x06` SOURCES | `[source u32]` | `[content_hash 32 B][indexed_at u64][uri]` |
-| `0x07` SOURCE_URI | `uri` | `[source u32]` |
-| `0x08` SOURCE_IDS | `[source u32][chunk u32]` | `[id u64]` |
+| `0x07` SOURCE_URI | `uri` | `[source u32]`; en el esquema 6, si la fuente tiene fragmentos, `[source u32][último id u64]` |
+| `0x08` SOURCE_IDS | `[source u32][chunk u32]` | `[id u64]`; esquemas 2 a 5 |
 | `0x09` LISTS | `[id u64]` | `[lista u16]` |
 | `0x0A` TERMS | término (UTF-8) | `[df u32][último id u64]`; solo con índice léxico (§13) |
 | `0x0B` POSTINGS | `término ++ 0x00 ++ [último id del bloque u64]` | bloque de hasta 128 apariciones, varints (§13) |
 | `0x0C` GRAPH | `[trozo u32]` | 256 KiB del grafo serializado; solo con grafo (§16) |
-| `0x0D` REGION | `[página u32]` | exactamente `region_cap` bytes de la región plana de int8; solo con re-rank, esquema 4 |
+| `0x0D` REGION | `[página u32]` | exactamente `region_cap` bytes de la región plana de int8; solo con re-rank, esquemas 4 a 6 |
+| `0x0E` SOURCE_RANGE | `[último id u64]` | `[source u32][primer id u64]`; un registro por fuente con fragmentos, esquema 6 |
 
 Los enteros de las claves van en big-endian para que el orden de bytes sea el
 numérico; los de los valores, en little-endian. LISTS existe porque borrar un vector
@@ -513,6 +514,31 @@ siendo del 2, 3 o 4, y la marca `code_bits` en cualquiera de ellos es
 corrupción, como su ausencia en el 5. `train` puede pasar una base del 4 al
 5 al subir sus bits (§4.4); las del 2 y 3 con re-rank no, porque el esquema
 5 implica la región plana.
+
+**Registros compactos (esquema 6).** Toda base nueva se escribe con el
+esquema 6, sean cuales sean sus opciones; un binario anterior dice
+`SchemaTooNew`. Las bases de los esquemas 2 a 5 se siguen leyendo y
+escribiendo en su formato. Los fragmentos de una fuente reciben ids
+seguidos (`insert` los asigna en orden y no se reutilizan), así que la
+fuente de un id no necesita un registro por fragmento:
+
+- SOURCE_RANGE guarda un rango `[primer id, último id]` por fuente, bajo el
+  último id. La fuente de `id` es la del primer rango cuyo último id es
+  `≥ id`: una búsqueda en el árbol. El número de fragmento es
+  `id − primer id`.
+- SOURCE_URI cita el último id del rango, para borrar la fuente: sus ids
+  vivos son las claves de LISTS dentro del rango.
+- PAYLOAD guarda solo el span en varints y el texto, y no existe si los dos
+  están vacíos.
+- Borrar un fragmento suelto no toca el rango: el id sale de LISTS y los
+  demás conservan su número de fragmento.
+- Los bits del código van en META solo si son más de 1, y `train` puede
+  subirlos sin cambiar de esquema.
+
+Ahorra los ~24 B de cabecera de PAYLOAD y el registro de SOURCE_IDS por
+fragmento, con sus celdas: medido sin texto a 100.000 vectores, de 588 a
+541 B por vector a D = 384 (1 bit) y de 1.077 a 1.031 B a D = 768, con el
+mismo recall y las mismas consultas por segundo.
 
 **Tamaño de página por dimensión.** Antes del esquema 4 era un requisito; ahora
 es una recomendación (`required_page_size`). El motor saca a overflow todo
@@ -573,7 +599,8 @@ su centroide no se puede verificar sin el f32 original.
 páginas.
 
 1. Cada `id` en LISTS tiene exactamente un código en CODES, bajo la lista
-   que dice LISTS, exactamente un PAYLOAD y, con re-rank, exactamente un
+   que dice LISTS, exactamente un PAYLOAD (en el esquema 6, como mucho uno
+   y nunca vacío) y, con re-rank, exactamente un
    int8: en VECS (esquemas 2 y 3) o legible entero y sin lápida en la región
    (esquema 4). En la región no hay páginas sin ningún vivo, y el espacio del
    otro formato está vacío. Con `rerank: false`, los dos están vacíos.
@@ -583,7 +610,10 @@ páginas.
 5. Todo código de la lista `l` está calculado sobre el residuo del centroide
    `l` vigente. `train` reescribe centroides y códigos en la misma transacción.
 6. SOURCE_URI y SOURCES son inversos exactos. SOURCE_IDS enumera exactamente
-   los ids cuyo PAYLOAD apunta a esa fuente.
+   los ids cuyo PAYLOAD apunta a esa fuente. En el esquema 6, SOURCE_IDS
+   está vacío y SOURCE_RANGE tiene un rango por fuente con fragmentos,
+   ordenados y sin solaparse, citados por su SOURCE_URI y con todo id vivo
+   dentro de alguno.
 7. Con índice léxico, TERMS, POSTINGS, `lex_docs` y `lex_tokens` son
    exactamente los que salen de tokenizar los textos de PAYLOAD; sin él,
    TERMS y POSTINGS están vacíos. `check()` lo comprueba reconstruyendo el

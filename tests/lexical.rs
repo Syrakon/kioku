@@ -145,22 +145,16 @@ fn survives_reopen_and_needs_the_option() {
     assert!(c.info().lexical);
     assert_eq!(uris(&c, "lexical", 10), ["a#0"]);
 
-    // Sin la opción no hay índice: error, no un vacío engañoso. Con re-rank
-    // la base va al esquema 4 por la región plana; sin re-rank, sigue en el
-    // 2, que leen binarios anteriores. Las dos con códigos de 1 bit: con
-    // más (lo que se elige por defecto a D = 8), el esquema es el 5.
+    // Sin la opción no hay índice: error, no un vacío engañoso. Toda base
+    // nueva es del esquema 6, con o sin índice, re-rank o más bits.
     let plain = Collection::create(Box::new(MemStorage::new()), CollectionOpts { code_bits: 1, ..opts(false) }).unwrap();
     put(&plain, "a", &["persistent lexical index"]);
     assert_eq!(plain.search_text("lexical", 10).err(), Some(Error::LexicalDisabled { base: 0 }));
     assert_eq!(search_text(&[&c, &plain], "lexical", 10).err(), Some(Error::LexicalDisabled { base: 1 }));
-    let schema = plain.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
-    assert_eq!(schema, 4u32.to_le_bytes());
-    let bare = Collection::create(Box::new(MemStorage::new()), CollectionOpts { rerank: false, code_bits: 1, ..opts(false) }).unwrap();
-    let schema = bare.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
-    assert_eq!(schema, 2u32.to_le_bytes());
-    for rerank in [true, false] {
-        let wide = Collection::create(Box::new(MemStorage::new()), CollectionOpts { rerank, code_bits: 2, ..opts(false) }).unwrap();
-        let schema = wide.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
-        assert_eq!(schema, 5u32.to_le_bytes(), "rerank={rerank}");
+    for (rerank, code_bits) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+        let o = CollectionOpts { rerank, code_bits, ..opts(false) };
+        let c = Collection::create(Box::new(MemStorage::new()), o).unwrap();
+        let schema = c.db().begin_read().get(0x01, b"schema").unwrap().unwrap();
+        assert_eq!(schema, 6u32.to_le_bytes(), "rerank={rerank} code_bits={code_bits}");
     }
 }

@@ -28,6 +28,11 @@ pub(crate) const NS_GRAPH: u8 = 0x0C;
 /// → exactamente `cap` bytes del array de int8.
 pub(crate) const NS_REGION: u8 = 0x0D;
 
+/// Rangos de ids por fuente (esquema 6): último id del rango (u64 BE) →
+/// `[source u32][primer id u64]`, LE. Sustituye a SOURCE_IDS: los fragmentos
+/// de una fuente reciben ids seguidos, así que basta un registro por fuente.
+pub(crate) const NS_SOURCE_RANGE: u8 = 0x0E;
+
 /// Cota superior exclusiva para recorrer un espacio entero cuyas claves
 /// miden como mucho `len` bytes: `[0xff; len + 1]` es mayor que cualquiera.
 pub(crate) fn upper(len: usize) -> alloc::vec::Vec<u8> {
@@ -151,6 +156,69 @@ pub(crate) fn decode_payload(v: &[u8]) -> Result<Payload> {
     })
 }
 
+/// PAYLOAD del esquema 6: `[inicio varint][fin varint][texto UTF-8]`. La
+/// fuente y el fragmento salen de SOURCE_RANGE. `None` si no hay nada que
+/// guardar (span `(0, 0)` y texto vacío): el fragmento no tiene registro.
+pub(crate) fn encode_text(span: (u64, u64), text: &str) -> Option<alloc::vec::Vec<u8>> {
+    if span == (0, 0) && text.is_empty() {
+        return None;
+    }
+    let mut v = alloc::vec![0u8; crate::varint::len(span.0) + crate::varint::len(span.1) + text.len()];
+    let a = crate::varint::write(&mut v, span.0);
+    let b = crate::varint::write(&mut v[a..], span.1);
+    v[a + b..].copy_from_slice(text.as_bytes());
+    Some(v)
+}
+
+/// Inverso de [`encode_text`]; sin registro, `((0, 0), "")`.
+pub(crate) fn decode_text(v: Option<&[u8]>) -> Result<((u64, u64), alloc::string::String)> {
+    const NS: u8 = NS_PAYLOAD;
+    let Some(v) = v else { return Ok(((0, 0), alloc::string::String::new())) };
+    let (start, a) = crate::varint::read(v).ok_or(Error::CorruptRecord { ns: NS })?;
+    let (end, b) = crate::varint::read(&v[a..]).ok_or(Error::CorruptRecord { ns: NS })?;
+    let text = core::str::from_utf8(&v[a + b..]).map_err(|_| Error::CorruptRecord { ns: NS })?;
+    if (start, end) == (0, 0) && text.is_empty() {
+        return Err(Error::CorruptRecord { ns: NS });
+    }
+    Ok(((start, end), text.into()))
+}
+
+/// SOURCE_RANGE: `[source u32][primer id u64]`, LE.
+pub(crate) fn encode_range(sid: u32, first: u64) -> [u8; 12] {
+    let mut v = [0u8; 12];
+    v[..4].copy_from_slice(&sid.to_le_bytes());
+    v[4..].copy_from_slice(&first.to_le_bytes());
+    v
+}
+
+pub(crate) fn decode_range(v: &[u8]) -> Result<(u32, u64)> {
+    const NS: u8 = NS_SOURCE_RANGE;
+    if v.len() != 12 {
+        return Err(Error::CorruptRecord { ns: NS });
+    }
+    Ok((le32(&v[..4], NS)?, le64(&v[4..], NS)?))
+}
+
+/// SOURCE_URI: `[source u32]`; en el esquema 6, si la fuente tiene
+/// fragmentos, `[source u32][último id u64]`, la clave de su SOURCE_RANGE.
+pub(crate) fn encode_uri(sid: u32, last: Option<u64>) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec::Vec::with_capacity(12);
+    v.extend_from_slice(&sid.to_le_bytes());
+    if let Some(l) = last {
+        v.extend_from_slice(&l.to_le_bytes());
+    }
+    v
+}
+
+pub(crate) fn decode_uri(v: &[u8]) -> Result<(u32, Option<u64>)> {
+    const NS: u8 = NS_SOURCE_URI;
+    match v.len() {
+        4 => Ok((le32(v, NS)?, None)),
+        12 => Ok((le32(&v[..4], NS)?, Some(le64(&v[4..], NS)?))),
+        _ => Err(Error::CorruptRecord { ns: NS }),
+    }
+}
+
 /// SOURCES: `[content_hash 32 B][indexed_at u64 LE][uri UTF-8]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceRecord {
@@ -247,6 +315,25 @@ mod tests {
         assert!(code_key(u16::MAX, u64::MAX).as_slice() < upper(10).as_slice());
         assert_eq!(parse_code_key(&code_key(7, 42)).unwrap(), (7, 42));
         assert_eq!(parse_source_chunk_key(&source_chunk_key(3, 4)).unwrap(), (3, 4));
+    }
+
+    #[test]
+    fn compact_records_roundtrip() {
+        assert_eq!(encode_text((0, 0), ""), None);
+        assert_eq!(decode_text(None).unwrap(), ((0, 0), "".into()));
+        for (span, text) in [((0, 0), "a"), ((3, 300), ""), ((u64::MAX, 1), "hola ñ")] {
+            let v = encode_text(span, text).unwrap();
+            assert_eq!(v.len(), crate::varint::len(span.0) + crate::varint::len(span.1) + text.len());
+            assert_eq!(decode_text(Some(&v)).unwrap(), (span, text.into()));
+        }
+        // Un registro vacío no se escribe nunca: leerlo es corrupción.
+        assert_eq!(decode_text(Some(&[0, 0])), Err(Error::CorruptRecord { ns: NS_PAYLOAD }));
+        assert_eq!(decode_text(Some(&[0x80])), Err(Error::CorruptRecord { ns: NS_PAYLOAD }));
+        assert_eq!(decode_range(&encode_range(7, 1 << 40)).unwrap(), (7, 1 << 40));
+        assert_eq!(decode_range(&[0; 11]), Err(Error::CorruptRecord { ns: NS_SOURCE_RANGE }));
+        assert_eq!(decode_uri(&encode_uri(3, None)).unwrap(), (3, None));
+        assert_eq!(decode_uri(&encode_uri(3, Some(9))).unwrap(), (3, Some(9)));
+        assert_eq!(decode_uri(&[0; 8]), Err(Error::CorruptRecord { ns: NS_SOURCE_URI }));
     }
 
     #[test]

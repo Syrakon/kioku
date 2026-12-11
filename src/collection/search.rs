@@ -618,8 +618,7 @@ impl Collection {
     }
 
     pub(crate) fn hit(&self, r: &ReadTxn<'_>, base: usize, id: u64, score: f32) -> Result<Hit> {
-        let p = r.get(NS_PAYLOAD, &id_key(id))?.ok_or(Error::CorruptRecord { ns: NS_PAYLOAD })?;
-        let p = decode_payload(&p)?;
+        let p = self.payload(r, id)?;
         let s = r.get(NS_SOURCES, &source_key(p.source))?.ok_or(Error::CorruptRecord { ns: NS_SOURCES })?;
         let s = decode_source(&s)?;
         Ok(Hit {
