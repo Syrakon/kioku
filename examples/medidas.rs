@@ -322,7 +322,7 @@ fn measure_queries(path: &Path, dim: usize, n: usize) -> R<()> {
     let t = Instant::now();
     let report = c.train(&TrainOpts::default())?;
     let train = t.elapsed();
-    let nprobe = default_nprobe(report.nlist);
+    let nprobe = default_nprobe(report.nlist, c.info().dim);
     println!("  N={n:>6} entrenar: {} (nlist {}, mayor lista {})", ms(train), report.nlist, report.largest_list);
     for probe in [8, nprobe] {
         let ivf = run_queries(&c, &counter, &queries, Some(probe))?;
@@ -625,7 +625,7 @@ fn measure_search(dim: usize, n: usize, rebuild: bool) -> R<()> {
     let nlist = c.list_sizes()?.len() as u32;
     let nprobe = match env_usize("KIOKU_NPROBE")? {
         Some(p) => u32::try_from(p).map_err(|_| Fail::Msg(format!("KIOKU_NPROBE fuera de rango: {p}")))?,
-        None => default_nprobe(nlist),
+        None => default_nprobe(nlist, c.info().dim),
     };
     let passes = env_usize("KIOKU_PASSES")?.unwrap_or(DEFAULT_PASSES).max(1);
     let opts = SearchOpts { k: K, min_score: None, nprobe: Some(nprobe), ef: None };

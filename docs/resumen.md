@@ -144,7 +144,9 @@ bases ociosas y luego su índice, en orden LRU.
 
 - **Objetivo original, cumplido:** recall ≥ 0,99 y ≥ 1.000 consultas/s a la
   vez en una base de 100.000. Se alcanza con `nprobe` = todas las listas
-  (0,994 a ~1.380). `nprobe` por defecto sigue en `nlist/6`.
+  (0,994 a ~1.380). `nprobe` por defecto sigue en `nlist/6` por debajo de
+  D = 768; desde ahí es `2·nlist/9`, porque a 768 (arxiv) el sexto daba
+  0,937 y con 71 de 316 listas da 0,952.
 - **Sin medir tras §15:** la RAM en el escenario de 1.000 bases, D = 768 y
   la primera búsqueda tras un commit (carga VECS entero).
 - **RAM con muchas bases abiertas:** los ~94 KiB fijos por base no los

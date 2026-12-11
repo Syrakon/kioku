@@ -315,7 +315,7 @@ impl Collection {
             let cs = self.hot.centroids(r.txn_id(), || {
                 Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)
             })?;
-            let nprobe = nprobe.unwrap_or_else(|| default_nprobe(nlist)).clamp(1, nlist);
+            let nprobe = nprobe.unwrap_or_else(|| default_nprobe(nlist, self.info.dim)).clamp(1, nlist);
             for l in cs.probe(qv, self.info.metric, nprobe as usize) {
                 let c = cs.get(usize::from(l));
                 let key = u32::from(l);

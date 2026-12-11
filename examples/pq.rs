@@ -410,7 +410,7 @@ fn run() -> R<()> {
     // Mismo nprobe por defecto que kioku (`ivf::default_nprobe`).
     let nprobe = match rest.first() {
         Some(s) => s.parse::<usize>().map_err(io("nprobe"))?,
-        None => b.nlist.div_ceil(6).max(8),
+        None => kioku::collection::ivf::default_nprobe(b.nlist as u32, d as u32) as usize,
     }
     .clamp(1, b.nlist);
     let scanned = (base.len() / d) as f64 * nprobe as f64 / b.nlist as f64;

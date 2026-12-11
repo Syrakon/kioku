@@ -146,7 +146,7 @@ fn ivf_recall(n: usize, dim: usize, queries: usize, nprobe: Option<u32>) -> (f64
          {queries} consultas plana {t_flat:?} / IVF {t_ivf:?}",
         report.nlist,
         report.largest_list,
-        nprobe.unwrap_or_else(|| default_nprobe(report.nlist))
+        nprobe.unwrap_or_else(|| default_nprobe(report.nlist, c.info().dim))
     );
     (hit as f64 / (10 * queries) as f64, report.nlist)
 }

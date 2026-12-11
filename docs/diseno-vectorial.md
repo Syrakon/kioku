@@ -365,9 +365,16 @@ mantenimiento escondido dentro de un `insert`.
   índice es plano y `count ≥ ivf_threshold`, o cuando `count` se ha
   duplicado desde el último entrenamiento. griu decide; kioku no entrena por
   su cuenta.
-- `nprobe` por defecto: `max(8, ⌈nlist / 6⌉)`, recortado a `nlist` (53 de
-  316 listas con 100.000 vectores). Fijado en la fase 5 con embeddings
-  reales; ver la fila de la fase 5 en §12.
+- `nprobe` por defecto (`ivf::default_nprobe(nlist, dim)`): `⌈nlist / 6⌉`
+  por debajo de D = 768 y `⌈2·nlist / 9⌉` desde ahí (`ivf::WIDE_DIM`),
+  nunca menos de 8 ni más que `nlist`. Con 100.000 vectores y 316 listas
+  son 53 y 71. El sexto se fijó en la fase 5 con MiniLM a D = 384 (ver la
+  fila de la fase 5 en §12). A D = 768 (arxiv) daba recall@10 0,937; con
+  71 listas da 0,952, a ~3.900 consultas/s frente a ~4.650 (p50 de 203 a
+  243 µs). Quien decide es el modelo de embeddings, no D: la base de
+  1536D (25.000 vectores, 158 listas) ya daba 0,967 con el sexto y pasa a
+  0,976 (~7.900 a ~6.900 consultas/s). Pero D es lo único que kioku sabe
+  del modelo.
 
 **Pregunta abierta para griu**: si preferís que el paso de plano a IVF sea
 automático al cruzar `ivf_threshold` dentro del `commit`, es poco código.
@@ -406,7 +413,7 @@ let hits = kioku::search(
     SearchOpts {
         k: 8,
         min_score: Some(0.55), // por debajo, no se devuelve
-        nprobe: None,          // None = max(8, nlist / 6); sin efecto en plano
+        nprobe: None,          // None = ivf::default_nprobe(nlist, dim); sin efecto en plano
     },
 )?;
 // hits: Vec<Hit { base, id, score, uri, chunk, span, text, content_hash, indexed_at }>

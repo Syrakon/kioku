@@ -107,13 +107,28 @@ impl Centroids {
     }
 }
 
-/// `nprobe` por defecto: un sexto de las listas, nunca menos de 8 (ni más
-/// que `nlist`). Fijado en la fase 5 con embeddings reales (MiniLM, D = 384,
-/// 100.000 vectores, `bench/rivales/`): 53 de 316 listas da recall@10 ≈ 0,95
-/// por encima de 1.000 consultas/s en un hilo. Más recall pide subir
-/// `SearchOpts::nprobe` a costa de velocidad (0,98 con 160).
-pub fn default_nprobe(nlist: u32) -> u32 {
-    nlist.div_ceil(6).max(8).min(nlist)
+/// Dimensión desde la que el `nprobe` por defecto sube a
+/// [`default_nprobe`]`(nlist, dim)` = ⌈2·nlist/9⌉.
+pub const WIDE_DIM: u32 = 768;
+
+/// `nprobe` por defecto: un sexto de las listas por debajo de
+/// [`WIDE_DIM`] y dos novenos desde ahí, nunca menos de 8 (ni más que
+/// `nlist`). Recall@10 con vectores reales en un hilo (`bench/rivales/`):
+///
+/// | D (datos) | vectores, listas | 1/6 | 2/9 |
+/// |---|---|---|---|
+/// | 128 | 100.000, 316 | 0,970 (53) | |
+/// | 384 (MiniLM) | 100.000, 316 | 0,947 (53) | |
+/// | 768 (arxiv) | 100.000, 316 | 0,937 (53) | 0,952 (71) |
+/// | 1536 | 25.000, 158 | 0,967 (27) | 0,976 (36) |
+///
+/// Lo que manda es el modelo de embeddings, no D: a 1536 el sexto ya
+/// bastaba. Pero D es lo único que kioku sabe del modelo, y a 768 el sexto
+/// se quedaba por debajo de 0,95. Más recall pide subir `SearchOpts::nprobe`
+/// a costa de velocidad.
+pub fn default_nprobe(nlist: u32, dim: u32) -> u32 {
+    let wanted = if dim >= WIDE_DIM { (2 * u64::from(nlist)).div_ceil(9) as u32 } else { nlist.div_ceil(6) };
+    wanted.max(8).min(nlist)
 }
 
 /// k-means de Lloyd sobre una muestra de vectores int8 (espacio rotado,
@@ -199,12 +214,22 @@ mod tests {
 
     #[test]
     fn default_nprobe_bounds() {
-        assert_eq!(default_nprobe(1), 1);
-        assert_eq!(default_nprobe(8), 8);
-        assert_eq!(default_nprobe(48), 8);
-        assert_eq!(default_nprobe(64), 11);
-        assert_eq!(default_nprobe(316), 53);
-        assert_eq!(default_nprobe(4096), 683);
+        for dim in [128, 384, 767] {
+            assert_eq!(default_nprobe(1, dim), 1);
+            assert_eq!(default_nprobe(8, dim), 8);
+            assert_eq!(default_nprobe(48, dim), 8);
+            assert_eq!(default_nprobe(64, dim), 11);
+            assert_eq!(default_nprobe(316, dim), 53);
+            assert_eq!(default_nprobe(4096, dim), 683);
+        }
+        for dim in [WIDE_DIM, 1536, 32768] {
+            assert_eq!(default_nprobe(1, dim), 1);
+            assert_eq!(default_nprobe(8, dim), 8);
+            assert_eq!(default_nprobe(36, dim), 8);
+            assert_eq!(default_nprobe(64, dim), 15);
+            assert_eq!(default_nprobe(316, dim), 71);
+            assert_eq!(default_nprobe(4096, dim), 911);
+        }
     }
 
     /// Tres nubes separadas: k-means con k = 3 tiene que encontrar un
