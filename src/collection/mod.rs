@@ -37,6 +37,8 @@ use crate::{Error, Result, Storage};
 use records::*;
 
 pub use budget::Budget;
+#[cfg(feature = "std")]
+pub use compact::COMPACT_SUFFIX;
 pub use hybrid::{search_hybrid, HybridOpts};
 pub use lexical::search_text;
 pub use search::search;

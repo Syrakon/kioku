@@ -603,7 +603,9 @@ grande de lo que sus datos justifican.
 
 **Cómo se arregla:** volcando y recargando. `scan` sobre cada espacio de claves,
 crear una base nueva, reinsertar. En una colección lo hace
-`Collection::compact_into`. No hay compactación en línea.
+`Collection::compact_file(path, engine)`, con la base cerrada: la copia y la
+sustituye de forma atómica. `Collection::compact_into` copia a otro
+almacenamiento sin tocar el original. No hay compactación en línea.
 
 ### 6.4 Sospecha de manipulación
 

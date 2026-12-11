@@ -589,8 +589,18 @@ se sella con la transacción de la copia, que numera las suyas desde el
 principio. Copia también los espacios
 `0x40..=0x7F` de quien integra, y falla con `CatalogInUse` si la base tiene
 catálogo (índices de inro, espacios reclamados), que no sabe rehacer.
-Sustituir el fichero es cosa de quien llama: cerrar, renombrar y reabrir. No
-es compactación en línea: mientras dura, ocupan las dos bases. Medido tras
+No es compactación en línea: mientras dura, ocupan las dos bases.
+
+**`Collection::compact_file(path, engine)`** lo hace en su sitio sobre un
+fichero, que es el uso normal tras `train`. La base tiene que estar cerrada
+(`AlreadyOpen` si sigue abierta en este proceso; otro proceso que la tenga
+abierta perdería sus escrituras). Copia a `path` + `COMPACT_SUFFIX`
+(`.compacting`) junto a ella, conservando su página y su cifrado; hace
+`fsync` del temporal; lo renombra sobre `path`; hace `fsync` del directorio
+(en Unix) y la devuelve abierta. Tras un corte en cualquier punto, en `path`
+queda la base vieja o la copia, enteras. Si la copia falla, el temporal se
+borra y `path` no cambia. Un temporal que haya quedado de una llamada
+cortada se borra al empezar. Medido tras
 `train` a 100.000 vectores sin texto, en ~1 s:
 
 | D | antes | copia |
@@ -674,6 +684,7 @@ impl Collection {
     pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport>;  // TrainNeedsVectors sin int8
     pub fn train_advised(&self) -> Result<bool>;
     pub fn compact_into(&self, storage: Box<dyn Storage>, engine: Options) -> Result<Collection>;  // CatalogInUse
+    pub fn compact_file(path: &Path, engine: Options) -> Result<Collection>;  // AlreadyOpen, CatalogInUse; std
     pub fn list_sizes(&self) -> Result<Vec<u64>>;
     pub fn stats(&self) -> Result<Stats>;
     pub fn check(&self) -> Result<bool>;

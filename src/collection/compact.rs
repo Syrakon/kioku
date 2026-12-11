@@ -8,6 +8,9 @@
 //! en orden de clave a una base vacía deja cada espacio de claves en hojas
 //! llenas, una tras otra. Solo queda libre la raíz vacía que escribe
 //! `Db::create` y que la copia sustituye: una página.
+//!
+//! `Collection::compact_file` hace lo mismo sobre un fichero y lo sustituye
+//! por la copia de forma atómica.
 
 use std::vec::Vec;
 
@@ -87,5 +90,74 @@ impl Collection {
         tx.commit()?;
         drop(r);
         Collection::from_db(db)
+    }
+}
+
+/// Sufijo del fichero temporal de [`Collection::compact_file`], junto a la
+/// base.
+#[cfg(feature = "std")]
+pub const COMPACT_SUFFIX: &str = ".compacting";
+
+#[cfg(feature = "std")]
+impl Collection {
+    /// Compacta la base del fichero `path` en su sitio y la devuelve abierta:
+    /// [`compact_into`](Self::compact_into) a un temporal junto a ella, que
+    /// sustituye a la original con un renombrado atómico. Tras un corte en
+    /// cualquier punto, en `path` queda la base vieja entera o la copia
+    /// entera, nunca una a medias.
+    ///
+    /// La base no puede estar abierta: en este proceso `FileStorage` lo
+    /// impide (`AlreadyOpen`), pero otro proceso que la tenga abierta
+    /// seguiría escribiendo en el fichero viejo, ya sin nombre, y perdería
+    /// esas escrituras. `engine` es con lo que se abre (cifrado, caché); la
+    /// copia conserva su página y su cifrado. Para cambiarlos está
+    /// `compact_into`.
+    ///
+    /// El temporal es `path` más [`COMPACT_SUFFIX`]. Si existe de antes, es
+    /// el resto de una llamada que se cortó y se borra. Si la copia falla,
+    /// también se borra y `path` no cambia. Mientras dura, ocupan las dos.
+    pub fn compact_file(path: &std::path::Path, engine: Options) -> Result<Collection> {
+        use crate::storage::{map_io, FileStorage};
+        use std::sync::Arc;
+
+        // La ruta real: renombrar sobre un enlace simbólico lo sustituiría
+        // a él, no a la base.
+        let path = path.canonicalize().map_err(map_io)?;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Error::Io(crate::IoError::NotFound));
+        };
+        let mut tmp_name = name.to_os_string();
+        tmp_name.push(COMPACT_SUFFIX);
+        let tmp = dir.join(tmp_name);
+
+        let src = Collection::open_with(Box::new(FileStorage::open(&path)?), engine)?;
+        let page_size = src.db.begin_write()?.page_size();
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(map_io(e)),
+        }
+        let copied = (|| {
+            let out = Arc::new(FileStorage::open(&tmp)?);
+            drop(src.compact_into(Box::new(Arc::clone(&out)), Options { page_size, ..engine })?);
+            // Con `Sync::Never` el commit no llega a disco: antes de que el
+            // temporal sustituya a la base, tiene que estar entero.
+            out.sync()
+        })();
+        drop(src);
+        if let Err(e) = copied {
+            // El error que importa es el de la copia. Si el temporal tampoco
+            // se puede borrar, lo borra la próxima llamada, antes de copiar.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, &path).map_err(map_io)?;
+        // El renombrado vive en el directorio: sin su `fsync`, un corte
+        // puede devolver el nombre a la base vieja. En Windows no hay
+        // `fsync` de directorio: el renombrado es atómico, pero un corte
+        // justo después puede devolver la base vieja, que sigue entera.
+        #[cfg(unix)]
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(map_io)?;
+        Collection::open_with(Box::new(FileStorage::open(&path)?), engine)
     }
 }

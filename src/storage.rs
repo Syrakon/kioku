@@ -52,6 +52,8 @@ pub trait Storage: Send + Sync {
 
 #[cfg(feature = "std")]
 pub use imp_std::{Fault, FaultStorage, FileStorage, MemStorage};
+#[cfg(feature = "std")]
+pub(crate) use imp_std::map_io;
 
 #[cfg(feature = "std")]
 mod imp_std {
@@ -96,7 +98,7 @@ mod imp_std {
         }
     }
 
-    fn map_io(e: std::io::Error) -> Error {
+    pub(crate) fn map_io(e: std::io::Error) -> Error {
         use std::io::ErrorKind as K;
         Error::Io(match e.kind() {
             K::NotFound => IoError::NotFound,

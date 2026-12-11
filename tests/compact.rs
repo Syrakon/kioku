@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use kioku::collection::{required_page_size, DEFAULT_CACHE_PAGES, DEFAULT_SEED};
 use kioku::quant::{int8, Rotation};
-use kioku::storage::MemStorage;
+use kioku::collection::COMPACT_SUFFIX;
+use kioku::storage::{FileStorage, MemStorage};
 use kioku::{Chunk, Collection, CollectionOpts, Error, IndexDef, IndexKind, Metric, Options, SearchOpts, SourceRef, Storage, TrainOpts};
 
 mod legacy;
@@ -251,4 +252,94 @@ fn a_base_with_a_catalog_is_not_copied() {
     let def = IndexDef { id: 1, name: "integrator", version: 1, ns: 0x40, unique: false, extract: first_byte };
     c.db().define_index(def).unwrap();
     assert_eq!(c.compact_into(Box::new(MemStorage::new()), Options::default()).err(), Some(Error::CatalogInUse));
+}
+
+/// Directorio propio de un test, vacío.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("kioku-compact-{}-{name}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn tmp_of(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap().to_os_string();
+    name.push(COMPACT_SUFFIX);
+    path.with_file_name(name)
+}
+
+/// En su sitio: el fichero encoge, responde igual, no queda temporal, y un
+/// temporal de una llamada cortada se pisa.
+#[test]
+fn compact_file_replaces_the_base_in_place() {
+    let mut g = Gen(17);
+    let rows = g.rows(2000, 20);
+    let queries = g.rows(10, 20);
+    let s = Arc::new(MemStorage::new());
+    let c = churned(&s, &rows);
+    let dir = scratch("in-place");
+    let path = dir.join("base.kioku");
+    std::fs::write(&path, s.snapshot()).unwrap();
+    std::fs::write(tmp_of(&path), vec![7u8; 1 << 20]).unwrap();
+    let before = std::fs::metadata(&path).unwrap().len();
+
+    let copy = Collection::compact_file(&path, engine(required_page_size(D as u32))).unwrap();
+    assert!(copy.check().unwrap());
+    same_answers(&c, &copy, &queries);
+    assert!(!tmp_of(&path).exists());
+    let after = std::fs::metadata(&path).unwrap().len();
+    assert!(after < before, "{after} frente a {before}");
+    drop(copy);
+    let copy = Collection::open(Box::new(FileStorage::open(&path).unwrap())).unwrap();
+    same_answers(&c, &copy, &queries);
+    drop(copy);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Abierta en este proceso no se toca; con catálogo, la copia falla, el
+/// temporal se borra y la base queda igual.
+#[test]
+fn compact_file_leaves_the_base_alone_when_it_cannot_copy() {
+    let dir = scratch("refused");
+    let path = dir.join("base.kioku");
+    let c = Collection::create(Box::new(FileStorage::open(&path).unwrap()), CollectionOpts::new("m", D as u32, Metric::Cosine)).unwrap();
+    insert(&c, "a", &Gen(19).rows(50, 5));
+    assert_eq!(Collection::compact_file(&path, engine(required_page_size(D as u32))).err(), Some(Error::AlreadyOpen));
+
+    let def = IndexDef { id: 1, name: "integrator", version: 1, ns: 0x40, unique: false, extract: first_byte };
+    c.db().define_index(def).unwrap();
+    drop(c);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(Collection::compact_file(&path, engine(required_page_size(D as u32))).err(), Some(Error::CatalogInUse));
+    assert!(!tmp_of(&path).exists());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// La copia conserva la página y el cifrado de la base.
+#[cfg(feature = "encryption")]
+#[test]
+fn compact_file_keeps_page_and_encryption() {
+    let dir = scratch("encrypted");
+    let path = dir.join("base.kioku");
+    let key = Some(kioku::Encryption { key: [5; 32], algorithm: kioku::Algorithm::XChaCha20Poly1305 });
+    let e = Options { encryption: key, ..engine(8192) };
+    let rows = Gen(23).rows(300, 6);
+    {
+        let c = Collection::create_with(Box::new(FileStorage::open(&path).unwrap()), CollectionOpts::new("m", D as u32, Metric::Cosine), e).unwrap();
+        insert(&c, "a", &rows);
+        c.train(&TrainOpts { index: IndexKind::Ivf, nlist: Some(4), ..TrainOpts::default() }).unwrap();
+    }
+    // Se abre con otra página pedida: la copia se queda con la de la base.
+    let copy = Collection::compact_file(&path, Options { page_size: 4096, ..e }).unwrap();
+    assert!(copy.check().unwrap());
+    assert_eq!(copy.db().begin_write().unwrap().page_size(), 8192);
+    drop(copy);
+    assert!(Collection::open(Box::new(FileStorage::open(&path).unwrap())).is_err());
+    let copy = Collection::open_with(Box::new(FileStorage::open(&path).unwrap()), e).unwrap();
+    assert_eq!(copy.stats().unwrap().count, 300);
+    drop(copy);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
