@@ -104,6 +104,19 @@ pub(crate) fn meta(r: &ReadTxn<'_>) -> Result<Option<GraphMeta>> {
     r.get(NS_META, M_GRAPH)?.map(|v| GraphMeta::decode(&v)).transpose()
 }
 
+/// Sella el grafo copiado por `compact_into` con la transacción de la copia.
+/// `generation` es el `txn_id` del `train` que lo construyó, y una copia
+/// numera sus transacciones desde el principio: con el número de origen,
+/// `check` lo daría por posterior a la base, y la caché preferiría el grafo
+/// copiado a uno entrenado después en la copia.
+pub(crate) fn restamp(tx: &mut WriteTxn<'_>) -> Result<()> {
+    let Some(v) = tx.get(NS_META, M_GRAPH)? else {
+        return Ok(());
+    };
+    let m = GraphMeta { generation: tx.txn_id(), ..GraphMeta::decode(&v)? };
+    tx.put(NS_META, M_GRAPH, &m.encode())
+}
+
 /// Margen de la cota de error de la estimación con 4 bits, en desviaciones
 /// típicas: un candidato se lee del árbol mientras su estimación más este
 /// margen pueda superar al `k`-ésimo exacto. El error de redondeo por

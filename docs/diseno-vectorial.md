@@ -578,6 +578,29 @@ la cola, así que `reclaim_tail` no las recupera. Las escrituras posteriores
 las reutilizan. En el esquema 1 la lista iba en VECS, y entrenar reescribía
 también todos los int8: el fichero casi se duplicaba.
 
+**`Collection::compact_into(storage, engine)`** recupera esas páginas: copia
+una instantánea de la base, espacio de claves a espacio de claves y en orden
+de clave, a un almacenamiento vacío, y la devuelve abierta. Cada espacio
+queda en hojas llenas y la única página libre es la raíz vacía de
+`Db::create`. `engine` puede cambiar la página o el cifrado: la región
+plana se reparte con la capacidad nueva. Lo demás pasa tal cual, también
+VECS y los registros completos de los esquemas 2 a 5; el registro del grafo
+se sella con la transacción de la copia, que numera las suyas desde el
+principio. Copia también los espacios
+`0x40..=0x7F` de quien integra, y falla con `CatalogInUse` si la base tiene
+catálogo (índices de inro, espacios reclamados), que no sabe rehacer.
+Sustituir el fichero es cosa de quien llama: cerrar, renombrar y reabrir. No
+es compactación en línea: mientras dura, ocupan las dos bases. Medido tras
+`train` a 100.000 vectores sin texto, en ~1 s:
+
+| D | antes | copia |
+|---|---|---|
+| 384 (1 bit) | 541 B | 467 B |
+| 768 (1 bit) | 1.031 B | 907 B |
+
+Con el mismo recall y las mismas consultas por segundo. A D = 768 se van
+también ~50 B por vector de hojas medio llenas.
+
 El magic del fichero ya distingue kioku de inro (`"KIOKUDB\x01"`). La
 versión de esquema de la colección va en META (`schema = 2`), aparte de la
 versión de formato del motor. El esquema 1 guardaba la lista en el valor de
@@ -650,6 +673,7 @@ impl Collection {
     pub fn search(&self, query: &[f32], opts: &SearchOpts) -> Result<Vec<Hit>>;
     pub fn train(&self, opts: &TrainOpts) -> Result<TrainReport>;  // TrainNeedsVectors sin int8
     pub fn train_advised(&self) -> Result<bool>;
+    pub fn compact_into(&self, storage: Box<dyn Storage>, engine: Options) -> Result<Collection>;  // CatalogInUse
     pub fn list_sizes(&self) -> Result<Vec<u64>>;
     pub fn stats(&self) -> Result<Stats>;
     pub fn check(&self) -> Result<bool>;

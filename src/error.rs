@@ -257,6 +257,10 @@ pub enum Error {
     /// `Collection::train` necesita los vectores int8 guardados: la colección
     /// está vacía o se creó sin re-rank (`diseno-vectorial.md` §4.3).
     TrainNeedsVectors,
+    /// `Collection::compact_into` sobre una base con catálogo (índices o
+    /// espacios reclamados por otra capa, como ojime): la copia no sabe
+    /// rehacerlo, y copiar sin él dejaría índices incompletos.
+    CatalogInUse,
     /// Búsqueda léxica en una base creada sin índice léxico
     /// (`CollectionOpts::lexical`). `base` es su posición en la lista.
     LexicalDisabled { base: u32 },

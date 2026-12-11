@@ -12,6 +12,7 @@
 
 mod budget;
 mod check;
+mod compact;
 mod fragment;
 pub mod graph;
 mod hot;
@@ -369,7 +370,11 @@ impl Collection {
     }
 
     pub fn open_with(storage: Box<dyn Storage>, engine: Options) -> Result<Self> {
-        let db = Db::open(storage, engine)?;
+        Self::from_db(Db::open(storage, engine)?)
+    }
+
+    /// La colección que guarda `db`, ya abierta.
+    fn from_db(db: Db) -> Result<Self> {
         let r = db.begin_read();
         let get = |k: &[u8]| r.get(NS_META, k)?.ok_or(Error::NotACollection);
         let schema = decode_u32(&get(M_SCHEMA)?, NS_META)?;

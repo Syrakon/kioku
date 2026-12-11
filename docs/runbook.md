@@ -602,7 +602,8 @@ alcanza, y `reclaim_tail` tampoco (no están en la cola).
 grande de lo que sus datos justifican.
 
 **Cómo se arregla:** volcando y recargando. `scan` sobre cada espacio de claves,
-crear una base nueva, reinsertar. No hay compactación en línea.
+crear una base nueva, reinsertar. En una colección lo hace
+`Collection::compact_into`. No hay compactación en línea.
 
 ### 6.4 Sospecha de manipulación
 
