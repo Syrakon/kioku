@@ -1,0 +1,15 @@
+[package]
+name = "paskiz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Embedding compression with loss bounded by search recall, measured against milestones from x2 to x30."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Como en kioku: sin `unsafe` y sin dependencias. Bitpacking, cuantización y
+# medida se escriben a mano.
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
