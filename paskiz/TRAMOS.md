@@ -142,6 +142,17 @@ Fichero principal, recall@10 contra float32 exacto:
 | 1M | 3,00 | 305,01 | x10,07 | 0,9522 |
 | **1M** | **2,75** | **280,98** | **x10,93** | **0,9441** |
 
+A 10M, con Cohere `wikipedia-2023-11-embed-multilingual-v3` (en, 1024D): base
+de los 100 primeros parquet, 1.000 consultas de `en/0400.parquet` y
+entrenamiento con 20k (`examples/escala.rs`, que lee la base por bloques). Es
+otro dataset y otra dimensión que la fila de 1M, así que la diferencia de
+recall no es solo por el tamaño.
+
+| Base | Bits/dim | B/vector con hash y modelo | Ratio | Recall@10 |
+|---|---|---|---|---|
+| 10M | 3,00 | 400,20 | x10,23 | 0,9423 |
+| 10M | 2,75 | 368,18 | x11,12 | 0,9373 |
+
 Los restos de todos los vectores ocupan ~2.170 B por vector: con ellos el
 total vuelve a x1,25. Solo compensa guardarlos para los que no se regeneran.
 
@@ -161,7 +172,7 @@ restos antes de migrar, o se recalcula todo y los vectores nuevos pasan a ser
 los originales.
 
 Con 10 bases de 100M, recalcular una base a ~23 ms por fragmento tarda unos
-27 días en la RTX 3060. Falta medir el recall por encima de 1M y repetir la
+27 días en la RTX 3060. Falta medir el recall por encima de 10M y repetir la
 prueba con el codificador de griu, que es un LLM nuevo.
 
 ## Líneas

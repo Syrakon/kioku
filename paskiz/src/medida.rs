@@ -23,34 +23,70 @@ pub fn normaliza(datos: &mut [f32], dim: usize) {
     }
 }
 
-fn mejores(base: &[f32], q: &[f32], dim: usize, k: usize) -> Vec<u32> {
-    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
-    for (i, v) in base.chunks_exact(dim).enumerate() {
-        let s = punto(q, v);
-        if top.len() < k || top.last().is_some_and(|e| s > e.0) {
-            let p = top.partition_point(|e| e.0 >= s);
-            top.insert(p, (s, i as u32));
-            top.truncate(k);
+/// Los `k` mejores de una consulta, de mayor a menor producto escalar.
+#[derive(Clone)]
+struct Mejores { k: usize, top: Vec<(f32, u32)> }
+
+impl Mejores {
+    fn mira(&mut self, q: &[f32], bloque: &[f32], dim: usize, inicio: usize) {
+        for (i, v) in bloque.chunks_exact(dim).enumerate() {
+            let s = punto(q, v);
+            if self.top.len() < self.k || self.top.last().is_some_and(|e| s > e.0) {
+                let p = self.top.partition_point(|e| e.0 >= s);
+                self.top.insert(p, (s, (inicio + i) as u32));
+                self.top.truncate(self.k);
+            }
         }
     }
-    top.into_iter().map(|e| e.1).collect()
+}
+
+/// Vectores de la base que se comparan con todas las consultas de un hilo
+/// antes de pasar a los siguientes: 256 a 1024D son 1 MB, que cabe en la
+/// caché L2, y así la base se lee de memoria una vez por hilo y no una vez
+/// por consulta.
+const TESELA: usize = 256;
+
+/// Top-k exacto por producto escalar sobre una base que llega por bloques,
+/// para bases que no caben en memoria. Los ids son la posición global.
+pub struct TopK<'a> { consultas: &'a [f32], dim: usize, mejores: Vec<Mejores>, vistos: usize }
+
+impl<'a> TopK<'a> {
+    pub fn new(consultas: &'a [f32], dim: usize, k: usize) -> Result<Self, Error> {
+        let nq = filas(consultas, dim)?;
+        Ok(TopK { consultas, dim, mejores: vec![Mejores { k, top: Vec::with_capacity(k + 1) }; nq], vistos: 0 })
+    }
+
+    /// Añade el bloque siguiente de la base, que va detrás de los ya vistos.
+    /// Reparte las consultas entre todos los hilos.
+    pub fn acumula(&mut self, bloque: &[f32]) -> Result<(), Error> {
+        let (dim, inicio) = (self.dim, self.vistos);
+        let n = filas(bloque, dim)?;
+        if inicio + n > u32::MAX as usize { return Err(Error::Formato("más de u32::MAX vectores")); }
+        let nq = self.mejores.len();
+        let hilos = crate::hilos().clamp(1, nq.max(1));
+        let trozo = nq.div_ceil(hilos).max(1);
+        thread::scope(|s| {
+            let hs: Vec<_> = self.mejores.chunks_mut(trozo).zip(self.consultas.chunks(trozo * dim)).map(|(ms, qs)| s.spawn(move || {
+                for (t, tesela) in bloque.chunks(TESELA * dim).enumerate() {
+                    for (m, q) in ms.iter_mut().zip(qs.chunks_exact(dim)) { m.mira(q, tesela, dim, inicio + t * TESELA); }
+                }
+            })).collect();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| Error::Hilo))
+        })?;
+        self.vistos += n;
+        Ok(())
+    }
+
+    pub fn fin(self) -> Vec<Vec<u32>> { self.mejores.into_iter().map(|m| m.top.into_iter().map(|e| e.1).collect()).collect() }
 }
 
 /// Los `k` vectores de `base` con mayor producto escalar con cada consulta,
 /// de mayor a menor. Reparte las consultas entre todos los hilos.
 pub fn top_k(base: &[f32], consultas: &[f32], dim: usize, k: usize) -> Result<Vec<Vec<u32>>, Error> {
     filas(base, dim)?;
-    let nq = filas(consultas, dim)?;
-    let hilos = crate::hilos().clamp(1, nq.max(1));
-    let trozo = nq.div_ceil(hilos).max(1) * dim;
-    thread::scope(|s| {
-        let hs: Vec<_> = consultas.chunks(trozo)
-            .map(|qs| s.spawn(move || qs.chunks_exact(dim).map(|q| mejores(base, q, dim, k)).collect::<Vec<_>>()))
-            .collect();
-        let mut out = Vec::with_capacity(nq);
-        for h in hs { out.extend(h.join().map_err(|_| Error::Hilo)?); }
-        Ok(out)
-    })
+    let mut t = TopK::new(consultas, dim, k)?;
+    t.acumula(base)?;
+    Ok(t.fin())
 }
 
 /// Fracción de los `k` primeros de `verdad` que aparecen en los `k` primeros
@@ -115,6 +151,22 @@ mod tests {
         let base = [1.0, 0.0, 0.0, 1.0, 0.7, 0.7, -1.0, 0.0];
         let q = [1.0, 0.1, 0.0, 1.0];
         assert_eq!(top_k(&base, &q, 2, 2).unwrap(), vec![vec![0, 2], vec![1, 2]]);
+    }
+
+    #[test]
+    fn por_bloques_da_lo_mismo_que_de_una_vez() {
+        let dim = 4;
+        let base: Vec<f32> = (0..dim * 1000).map(|i| ((i as f32) * 0.71).sin()).collect();
+        let q: Vec<f32> = (0..dim * 7).map(|i| ((i as f32) * 1.3).cos()).collect();
+        let mut t = TopK::new(&q, dim, 5).unwrap();
+        for b in base.chunks(dim * 333) { t.acumula(b).unwrap(); }
+        let mut ref_ = Vec::new();
+        for q in q.chunks_exact(dim) {
+            let mut v: Vec<(f32, u32)> = base.chunks_exact(dim).enumerate().map(|(i, b)| (punto(q, b), i as u32)).collect();
+            v.sort_by(|a, b| b.0.total_cmp(&a.0));
+            ref_.push(v.iter().take(5).map(|e| e.1).collect::<Vec<_>>());
+        }
+        assert_eq!(t.fin(), ref_);
     }
 
     #[test]
