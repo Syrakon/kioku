@@ -29,11 +29,21 @@ pub struct Pca {
     /// Bits de cada componente, en orden de varianza decreciente.
     bits: Vec<u8>,
     /// Filas de la rotación de las componentes con bits, en ese orden.
+    /// Redondeadas al entrenar a enteros de 16 bits ([`a_i16`]), que es como
+    /// van en el modelo.
     rot: Vec<f32>,
     /// Niveles y umbrales de cada componente con bits, seguidos.
     niveles: Vec<Vec<f32>>,
     umbrales: Vec<Vec<f32>>,
 }
+
+/// Un elemento de la rotación, que está en [-1, 1], en coma fija. A igual
+/// tamaño que bf16 el error es mucho menor: casi todos rondan 1/√dim.
+#[inline]
+fn a_i16(x: f32) -> i16 { (x * i16::MAX as f32).round() as i16 }
+
+#[inline]
+fn de_i16(x: i16) -> f32 { x as f32 / i16::MAX as f32 }
 
 /// Reparte `presupuesto` bits entre componentes de varianza `var`, de mayor a
 /// menor, con un máximo de 8 por componente.
@@ -64,7 +74,7 @@ impl Pca {
         let (var, vec) = eig::simetrica(&cov, dim)?;
         let bits = reparte(&var, presupuesto);
         let activas: Vec<usize> = (0..dim).filter(|&i| bits[i] > 0).collect();
-        let rot: Vec<f32> = activas.iter().flat_map(|&i| vec[i * dim..(i + 1) * dim].iter().map(|&x| x as f32)).collect();
+        let rot: Vec<f32> = activas.iter().flat_map(|&i| vec[i * dim..(i + 1) * dim].iter().map(|&x| de_i16(a_i16(x as f32)))).collect();
         // Proyección de los datos de entrenamiento sobre cada componente activa.
         let mut col = vec![0f32; n];
         let (mut niveles, mut umbrales) = (Vec::new(), Vec::new());
@@ -85,7 +95,7 @@ impl Pca {
         let bits = r.bytes(dim)?.to_vec();
         if bits.iter().any(|&b| b > 8) { return Err(Error::Formato("más de 8 bits en una componente")); }
         let activas = bits.iter().filter(|&&b| b > 0).count();
-        let rot = r.f32s(activas * dim)?;
+        let rot = r.bytes(2 * activas * dim)?.as_chunks::<2>().0.iter().map(|c| de_i16(i16::from_le_bytes(*c))).collect();
         let niveles: Vec<Vec<f32>> = bits.iter().filter(|&&b| b > 0).map(|&b| r.f32s(1 << b)).collect::<Result<_, _>>()?;
         if r.pos != m.len() { return Err(Error::Formato("bytes de más en el modelo PCA")); }
         let umbrales = niveles.iter().map(|c| medios(c)).collect();
@@ -148,7 +158,7 @@ impl Codec for Pca {
         let mut m = (self.presupuesto as u32).to_le_bytes().to_vec();
         m.extend(self.media.iter().flat_map(|x| x.to_le_bytes()));
         m.extend_from_slice(&self.bits);
-        m.extend(self.rot.iter().flat_map(|x| x.to_le_bytes()));
+        m.extend(self.rot.iter().flat_map(|x| a_i16(*x).to_le_bytes()));
         for c in &self.niveles { m.extend(c.iter().flat_map(|x| x.to_le_bytes())); }
         m
     }

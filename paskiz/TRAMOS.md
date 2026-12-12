@@ -17,8 +17,8 @@ hay que pasar:
 | x10 | objetivo mínimo | 307,2 | 307 |
 | x16 | objetivo máximo | 192 | 192 |
 
-Sin pérdida, el techo es x1,21. En arxiv 768D la entropía es de 26,5 bits por
-dimensión, porque los 23 bits de mantisa son ruido.
+Sin pérdida y en un solo fichero, el techo es ~x1,30: los bits bajos de la
+mantisa son ruido. Para x10 sin perder bits, ver «Dos capas» más abajo.
 
 Para medir:
 
@@ -119,6 +119,50 @@ Lo que se probó y no dio nada:
 - 4 o 5 bits altos con modelo en lugar de 3. Por debajo del bit más alto, la
   mantisa del residuo es uniforme.
 - Entrenar con 100k vectores en lugar de 20k (24,667 frente a 24,678 en S1).
+
+## Dos capas: x10 sin perder la precisión (2026-12-12)
+
+La línea sin pérdida de un solo fichero no pasa de x1,30. Para llegar a x10
+sin perder bits, `src/capas.rs` separa lo que se busca de lo que solo hace
+falta para recuperar el original:
+
+- **Fichero principal:** la huella del codificador y, por cada vector, el
+  código PCA y 16 B del SHA-256 de sus float32.
+- **Regeneración:** el texto, que kioku ya guarda, pasado por el mismo
+  codificador da el vector idéntico, y el hash lo confirma. No ocupa disco.
+- **Fichero de restos:** solo los vectores que no se regeneran exactos,
+  codificados sin pérdida sobre el error de la capa principal.
+
+Fichero principal, recall@10 contra float32 exacto:
+
+| Base | Bits/dim | B/vector con hash y modelo | Ratio | Recall@10 |
+|---|---|---|---|---|
+| 100k | 2,85 | 299,94 | x10,24 | 0,9415 |
+| 100k | 2,75 | 289,80 | x10,60 | 0,9387 |
+| 1M | 3,00 | 305,01 | x10,07 | 0,9522 |
+| **1M** | **2,75** | **280,98** | **x10,93** | **0,9441** |
+
+Los restos de todos los vectores ocupan ~2.170 B por vector: con ellos el
+total vuelve a x1,25. Solo compensa guardarlos para los que no se regeneran.
+
+Regeneración con un codificador real, `jina-embeddings-v2-base-code` (768D) en
+ollama 0.32.13, sobre 1.000 fragmentos de ~1 KB (`examples/regenera.rs`):
+
+| Recalculado con | Idénticos | Restos B/vector | Total |
+|---|---|---|---|
+| GPU (RTX 3060, controlador 620.73.04), recargando el modelo y en otro orden | 100 % | 0 | **x10,97** |
+| CPU | 0 % | 2.053,57 | x1,32 |
+
+Con 200 fragmentos, la CPU con 2, 4 o 7 hilos y lotes de 1 u 8 también dio el
+100 % contra sí misma. **CPU y GPU no coinciden en ningún vector**, así que la
+huella (pesos, dispositivo, controlador y programa) es parte del formato. Un
+cambio de cualquiera se trata como un cambio de codificador: o se guardan los
+restos antes de migrar, o se recalcula todo y los vectores nuevos pasan a ser
+los originales.
+
+Con 10 bases de 100M, recalcular una base a ~23 ms por fragmento tarda unos
+27 días en la RTX 3060. Falta medir el recall por encima de 1M y repetir la
+prueba con el codificador de griu, que es un LLM nuevo.
 
 ## Líneas
 

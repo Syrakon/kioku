@@ -6,19 +6,22 @@
 //! múltiplos de reducción frente a float32 por los que hay que ir pasando:
 //! x2, x4, x6 y x8 de camino; x10 es el objetivo mínimo y x16 el máximo.
 //!
-//! Sin pérdida no se pasa de x1,21: en arxiv 768D la mantisa de float32 es
-//! ruido casi puro. La pérdida se permite y se vigila en la búsqueda: el
-//! recall@10 sobre lo leído del fichero, contra el top-10 exacto en float32.
+//! Sin pérdida no se pasa de ~x1,30: en arxiv 768D la mantisa de float32 es
+//! ruido casi puro. La pérdida se permite en el fichero de búsqueda y se vigila
+//! con el recall@10 sobre lo leído, contra el top-10 exacto en float32. Para no
+//! perder la precisión, [`capas`] guarda el resto en un fichero aparte.
 #![forbid(unsafe_code)]
 
 pub mod bf16;
 pub mod bits;
+pub mod capas;
 pub mod disco;
 pub mod eig;
 pub mod escalar;
 pub mod medida;
 pub mod pca;
 pub mod rango;
+pub mod sha256;
 pub mod sinperdida;
 
 use core::fmt;
@@ -66,6 +69,13 @@ pub enum Error {
     Hilo,
     /// La descomposición propia no convergió.
     Convergencia,
+    /// Lo reconstruido para este vector no coincide con su hash.
+    Integridad(usize),
+    /// El vector no está en los restos y el codificador actual no es el que
+    /// lo generó, así que regenerarlo no daría los mismos bits.
+    Huella(usize),
+    /// El vector no tiene su resto guardado.
+    SinResto(usize),
     Io(io::Error),
 }
 
@@ -79,6 +89,9 @@ impl fmt::Display for Error {
             Error::Formato(m) => write!(f, "formato: {m}"),
             Error::Hilo => write!(f, "un hilo de la medida terminó con pánico"),
             Error::Convergencia => write!(f, "la descomposición propia no convergió"),
+            Error::Integridad(i) => write!(f, "el vector {i} no coincide con su hash: hay datos alterados"),
+            Error::Huella(i) => write!(f, "el vector {i} solo se recupera regenerándolo, y el codificador actual no es el que lo generó"),
+            Error::SinResto(i) => write!(f, "el vector {i} no tiene resto guardado"),
             Error::Io(e) => write!(f, "{e}"),
         }
     }

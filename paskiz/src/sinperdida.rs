@@ -18,6 +18,13 @@
 //! Los ceros, los subnormales, los infinitos y los NaN van por un camino
 //! aparte: signo y mantisa tal cual.
 //!
+//! Con una aproximación previa de `x` ([`crate::capas`]), todo va sobre ella: la
+//! media y la regresión son las del error que deja la aproximación.
+//!
+//! Codificador y decodificador tienen que predecir lo mismo en cualquier
+//! máquina, así que de aquí solo salen operaciones exactas o con el redondeo
+//! de IEEE 754: nada de `log2` ni `powi`, y ningún NaN entra en la predicción.
+//!
 //! Las probabilidades son fijas y se entrenan con los datos. Cada vector se
 //! codifica solo, precedido por su longitud en LEB128.
 
@@ -100,7 +107,7 @@ fn exponente(x: f32) -> i32 { ((x.to_bits() >> 23) & 0xff) as i32 }
 #[inline]
 fn mant_pred(p: f32, e: i32, mismo_signo: bool) -> u64 {
     if !mismo_signo { return 0; }
-    let t = (p.abs() as f64 * 2f64.powi(150 - e)).round() - MANT as f64;
+    let t = (p.abs() as f64 * f64::from_bits(((1023 + 150 - e) as u64) << 52)).round() - MANT as f64;
     t.clamp(0.0, (MANT - 1) as f64) as u64
 }
 
@@ -121,25 +128,44 @@ fn despliega(z: u64, pm: u64) -> u64 {
     } else if pm > MANT - 1 - pm { pm - (z - d) } else { pm + (z - d) }
 }
 
+/// Diferencia con el centro, o cero si no es finita.
+#[inline]
+fn innovacion(x: f32, centro: f32) -> f32 { let e = x - centro; if e.is_finite() { e } else { 0.0 } }
+
 impl SinPerdida {
     pub fn entrena(datos: &[f32], dim: usize, prediccion: bool) -> Result<Self, Error> {
-        filas(datos, dim)?;
+        Self::entrena_con(datos, None, dim, prediccion)
+    }
+
+    /// Entrena para codificar `datos` conociendo ya `aprox`, una aproximación
+    /// de cada vector.
+    pub fn entrena_sobre(datos: &[f32], aprox: &[f32], dim: usize) -> Result<Self, Error> {
+        longitud(datos.len(), aprox.len())?;
+        Self::entrena_con(datos, Some(aprox), dim, true)
+    }
+
+    fn entrena_con(datos: &[f32], aprox: Option<&[f32]>, dim: usize, prediccion: bool) -> Result<Self, Error> {
+        let n = filas(datos, dim)?;
         // La media, la covarianza y las probabilidades salen de los vectores
         // finitos: un NaN o un infinito estropearía la regresión entera. Los
         // otros se siguen pudiendo codificar, por el camino de escape.
-        let datos: Vec<f32> = datos.chunks_exact(dim).filter(|v| v.iter().all(|x| x.is_finite())).flatten().copied().collect();
-        let n = datos.len() / dim;
+        let fila = |i: usize| (&datos[i * dim..(i + 1) * dim], aprox.map(|a| &a[i * dim..(i + 1) * dim]));
+        let error = |(v, a): (&[f32], Option<&[f32]>)| -> Vec<f32> { v.iter().enumerate().map(|(d, x)| x - a.map_or(0.0, |a| a[d])).collect() };
+        // El cuadrado descarta también los que desbordarían la covarianza.
+        let buenas: Vec<usize> = (0..n).filter(|&i| error(fila(i)).iter().all(|x| (x * x).is_finite())).collect();
+        let errores: Vec<f32> = buenas.iter().flat_map(|&i| error(fila(i))).collect();
+        let n = buenas.len();
         if n == 0 { return Err(Error::Vacio); }
         let mut m = vec![0f64; dim];
-        for v in datos.chunks_exact(dim) { for (a, x) in m.iter_mut().zip(v) { *a += *x as f64; } }
+        for v in errores.chunks_exact(dim) { for (a, x) in m.iter_mut().zip(v) { *a += *x as f64; } }
         let media: Vec<f32> = m.iter().map(|a| (a / n as f64) as f32).collect();
-        let centrados: Vec<f32> = datos.chunks_exact(dim).flat_map(|v| v.iter().zip(&media).map(|(x, m)| x - m)).collect();
+        let centrados: Vec<f32> = errores.chunks_exact(dim).flat_map(|v| v.iter().zip(&media).map(|(x, m)| x - m)).collect();
         let cov = covarianza(&centrados, dim, n)?;
         let (sigma, pesos) = if prediccion { regresion(&cov, dim)? } else { ((0..dim).map(|d| cov[d * dim + d].sqrt() as f32).collect(), Vec::new()) };
         let mut s = Self { dim, prediccion, media, sigma, pesos, probs: vec![UNO_MEDIO; NODOS] };
         let mut cuentas = vec![[0u32; 2]; NODOS];
         let mut c = Cuenta(&mut cuentas);
-        for v in datos.chunks_exact(dim) { s.recorre(v, &mut c); }
+        for &i in &buenas { let (v, a) = fila(i); s.recorre(v, &s.centro(a)?, &mut c); }
         s.probs = cuentas.iter().map(|c| prob(c[0], c[1])).collect();
         Ok(s)
     }
@@ -164,11 +190,20 @@ impl SinPerdida {
         Ok(Self { dim, prediccion, media, sigma, pesos, probs })
     }
 
+    /// De dónde parte la predicción: la media, más la aproximación si la hay.
+    fn centro(&self, aprox: Option<&[f32]>) -> Result<Vec<f32>, Error> {
+        let Some(a) = aprox else { return Ok(self.media.clone()) };
+        longitud(self.dim, a.len())?;
+        Ok(self.media.iter().zip(a).map(|(m, a)| { let c = m + a; if c.is_finite() { c } else { *m } }).collect())
+    }
+
+    /// Predicción de la dimensión `d`; `c` son los errores de las anteriores.
     #[inline]
-    fn prediccion_en(&self, d: usize, c: &[f32]) -> f32 {
-        if !self.prediccion || d == 0 { return self.media[d]; }
+    fn prediccion_en(&self, d: usize, centro: &[f32], c: &[f32]) -> f32 {
+        if !self.prediccion || d == 0 { return centro[d]; }
         let ini = d * (d - 1) / 2;
-        self.media[d] + punto(&self.pesos[ini..ini + d], &c[..d])
+        let p = centro[d] + punto(&self.pesos[ini..ini + d], &c[..d]);
+        if p.is_finite() { p } else { centro[d] }
     }
 
     #[inline]
@@ -179,7 +214,11 @@ impl SinPerdida {
         // Lineal de octavo en octavo hasta 2σ; luego, en tercios de octava.
         let q = (p / self.sigma[d]).abs();
         if !q.is_finite() { return CUBOS_Q - 1; }
-        if q < 2.0 { (q * 8.0) as usize } else { (16 + (3.0 * (q / 2.0).log2()) as usize).min(CUBOS_Q - 1) }
+        if q < 2.0 { return (q * 8.0) as usize; }
+        let m = f32::from_bits((q.to_bits() & 0x7f_ffff) | 0x3f80_0000);
+        // 2^(1/3) y 2^(2/3).
+        let tercio = (m >= 1.259_921) as usize + (m >= 1.587_401) as usize;
+        (16 + 3 * (exponente(q) - 128) as usize + tercio).min(CUBOS_Q - 1)
     }
 
     #[inline]
@@ -203,10 +242,10 @@ impl SinPerdida {
     #[inline]
     fn off_alto(cl: usize, l: u32) -> usize { OFF_A + (cl * LONGITUDES + l as usize) * (1 << ALTO) }
 
-    fn recorre<C: Canal>(&self, v: &[f32], canal: &mut C) {
+    fn recorre<C: Canal>(&self, v: &[f32], centro: &[f32], canal: &mut C) {
         let mut c = vec![0f32; self.dim];
         for d in 0..self.dim {
-            let (x, p) = (v[d], self.prediccion_en(d, &c));
+            let (x, p) = (v[d], self.prediccion_en(d, centro, &c));
             let bx = x.to_bits();
             let e = exponente(x);
             let de = e - self.es(d) + DESP_E;
@@ -231,7 +270,7 @@ impl SinPerdida {
                     canal.directos(z & ((1 << (nb - t)) - 1), nb - t);
                 }
             }
-            c[d] = x - self.media[d];
+            c[d] = innovacion(x, centro[d]);
         }
     }
 
@@ -241,7 +280,7 @@ impl SinPerdida {
     pub fn desglose(&self, datos: &[f32]) -> Result<[(&'static str, f64); 5], Error> {
         let n = filas(datos, self.dim)?;
         let mut c = Coste { p: &self.probs, bits: [0.0; 5] };
-        for v in datos.chunks_exact(self.dim) { self.recorre(v, &mut c); }
+        for v in datos.chunks_exact(self.dim) { self.recorre(v, &self.media, &mut c); }
         let k = 1.0 / (n.max(1) * self.dim) as f64;
         let b = c.bits;
         Ok([("exponente", b[0] * k), ("signo", b[1] * k), ("longitud", b[2] * k), ("altos", b[3] * k), ("directos", b[4] * k)])
@@ -312,40 +351,38 @@ fn lee_leb128(b: &[u8]) -> Result<(usize, usize), Error> {
     Err(Error::Formato("longitud LEB128 rota"))
 }
 
-impl Codec for SinPerdida {
-    fn nombre(&self) -> String { if self.prediccion { "sp-pred".into() } else { "sp-ctx".into() } }
-    fn tipo(&self) -> Tipo { Tipo::SinPerdida }
-    fn dim(&self) -> usize { self.dim }
-    fn sin_perdida(&self) -> bool { true }
+/// Bytes que ocupa el vector codificado que empieza en `b`, sin decodificarlo.
+pub(crate) fn salta(b: &[u8]) -> Result<usize, Error> {
+    let (len, cab) = lee_leb128(b)?;
+    if cab + len > b.len() { return Err(Error::Formato("vector sin pérdida truncado")); }
+    Ok(cab + len)
+}
 
-    fn modelo(&self) -> Vec<u8> {
-        let mut m = vec![self.prediccion as u8];
-        for x in self.media.iter().chain(&self.sigma) { m.extend(x.to_le_bytes()); }
-        for x in &self.pesos { m.extend(a_bf16(*x).to_le_bytes()); }
-        for p in &self.probs { m.extend(p.to_le_bytes()); }
-        m
-    }
-
-    fn codifica(&self, v: &[f32], out: &mut Vec<u8>) -> Result<(), Error> {
+impl SinPerdida {
+    /// Como [`Codec::codifica`], conociendo ya la aproximación `aprox`.
+    pub fn codifica_sobre(&self, v: &[f32], aprox: Option<&[f32]>, out: &mut Vec<u8>) -> Result<(), Error> {
         longitud(self.dim, v.len())?;
+        let centro = self.centro(aprox)?;
         let mut cuerpo = Vec::with_capacity(4 * self.dim);
         let mut e = Escribe { c: Codificador::new(&mut cuerpo), p: &self.probs };
-        self.recorre(v, &mut e);
+        self.recorre(v, &centro, &mut e);
         e.c.termina();
         leb128(cuerpo.len(), out);
         out.extend_from_slice(&cuerpo);
         Ok(())
     }
 
-    fn decodifica(&self, bytes: &[u8], out: &mut [f32]) -> Result<usize, Error> {
+    /// Como [`Codec::decodifica`]; `aprox` tiene que ser la de al codificar.
+    pub fn decodifica_sobre(&self, bytes: &[u8], aprox: Option<&[f32]>, out: &mut [f32]) -> Result<usize, Error> {
         longitud(self.dim, out.len())?;
+        let centro = self.centro(aprox)?;
         let (len, cab) = lee_leb128(bytes)?;
         let cuerpo = bytes.get(cab..cab + len).ok_or(Error::Formato("vector sin pérdida truncado"))?;
         let mut dec = Decodificador::new(cuerpo);
         let p = &self.probs;
         let mut c = vec![0f32; self.dim];
         for d in 0..self.dim {
-            let pr = self.prediccion_en(d, &c);
+            let pr = self.prediccion_en(d, &centro, &c);
             let de = lee_arbol(&mut dec, p, OFF_E + self.ctx_e(d, pr) * 64, 6);
             let e = if de == ESCAPE { dec.directos(8) as i32 } else { de as i32 + self.es(d) - DESP_E };
             if !(0..=255).contains(&e) { return Err(Error::Formato("exponente fuera de rango")); }
@@ -370,11 +407,29 @@ impl Codec for SinPerdida {
             };
             let x = f32::from_bits(bx);
             out[d] = x;
-            c[d] = x - self.media[d];
+            c[d] = innovacion(x, centro[d]);
         }
         dec.comprueba()?;
         Ok(cab + len)
     }
+}
+
+impl Codec for SinPerdida {
+    fn nombre(&self) -> String { if self.prediccion { "sp-pred".into() } else { "sp-ctx".into() } }
+    fn tipo(&self) -> Tipo { Tipo::SinPerdida }
+    fn dim(&self) -> usize { self.dim }
+    fn sin_perdida(&self) -> bool { true }
+
+    fn modelo(&self) -> Vec<u8> {
+        let mut m = vec![self.prediccion as u8];
+        for x in self.media.iter().chain(&self.sigma) { m.extend(x.to_le_bytes()); }
+        for x in &self.pesos { m.extend(a_bf16(*x).to_le_bytes()); }
+        for p in &self.probs { m.extend(p.to_le_bytes()); }
+        m
+    }
+
+    fn codifica(&self, v: &[f32], out: &mut Vec<u8>) -> Result<(), Error> { self.codifica_sobre(v, None, out) }
+    fn decodifica(&self, bytes: &[u8], out: &mut [f32]) -> Result<usize, Error> { self.decodifica_sobre(bytes, None, out) }
 }
 
 #[cfg(test)]

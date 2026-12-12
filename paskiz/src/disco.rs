@@ -15,23 +15,25 @@ use std::path::Path;
 use std::thread;
 
 use crate::bf16::Bf16;
+use crate::capas::Firmada;
 use crate::escalar::Escalar;
 use crate::pca::Pca;
 use crate::sinperdida::SinPerdida;
 use crate::{Codec, Error, filas};
 
 pub const MAGIA: [u8; 4] = *b"PSKZ";
-pub const VERSION: u8 = 1;
+/// La 2 guarda en 16 bits la rotación del modelo PCA.
+pub const VERSION: u8 = 2;
 /// Bytes de cabecera, sin el modelo.
 pub const CABECERA: usize = 4 + 1 + 1 + 4 + 8 + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Tipo { Bf16 = 1, Escalar = 2, Pca = 3, SinPerdida = 4 }
+pub enum Tipo { Bf16 = 1, Escalar = 2, Pca = 3, SinPerdida = 4, Firmada = 5 }
 
 impl Tipo {
     fn de(b: u8) -> Result<Self, Error> {
-        match b { 1 => Ok(Tipo::Bf16), 2 => Ok(Tipo::Escalar), 3 => Ok(Tipo::Pca), 4 => Ok(Tipo::SinPerdida), _ => Err(Error::Formato("tipo de códec desconocido")) }
+        match b { 1 => Ok(Tipo::Bf16), 2 => Ok(Tipo::Escalar), 3 => Ok(Tipo::Pca), 4 => Ok(Tipo::SinPerdida), 5 => Ok(Tipo::Firmada), _ => Err(Error::Formato("tipo de códec desconocido")) }
     }
 }
 
@@ -116,6 +118,7 @@ pub fn abre(ruta: &Path) -> Result<Abierto, Error> {
         Tipo::Bf16 => Box::new(Bf16::new(dim)?),
         Tipo::Escalar => Box::new(Escalar::desde_modelo(dim, modelo)?),
         Tipo::Pca => Box::new(Pca::desde_modelo(dim, modelo)?),
+        Tipo::Firmada => Box::new(Firmada::desde_modelo(dim, modelo)?),
         Tipo::SinPerdida => Box::new(SinPerdida::desde_modelo(dim, modelo)?),
     };
     Ok(Abierto { codec, n, vectores: b[CABECERA + lm..].to_vec() })
