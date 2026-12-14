@@ -158,6 +158,11 @@ pub struct Factors {
 }
 
 impl Factors {
+    /// `rnorm²`.
+    pub fn rnorm_sq(&self) -> f32 {
+        self.rnorm * self.rnorm
+    }
+
     /// Bytes de [`to_bytes`](Self::to_bytes).
     pub const LEN: usize = 16;
 

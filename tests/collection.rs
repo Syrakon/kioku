@@ -199,7 +199,7 @@ fn recall_against_int8_and_f32_brute_force() {
         .iter()
         .map(|u| {
             let r = rot.apply_vec(u).unwrap();
-            int8::encode(&r, r.len()).unwrap()
+            int8::encode_keeping_norm(&r, r.len()).unwrap()
         })
         .collect();
     let top = |score: &dyn Fn(usize) -> f32| {

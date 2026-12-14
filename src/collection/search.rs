@@ -39,6 +39,14 @@ use crate::{Error, Result};
 /// defecto, en ~94 %, y la poda perdería vecinos de verdad.
 pub const RERANK_EPS: f32 = 3.0;
 
+/// Centrar la consulta en cada lista ([`Segment::cosine`]) cuesta unas
+/// tablas por lista (~0,7 µs a D = 768) y ahorra re-rank. Se hace si la parte
+/// de la consulta perpendicular a los centroides elegidos mide, de media y al
+/// cuadrado, como mucho esto. Medido a 100.000 y 25.000 vectores: con e5
+/// (~0,3–0,36) reduce el tiempo a la mitad; con modelos que reparten más los
+/// vectores (0,39 a 0,99) lo subía entre un 10 y un 25 %.
+const CENTER_MAX_PERP: f32 = 0.37;
+
 /// Pide a la caché las líneas de `bytes` sin esperar a que lleguen. Es una
 /// pista: sin efecto en el resultado, y nada fuera de x86_64.
 pub(crate) fn prefetch(bytes: &[u8]) {
@@ -86,13 +94,36 @@ impl TopK {
 }
 
 /// Un tramo de CODES a recorrer: una lista IVF, o todo el espacio con
-/// índice plano. `query` es la consulta propia del tramo (L2 sobre `q − c`);
-/// `None` usa la general y suma `add` (`⟨c, q⟩` en producto escalar).
+/// índice plano. `query` es la consulta propia del tramo (`q − c` en L2,
+/// `q − α·c` en coseno, ver [`Segment::cosine`]); `None` usa la general. A la
+/// estimación del residuo se le suma `add` y se le resta `tilt · ‖r‖²`.
 struct Segment {
     /// Lista IVF, o [`hot::FLAT`]: la clave del tramo en el índice en RAM.
     key: u32,
     query: Option<Query>,
     add: f32,
+    tilt: f32,
+}
+
+impl Segment {
+    /// El tramo de la lista `key`, de centroide `c`, con vectores unitarios.
+    ///
+    /// La cota de RaBitQ crece con la norma de la consulta, y `⟨r, q⟩` se
+    /// puede estimar con una más corta: `⟨r, q⟩ = ⟨r, q − α·c⟩ + α·⟨r, c⟩`,
+    /// donde `⟨r, c⟩` es exacto y no hay que guardarlo, porque
+    /// `1 = ‖c + r‖²` da `⟨r, c⟩ = (1 − ‖c‖² − ‖r‖²) / 2`. La norma mínima
+    /// es con `α = ⟨q, c⟩ / ‖c‖²`, la parte de `q` perpendicular a `c`. Con
+    /// los modelos que concentran los vectores en un cono esa parte mide
+    /// ~0,55, y los candidatos que hay que re-rankear bajan a una fracción.
+    ///
+    /// `ip` = `⟨c, q⟩` y `cc` = `‖c‖²`.
+    fn cosine(key: u32, c: &[f32], ip: f32, cc: f32, qv: &[f32]) -> Self {
+        let alpha = if cc > 0.0 { ip / cc } else { 0.0 };
+        let rest: Vec<f32> = qv.iter().zip(c).map(|(x, y)| x - alpha * y).collect();
+        // `‖q − α·c‖² = ‖q‖² − α·⟨q, c⟩`, con `‖q‖` = 1.
+        let norm = f64::from(1.0 - alpha * ip).max(0.0);
+        Self { key, query: Some(Query::from_rotated(rest, norm)), add: ip + 0.5 * alpha * (1.0 - cc), tilt: 0.5 * alpha }
+    }
 }
 
 struct Candidate {
@@ -225,7 +256,7 @@ fn retain_with(cands: &mut Vec<Candidate>, locs: &mut Vec<u64>, keep: impl Fn(&C
 fn refine_at(list: &List, seg: &Segment, eq: &exrabitq::Query, pos: usize, record: usize, l2: bool, bound_scale: f32) -> Option<(f32, f32)> {
     let (planes, f) = list.ext.get(pos * record..(pos + 1) * record).and_then(exrabitq::split_record)?;
     let raw = eq.estimate(planes, &f);
-    let est = if l2 { -eq.l2(raw, &f) } else { raw + seg.add };
+    let est = if l2 { -eq.l2(raw, &f) } else { raw + seg.add - seg.tilt * f.rnorm_sq() };
     Some((est, bound_scale * eq.bound(&f, RERANK_EPS)))
 }
 
@@ -310,21 +341,39 @@ impl Collection {
         let nlist = meta_u32(r.get(NS_META, M_NLIST)?)?;
         let mut segments: Vec<Segment> = Vec::new();
         if nlist == 0 {
-            segments.push(Segment { key: hot::FLAT, query: None, add: 0.0 });
+            segments.push(Segment { key: hot::FLAT, query: None, add: 0.0, tilt: 0.0 });
         } else {
             let cs = self.hot.centroids(r.txn_id(), || {
                 Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)
             })?;
             let nprobe = nprobe.unwrap_or_else(|| default_nprobe(nlist, self.info.dim)).clamp(1, nlist);
-            for l in cs.probe(qv, self.info.metric, nprobe as usize) {
+            // Cada lista elegida con su `⟨c, q⟩`.
+            let probed: Vec<(u16, f32)> = cs
+                .probe(qv, self.info.metric, nprobe as usize)
+                .into_iter()
+                .map(|l| (l, crate::quant::dot_fast(cs.get(usize::from(l)), qv)))
+                .collect();
+            let center = self.info.metric == Metric::Cosine && {
+                let perp: f32 = probed
+                    .iter()
+                    .map(|&(l, ip)| {
+                        let cc = cs.norm_sq(usize::from(l));
+                        if cc > 0.0 { 1.0 - ip * ip / cc } else { 1.0 }
+                    })
+                    .sum();
+                perp <= CENTER_MAX_PERP * probed.len() as f32
+            };
+            for (l, ip) in probed {
                 let c = cs.get(usize::from(l));
                 let key = u32::from(l);
                 if l2 {
                     let shifted: Vec<f32> = qv.iter().zip(c).map(|(x, y)| x - y).collect();
                     let norm = crate::quant::norm_sq_f64(&shifted);
-                    segments.push(Segment { key, query: Some(Query::from_rotated(shifted, norm)), add: 0.0 });
+                    segments.push(Segment { key, query: Some(Query::from_rotated(shifted, norm)), add: 0.0, tilt: 0.0 });
+                } else if center {
+                    segments.push(Segment::cosine(key, c, ip, cs.norm_sq(usize::from(l)), qv));
                 } else {
-                    segments.push(Segment { key, query: None, add: crate::quant::dot_fast(c, qv) });
+                    segments.push(Segment { key, query: None, add: ip, tilt: 0.0 });
                 }
             }
         }
@@ -356,13 +405,13 @@ impl Collection {
             // Por bloques de 32 códigos traspuestos (FastScan): una búsqueda
             // en registro por byte del código sirve para los 32.
             let blocks = list.blocks.chunks_exact(stride * BLOCK);
-            let (addv, bscale) = (f32x8::splat(add), f32x8::splat(bound_scale));
+            let (addv, tilt, bscale) = (f32x8::splat(add), f32x8::splat(seg.tilt), f32x8::splat(bound_scale));
             let mut slots = list.slots.chunks(BLOCK);
             for (bi, ((ids, bf), block)) in list.ids.chunks(BLOCK).zip(&list.factors).zip(blocks).enumerate() {
                 let slots = slots.next().unwrap_or(&[]);
                 let at = |i: usize| loc(si, bi * BLOCK + i);
                 let raw = q.estimate_block(block, bf);
-                let est: Lanes = if l2 { q.l2_block(&raw, bf).map(|e| -e) } else { raw.map(|e| e + addv) };
+                let est: Lanes = if l2 { q.l2_block(&raw, bf).map(|e| -e) } else { q.shift_block(&raw, bf, addv, tilt) };
                 if !prune {
                     let est: [f32; BLOCK] = cast(est);
                     for (&id, &est) in ids.iter().zip(&est) {
@@ -720,4 +769,75 @@ pub(crate) fn ranked(
     out.truncate(opts.k);
     clk.lap(Phase::Merge);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::rng::SplitMix64;
+    use crate::quant::{dot, normalize, Rotation};
+
+    /// La consulta centrada de [`Segment::cosine`] estima la misma
+    /// puntuación que la general, `⟨v, q⟩`, sin sesgo, dentro de su cota y
+    /// con una cota mucho más corta cuando `q` se parece al centroide.
+    /// También con el código extendido (`refine_at`).
+    #[test]
+    fn centered_segments_estimate_the_same_score_with_a_tighter_bound() {
+        let dim = 256;
+        let mut r = SplitMix64::new(3);
+        let rot = Rotation::new(dim, 1).unwrap();
+        // Unitarios en un cono alrededor de una dirección fija.
+        let mut cone = || {
+            let mut v: Vec<f32> = (0..dim).map(|_| 0.5 + (0..4).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 24) as f32).sum::<f32>() - 2.0).collect();
+            assert!(normalize(&mut v));
+            rot.apply_vec(&v).unwrap()
+        };
+        let data: Vec<Vec<f32>> = (0..BLOCK).map(|_| cone()).collect();
+        let c: Vec<f32> = (0..dim).map(|i| data.iter().map(|v| v[i]).sum::<f32>() / BLOCK as f32).collect();
+        let cc = dot(&c, &c);
+        let mut list = List { ids: Vec::new(), slots: Vec::new(), blocks: Vec::new(), factors: Vec::new(), ext: Vec::new() };
+        let codes: Vec<Vec<u8>> = data
+            .iter()
+            .map(|v| {
+                let residual: Vec<f32> = v.iter().zip(&c).map(|(x, y)| x - y).collect();
+                exrabitq::encode_rotated(&residual, crate::quant::norm_sq_f64(&residual).sqrt(), 3)
+            })
+            .collect();
+        let mut parsed: Vec<Code<'_>> = Vec::new();
+        for b in &codes {
+            let (code, f) = exrabitq::parse(b, dim, 3, &mut list.ext).unwrap();
+            list.ext.extend_from_slice(&f.to_bytes());
+            parsed.push(code);
+        }
+        let bits: Vec<&[u8]> = parsed.iter().map(Code::bit_bytes).collect();
+        pack_block(&bits, dim / 8, &mut list.blocks);
+        let bf = BlockFactors::new(&parsed.iter().map(Code::factors).collect::<Vec<_>>());
+
+        let (mut inside, mut fine_inside, mut total) = (0, 0, 0);
+        let (mut bias, mut centered, mut general) = (0.0f64, 0.0f64, 0.0f64);
+        for _ in 0..50 {
+            let qv = cone();
+            let seg = Segment::cosine(0, &c, dot(&c, &qv), cc, &qv);
+            let q = seg.query.as_ref().unwrap();
+            let whole = Query::from_rotated(qv.clone(), 1.0);
+            let est: [f32; BLOCK] = cast(q.shift_block(&q.estimate_block(&list.blocks, &bf), &bf, f32x8::splat(seg.add), f32x8::splat(seg.tilt)));
+            let bound: [f32; BLOCK] = cast(q.bound_block(&bf, RERANK_EPS));
+            let wide: [f32; BLOCK] = cast(whole.bound_block(&bf, RERANK_EPS));
+            let eq = exrabitq::Query::new(q, 3);
+            for (i, v) in data.iter().enumerate() {
+                let truth = dot(v, &qv);
+                total += 1;
+                inside += usize::from((est[i] - truth).abs() <= bound[i]);
+                let (e, b) = refine_at(&list, &seg, &eq, i, exrabitq::record_len(dim, 3), false, 1.0).unwrap();
+                fine_inside += usize::from((e - truth).abs() <= b);
+                bias += f64::from(est[i] - truth);
+                centered += f64::from(bound[i]);
+                general += f64::from(wide[i]);
+            }
+        }
+        assert!(inside * 100 >= total * 99, "1 bit: {inside} de {total}");
+        assert!(fine_inside * 100 >= total * 99, "3 bits: {fine_inside} de {total}");
+        assert!(bias.abs() < 0.02 * centered, "sesgo {bias} con cota {centered}");
+        assert!(centered < 0.85 * general, "cota {centered} frente a {general}");
+    }
 }

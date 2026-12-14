@@ -40,7 +40,7 @@
 use alloc::vec::Vec;
 
 use wide::bytemuck::cast;
-use wide::{f32x8, i32x8, u16x16, u16x8, u8x32};
+use wide::{f32x8, i16x8, i32x8, u16x16, u16x8, u8x16, u8x32};
 
 use super::{check_vector, fmath, norm_sq_f64, Rotation};
 use crate::{Error, Result};
@@ -87,6 +87,24 @@ pub fn pack_block(codes: &[&[u8]], stride: usize, out: &mut Vec<u8>) {
         }
     }
 }
+
+/// `NIBBLE_BITS[k]`: 0xFF en las entradas `v` de una tabla de nibble con el
+/// bit `k` de `v` a 1, repetidas en las dos mitades.
+const NIBBLE_BITS: [u8x32; 4] = {
+    let mut t = [[0u8; 32]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut v = 0;
+        while v < 32 {
+            if (v >> k) & 1 == 1 {
+                t[k][v] = 0xFF;
+            }
+            v += 1;
+        }
+        k += 1;
+    }
+    [u8x32::new(t[0]), u8x32::new(t[1]), u8x32::new(t[2]), u8x32::new(t[3])]
+};
 
 /// Ocho carriles por registro, cuatro registros: un valor por código de un
 /// bloque, en orden.
@@ -294,8 +312,7 @@ pub struct Query {
     /// Cuantización de `q'`: `q'_i ≈ lo + delta · u_i`, `u_i ∈ [0, 15]`.
     lo: f32,
     delta: f32,
-    /// `T` exacto y `T` de la consulta cuantizada.
-    sum: f32,
+    /// `T` de la consulta cuantizada.
     sum_quant: f32,
     /// `‖q‖`, para la cota de error.
     norm: f32,
@@ -323,49 +340,57 @@ impl Query {
     /// rotar es `norm_sq`. Pareja de [`encode_rotated`].
     pub fn from_rotated(rotated: Vec<f32>, norm_sq: f64) -> Self {
         let n = (rotated.len() / 64) * 64;
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        let mut sum = 0.0f64;
-        for &v in &rotated[..n] {
-            lo = lo.min(v);
-            hi = hi.max(v);
-            sum += f64::from(v);
+        let (blocks, _) = rotated.as_chunks::<64>();
+        let (mut lo, mut hi) = (f32x8::splat(f32::INFINITY), f32x8::splat(f32::NEG_INFINITY));
+        for block in blocks {
+            for v in cast::<[f32; 64], [f32x8; 8]>(*block) {
+                lo = lo.fast_min(v);
+                hi = hi.fast_max(v);
+            }
         }
+        let mut lo = lo.to_array().into_iter().fold(f32::INFINITY, f32::min);
+        let mut hi = hi.to_array().into_iter().fold(f32::NEG_INFINITY, f32::max);
         if n == 0 {
             (lo, hi) = (0.0, 0.0);
         }
         let levels = ((1u32 << QUERY_BITS) - 1) as f32;
         let delta = (hi - lo) / levels;
         let inv = if delta > 0.0 { 1.0 / delta } else { 0.0 };
-        let mut planes = alloc::vec![0u64; (n / 64) * QUERY_BITS];
-        let mut us = alloc::vec![0u8; n];
+        let (lov, invv, half, top) = (f32x8::splat(lo), f32x8::splat(inv), f32x8::splat(0.5), i32x8::splat(levels as i32));
+        let mut planes = Vec::with_capacity(blocks.len() * QUERY_BITS);
+        let mut nib = Vec::with_capacity(blocks.len() * 16);
         let mut sum_u = 0u64;
-        for (w, chunk) in rotated[..n].chunks(64).enumerate() {
-            for (b, &v) in chunk.iter().enumerate() {
-                let u = fmath::round_i32((v - lo) * inv).clamp(0, levels as i32) as u64;
-                us[w * 64 + b] = u as u8;
-                sum_u += u;
-                for j in 0..QUERY_BITS {
-                    planes[w * QUERY_BITS + j] |= ((u >> j) & 1) << b;
+        for block in blocks {
+            // `v ≥ lo`, así que el redondeo de `fmath::round_i32` es siempre
+            // la rama positiva. Un NaN (rango que no cabe en `f32`) trunca a
+            // `i32::MIN` y acaba en 0, como con `as i32`.
+            let wide = cast::<[f32; 64], [f32x8; 8]>(*block).map(|v| ((v - lov) * invv + half).fast_trunc_int().max(i32x8::ZERO).min(top));
+            let mut us = [0u8; 64];
+            for (out, w) in us.as_chunks_mut::<16>().0.iter_mut().zip(wide.as_chunks::<2>().0) {
+                *out = u8x16::narrow_i16x8(i16x8::from_i32x8_saturate(w[0]), i16x8::from_i32x8_saturate(w[1])).to_array();
+            }
+            sum_u += us.iter().map(|&u| u32::from(u)).sum::<u32>() as u64;
+            // Plano `j`: el bit `j` de cada byte, llevado al bit alto, que es
+            // el que recoge `to_bitmask`.
+            let halves: [u16x16; 2] = cast(us);
+            for j in 0..QUERY_BITS {
+                let [a, b]: [u8x32; 2] = cast(halves.map(|h| h << (7 - j as u32)));
+                planes.push(u64::from(a.to_bitmask()) | u64::from(b.to_bitmask()) << 32);
+            }
+            // Para `weighted_block`, por cada byte `p` del código (bit `k`
+            // del byte es la coordenada `8p + k`, en palabras u64 LE): la
+            // tabla del nibble bajo (coordenadas 8p..8p+3) y la del alto
+            // (8p+4..8p+7), repetidas en las dos mitades del registro porque
+            // `pshufb` busca en cada mitad de 16 bytes por separado. La
+            // entrada `v` es la suma de las coordenadas de los bits de `v`.
+            for u16s in us.as_chunks::<16>().0 {
+                let both: u8x32 = cast([*u16s; 2]);
+                for g in 0..4u8 {
+                    let pick = |k: u8| both.swizzle_half_relaxed(u8x32::splat(4 * g + k)) & NIBBLE_BITS[usize::from(k)];
+                    nib.push((pick(0) + pick(1)) + (pick(2) + pick(3)));
                 }
             }
         }
-        // Para `weighted_block`, por cada byte `p` del código (bit `k` del
-        // byte es la coordenada `8p + k`, en palabras u64 LE): la tabla del nibble bajo (coordenadas 8p..8p+3) y la del alto
-        // (8p+4..8p+7), repetidas en las dos mitades del registro porque
-        // `pshufb` busca en cada mitad de 16 bytes por separado.
-        let nib = us
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|u4| {
-                let mut t = [0u8; 32];
-                for v in 1..16usize {
-                    t[v] = t[v & (v - 1)] + u4[v.trailing_zeros() as usize];
-                    t[v + 16] = t[v];
-                }
-                u8x32::new(t)
-            })
-            .collect();
         let sum_quant = (f64::from(lo) * n as f64 + f64::from(delta) * sum_u as f64) as f32;
         let inv_sqrt_n = if n > 0 { 1.0 / fmath::sqrt(n as f32) } else { 0.0 };
         Self {
@@ -373,7 +398,6 @@ impl Query {
             planes,
             lo,
             delta,
-            sum: sum as f32,
             sum_quant,
             norm: fmath::sqrt_f64(norm_sq) as f32,
             norm_sq: norm_sq as f32,
@@ -507,6 +531,17 @@ impl Query {
         out
     }
 
+    /// `est + add − tilt · rnorm²` de un bloque: la puntuación a partir de
+    /// la estimación del residuo, con consulta centrada o sin centrar
+    /// (`tilt` = 0).
+    pub fn shift_block(&self, est: &Lanes, f: &BlockFactors, add: f32x8, tilt: f32x8) -> Lanes {
+        let mut out = [f32x8::ZERO; 4];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = est[i] + add - tilt * f.rnorm_sq[i];
+        }
+        out
+    }
+
     /// [`error_bound_scan`](Self::error_bound_scan) de un bloque.
     pub fn bound_block(&self, f: &BlockFactors, eps: f32) -> Lanes {
         let inf = f32x8::splat(f32::INFINITY);
@@ -591,7 +626,9 @@ impl Query {
                 }
             }
         }
-        self.scale(code, 2.0 * s - self.sum)
+        let n = self.rotated.len() / 64 * 64;
+        let sum = self.rotated[..n].iter().map(|&v| f64::from(v)).sum::<f64>() as f32;
+        self.scale(code, 2.0 * s - sum)
     }
 
     fn scale(&self, code: &Code<'_>, two_s_minus_t: f32) -> f32 {
@@ -644,6 +681,42 @@ mod tests {
                 (0..4).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 24) as f32).sum::<f32>() - 2.0
             })
             .collect()
+    }
+
+    /// Los planos, las tablas y los límites de la consulta, que se calculan
+    /// con SIMD, son los de la definición coordenada a coordenada.
+    #[test]
+    fn the_query_tables_match_the_scalar_definition() {
+        let mut r = SplitMix64::new(11);
+        for n in [0usize, 64, 128, 384, 768, 1536] {
+            for case in 0..4 {
+                let v: Vec<f32> = match case {
+                    0 => vec![0.0; n],
+                    1 => vec![-3.5; n],
+                    _ => gaussianish(n, &mut r),
+                };
+                let q = Query::from_rotated(v.clone(), norm_sq_f64(&v));
+                let (mut lo, mut hi) = v.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &x| (l.min(x), h.max(x)));
+                if n == 0 {
+                    (lo, hi) = (0.0, 0.0);
+                }
+                let delta = (hi - lo) / 15.0;
+                let inv = if delta > 0.0 { 1.0 / delta } else { 0.0 };
+                assert_eq!((q.lo, q.delta), (lo, delta));
+                let us: Vec<u8> = v.iter().map(|&x| fmath::round_i32((x - lo) * inv).clamp(0, 15) as u8).collect();
+                assert_eq!((q.planes.len(), q.nib.len()), (n / 64 * QUERY_BITS, n / 4));
+                for (i, &u) in us.iter().enumerate() {
+                    let got = (0..QUERY_BITS).fold(0u8, |a, j| a | (((q.planes[i / 64 * QUERY_BITS + j] >> (i % 64)) & 1) as u8) << j);
+                    assert_eq!(got, u, "n={n} coordenada {i}");
+                }
+                for (u4, t) in us.chunks(4).zip(&q.nib) {
+                    for (e, &x) in t.to_array().iter().enumerate() {
+                        let want: u8 = (0..4).filter(|k| (e >> k) & 1 == 1).map(|k| u4[k]).sum();
+                        assert_eq!(x, want, "n={n} entrada {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// `estimate_block`, `l2_block` y `bound_block` dan, bit a bit, lo mismo

@@ -87,7 +87,7 @@ impl Collection {
             .iter()
             .map(|c| {
                 let v = self.prepare(c.embedding)?;
-                let int8 = if self.info.rerank { Some(quant::int8::encode(&v, v.len())?) } else { None };
+                let int8 = if self.info.rerank { Some(quant::int8::encode_keeping_norm(&v, v.len())?) } else { None };
                 let terms = self.info.lexical.then(|| lexical::analyze(c.text));
                 Ok(Encoded { rotated: v, int8, text: c.text, span: c.span, terms })
             })

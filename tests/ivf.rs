@@ -200,6 +200,33 @@ fn probing_every_list_matches_the_flat_search() {
     }
 }
 
+/// Vectores concentrados en un cono, como los de e5 (coseno con la media,
+/// ~0,9), para que la búsqueda centre la consulta en cada lista. Recorriendo
+/// todas las listas tiene que encontrar lo mismo que la fuerza bruta plana,
+/// con códigos de 1 bit y extendidos: una estimación mal corregida o una cota
+/// demasiado corta perdería vecinos.
+#[test]
+fn centered_queries_match_the_flat_search() {
+    let dim = 64;
+    for bits in [1u8, 3] {
+        let mut cl = lowrank(dim);
+        let mut cone = || {
+            let p = cl.point();
+            let norm = p.iter().map(|x| x * x).sum::<f32>().sqrt();
+            p.iter().map(|x| 0.45 * x / norm + 1.0 / (dim as f32).sqrt()).collect::<Vec<f32>>()
+        };
+        let data: Vec<Vec<f32>> = (0..3000).map(|_| cone()).collect();
+        let qs: Vec<Vec<f32>> = (0..40).map(|_| cone()).collect();
+        let c = Collection::create(Box::new(MemStorage::new()), CollectionOpts { code_bits: bits, ..CollectionOpts::new("m", dim as u32, Metric::Cosine) }).unwrap();
+        fill(&c, &data, 500);
+        let flat: Vec<Vec<u64>> = qs.iter().map(|q| ids(&c, q, &opts(10, None))).collect();
+        let nlist = c.train(&TrainOpts::default()).unwrap().nlist;
+        let hits: usize = qs.iter().zip(&flat).map(|(q, f)| overlap(&ids(&c, q, &opts(10, Some(nlist))), f)).sum();
+        assert!(hits >= 396, "{bits} bits: {hits} de 400");
+        assert!(c.check().unwrap());
+    }
+}
+
 #[test]
 fn training_needs_stored_vectors() {
     let c = collection(32, Metric::Cosine);

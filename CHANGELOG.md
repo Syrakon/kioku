@@ -47,6 +47,16 @@
 
 ### Cambiado
 
+- **Recall con modelos que concentran los vectores**, como la familia e5. Con
+  `multilingual-e5-base`, el recall@10 por defecto sube de 0,84–0,95 a
+  0,95–0,98 con 100.000 vectores, y el tiempo por consulta baja a algo más de
+  la mitad. El formato no cambia. Ver `docs/diseno-vectorial.md` §5.5.
+  - Con coseno, las listas IVF se eligen por `2⟨c, q⟩ − ‖c‖²/2`.
+  - Los vectores int8 nuevos se guardan con la escala que conserva su norma
+    (`quant::int8::encode_keeping_norm`). Los ya escritos valen igual.
+  - La consulta se centra en cada lista cuando eso acorta la cota.
+  - `ivf::default_nprobe` desde D = 768 pasa de `⌈2·nlist/9⌉` a, como
+    mínimo, `⌈nlist/5⌉ + 16`.
 - `Info` pierde `code_bits`, que `train` puede cambiar con la base abierta:
   se lee con `Collection::code_bits`.
 

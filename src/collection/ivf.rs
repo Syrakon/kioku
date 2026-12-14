@@ -68,6 +68,11 @@ impl Centroids {
         &self.data[l * self.n..(l + 1) * self.n]
     }
 
+    /// `‖c‖²` del centroide `l`.
+    pub(crate) fn norm_sq(&self, l: usize) -> f32 {
+        self.norm_sq[l]
+    }
+
     /// Lista más cercana en L2: `argmin ‖c‖² − 2⟨v, c⟩`. Es la asignación de
     /// los datos con cualquier métrica; con coseno los vectores ya están
     /// normalizados y L2 ordena igual que el coseno.
@@ -82,16 +87,18 @@ impl Centroids {
         best.0 as u16
     }
 
-    /// Las `nprobe` listas más prometedoras para la consulta `q`: las de
-    /// centroide más cercano en L2 y coseno, y las de mayor `⟨c, q⟩` en
-    /// producto escalar, donde lo que cuenta es la dirección.
+    /// Las `nprobe` listas más prometedoras para la consulta `q`, por
+    /// `2⟨c, q⟩ − w·‖c‖²`: las de centroide más cercano en L2 (`w` = 1), las
+    /// de mayor `⟨c, q⟩` en producto escalar (`w` = 0) y un punto medio en
+    /// coseno ([`COSINE_NORM_WEIGHT`]).
     pub(crate) fn probe(&self, q: &[f32], metric: Metric, nprobe: usize) -> Vec<u16> {
+        let w = match metric {
+            Metric::L2 => 1.0,
+            Metric::Cosine => COSINE_NORM_WEIGHT,
+            Metric::Dot => 0.0,
+        };
         let mut scored: Vec<(u16, f32)> = (0..self.len())
-            .map(|l| {
-                let ip = crate::quant::dot_fast(q, self.get(l));
-                let s = if metric == Metric::Dot { ip } else { 2.0 * ip - self.norm_sq[l] };
-                (l as u16, s)
-            })
+            .map(|l| (l as u16, 2.0 * crate::quant::dot_fast(q, self.get(l)) - w * self.norm_sq[l]))
             .collect();
         // Las `nprobe` mejores sin ordenar todas: selección y luego orden
         // de esas pocas. A igual puntuación, la lista de número menor, como
@@ -107,27 +114,45 @@ impl Centroids {
     }
 }
 
+/// Peso de `‖c‖²` al elegir listas con coseno ([`Centroids::probe`]).
+///
+/// Con vectores unitarios, `‖c‖` mide lo apretada que está la lista: cuanto
+/// menor, más se dispersan sus vectores y más lejos del centroide puede haber
+/// un vecino. La distancia L2 (peso 1) favorece las listas dispersas; el
+/// producto escalar (peso 0), las apretadas. Con modelos que concentran los
+/// vectores en un cono (la familia e5: coseno medio con la media, ~0,85) la
+/// consulta queda lejos de todos los centroides y el peso 1 dejaba fuera
+/// listas buenas: en código con `multilingual-e5-base`, 71 listas de 316
+/// contenían el 86 % de los vecinos, y con 1/2 contienen el 97 %. En los
+/// nueve conjuntos medidos (cuatro modelos) 1/2 cubre más que 1, y es el
+/// mejor o está a menos de 0,003 del mejor.
+const COSINE_NORM_WEIGHT: f32 = 0.5;
+
 /// Dimensión desde la que el `nprobe` por defecto sube a
-/// [`default_nprobe`]`(nlist, dim)` = ⌈2·nlist/9⌉.
+/// [`default_nprobe`]`(nlist, dim)`, el mayor de ⌈nlist/5⌉ + 16 y ⌈2·nlist/9⌉.
 pub const WIDE_DIM: u32 = 768;
 
 /// `nprobe` por defecto: un sexto de las listas por debajo de
-/// [`WIDE_DIM`] y dos novenos desde ahí, nunca menos de 8 (ni más que
-/// `nlist`). Recall@10 con vectores reales en un hilo (`bench/rivales/`):
+/// [`WIDE_DIM`] y un quinto más 16 desde ahí (dos novenos desde 720 listas, lo
+/// que había antes), nunca menos de 8 (ni más que
+/// `nlist`). Recall@10 con vectores reales y coseno (`bench/rivales/` y, con
+/// `multilingual-e5-base`, seis tipos de texto):
 ///
-/// | D (datos) | vectores, listas | 1/6 | 2/9 |
+/// | D (datos) | vectores, listas | `nprobe` | recall@10 |
 /// |---|---|---|---|
-/// | 128 | 100.000, 316 | 0,970 (53) | |
-/// | 384 (MiniLM) | 100.000, 316 | 0,947 (53) | |
-/// | 768 (arxiv) | 100.000, 316 | 0,937 (53) | 0,952 (71) |
-/// | 1536 | 25.000, 158 | 0,967 (27) | 0,976 (36) |
+/// | 384 (MiniLM) | 100.000, 316 | 53 | 0,955 |
+/// | 768 (arxiv, instructor-xl) | 100.000, 316 | 80 | 0,967 |
+/// | 768 (e5: Wikipedia, arxiv, código) | 100.000, 316 | 80 | 0,951–0,981 |
+/// | 768 (e5: Wikipedia, código) | 25.000, 158 | 48 | 0,955–0,960 |
+/// | 1536 | 25.000, 158 | 48 | 0,989 |
 ///
-/// Lo que manda es el modelo de embeddings, no D: a 1536 el sexto ya
-/// bastaba. Pero D es lo único que kioku sabe del modelo, y a 768 el sexto
-/// se quedaba por debajo de 0,95. Más recall pide subir `SearchOpts::nprobe`
-/// a costa de velocidad.
+/// Lo que manda es el modelo de embeddings, no D: a 1536 bastaban menos. Pero
+/// D es lo único que kioku sabe del modelo, y a 768 una fracción fija se
+/// quedaba por debajo de 0,95 en las bases pequeñas: con pocas listas hace
+/// falta recorrer una parte mayor, y de ahí el sumando. Más recall pide subir
+/// `SearchOpts::nprobe` a costa de velocidad.
 pub fn default_nprobe(nlist: u32, dim: u32) -> u32 {
-    let wanted = if dim >= WIDE_DIM { (2 * u64::from(nlist)).div_ceil(9) as u32 } else { nlist.div_ceil(6) };
+    let wanted = if dim >= WIDE_DIM { (nlist.div_ceil(5) + 16).max((2 * u64::from(nlist)).div_ceil(9) as u32) } else { nlist.div_ceil(6) };
     wanted.max(8).min(nlist)
 }
 
@@ -212,6 +237,26 @@ pub(crate) fn kmeans(sample: &[Vec<u8>], n: usize, k: usize, iterations: u32, se
 mod tests {
     use super::*;
 
+    /// `2⟨c, q⟩ − w·‖c‖²` con las tres métricas, en un caso en el que cada
+    /// una elige una lista distinta.
+    #[test]
+    fn probe_weights_the_centroid_norm_by_metric() {
+        let n = 64;
+        let mut data = vec![0.0f32; 3 * n];
+        // Con q = e₀: ⟨c, q⟩ = 0,5, 0,6 y 0,7; ‖c‖² = 0,25, 0,55 y 0,98.
+        for (l, (ip, norm_sq)) in [(0.5f32, 0.25f32), (0.6, 0.55), (0.7, 0.98)].into_iter().enumerate() {
+            data[l * n] = ip;
+            data[l * n + 1] = (norm_sq - ip * ip).max(0.0).sqrt();
+        }
+        let cs = Centroids::from_f32(n, data);
+        let mut q = vec![0.0f32; n];
+        q[0] = 1.0;
+        assert_eq!(cs.probe(&q, Metric::L2, 1), [0]);
+        assert_eq!(cs.probe(&q, Metric::Cosine, 1), [1]);
+        assert_eq!(cs.probe(&q, Metric::Dot, 1), [2]);
+        assert_eq!(cs.probe(&q, Metric::Cosine, 3).len(), 3);
+    }
+
     #[test]
     fn default_nprobe_bounds() {
         for dim in [128, 384, 767] {
@@ -225,9 +270,10 @@ mod tests {
         for dim in [WIDE_DIM, 1536, 32768] {
             assert_eq!(default_nprobe(1, dim), 1);
             assert_eq!(default_nprobe(8, dim), 8);
-            assert_eq!(default_nprobe(36, dim), 8);
-            assert_eq!(default_nprobe(64, dim), 15);
-            assert_eq!(default_nprobe(316, dim), 71);
+            assert_eq!(default_nprobe(36, dim), 24);
+            assert_eq!(default_nprobe(64, dim), 29);
+            assert_eq!(default_nprobe(158, dim), 48);
+            assert_eq!(default_nprobe(316, dim), 80);
             assert_eq!(default_nprobe(4096, dim), 911);
         }
     }

@@ -162,6 +162,10 @@ re-rankear.
 - `[escala f32][n × i8]` del vector **ya rotado** (`n = padded_dim(D)`),
   con cuantización simétrica por vector.
 - Para D = 768 son **772 B**.
+- La escala de los vectores es `‖v‖ / ‖q‖`, para que el decuantizado tenga
+  la norma del original (`int8::encode_keeping_norm`, §5.5). Los centroides y
+  los vectores anteriores a ese cambio llevan el paso del redondeo; se leen
+  igual.
 - La rotación reparte las coordenadas extremas, así que la escala deja de
   depender de unas pocas. Medido en la fase 1 (`tests/quant.rs`, 2.000
   vectores anisótropos, 200 consultas): recall@10 frente a f32 de **0,966**
@@ -318,7 +322,7 @@ y lo insertado después se busca en plano hasta el siguiente `train`.
 - Los códigos RaBitQ se calculan sobre el **residuo** respecto al centroide
   de su lista, que es lo que les da precisión.
 - Búsqueda: (1) distancia de la consulta a todos los centroides, (2) se leen
-  las `nprobe` listas más cercanas, (3) estimación RaBitQ, (4) re-rank int8 de
+  las `nprobe` listas más prometedoras (§5.5), (3) estimación RaBitQ, (4) re-rank int8 de
   los candidatos.
 
 Los centroides se guardan en int8 (para 100.000 vectores a D = 768, 316 ×
@@ -366,15 +370,61 @@ mantenimiento escondido dentro de un `insert`.
   duplicado desde el último entrenamiento. griu decide; kioku no entrena por
   su cuenta.
 - `nprobe` por defecto (`ivf::default_nprobe(nlist, dim)`): `⌈nlist / 6⌉`
-  por debajo de D = 768 y `⌈2·nlist / 9⌉` desde ahí (`ivf::WIDE_DIM`),
-  nunca menos de 8 ni más que `nlist`. Con 100.000 vectores y 316 listas
-  son 53 y 71. El sexto se fijó en la fase 5 con MiniLM a D = 384 (ver la
-  fila de la fase 5 en §12). A D = 768 (arxiv) daba recall@10 0,937; con
-  71 listas da 0,952, a ~3.900 consultas/s frente a ~4.650 (p50 de 203 a
-  243 µs). Quien decide es el modelo de embeddings, no D: la base de
-  1536D (25.000 vectores, 158 listas) ya daba 0,967 con el sexto y pasa a
-  0,976 (~7.900 a ~6.900 consultas/s). Pero D es lo único que kioku sabe
-  del modelo.
+  por debajo de D = 768 y, desde ahí (`ivf::WIDE_DIM`), el mayor de
+  `⌈nlist / 5⌉ + 16` y `⌈2·nlist / 9⌉`, nunca menos de 8 ni más que
+  `nlist`. Con 316 listas son 53 y 80; con 158, 27 y 48. Quien decide es el
+  modelo de embeddings, no D, pero D es lo único que kioku sabe del modelo.
+  Las medidas están en §5.5.
+
+### 5.5 Modelos que concentran los vectores (e5)
+
+Los vectores de `multilingual-e5-base` ocupan un cono estrecho: el coseno de
+uno cualquiera con la media es ~0,85–0,9, y el de una consulta con su décimo
+vecino, ~0,80–0,86, con huecos de ~5·10⁻⁴ entre vecinos seguidos. El valor
+por defecto daba ahí un recall@10 de 0,84–0,95. Tres cambios, ninguno del
+formato:
+
+- **Elección de listas** (`Centroids::probe`). Con coseno se ordenan por
+  `2⟨c, q⟩ − ‖c‖²/2`, no por distancia L2 (`− ‖c‖²`). La consulta está lejos
+  de todos los centroides, y la L2 favorecía las listas dispersas. Vecinos
+  contenidos en 71 de 316 listas: en código, 86 % → 97 %; en Wikipedia en
+  español, 94 % → 97 %; con instructor-xl, 96,0 % → 96,8 %.
+- **Escala del int8** (`int8::encode_keeping_norm`). Se guarda
+  `‖v‖ / ‖q‖` en vez del paso del redondeo. El error queda perpendicular al
+  vector, y casi a sus consultas cercanas: la desviación baja de 2,6·10⁻⁴ a
+  1,3–1,6·10⁻⁴, y el recall del int8 recorriendo todo, de ~0,978 a ~0,988.
+  Lo tienen los vectores escritos desde este cambio; los anteriores se leen
+  igual, con la precisión que tenían.
+- **Consulta centrada por lista** (`Segment::cosine`). La cota de RaBitQ es
+  proporcional a la norma de la consulta. Se estima `⟨r, q − α·c⟩`, con
+  `α = ⟨q, c⟩ / ‖c‖²`, y se suma `α·⟨r, c⟩ = α·(1 − ‖c‖² − ‖r‖²) / 2`, que sale de
+  lo ya guardado. La parte de la consulta que queda mide ~0,55. Cuesta unas
+  tablas por lista (`Query::from_rotated`, ahora con SIMD), así que solo se
+  hace si esa parte, al cuadrado y de media, no pasa de 0,37
+  (`CENTER_MAX_PERP`).
+
+Medido el 2026-12-14: coseno, `k` = 10, 1.000 consultas, un hilo fijo y la
+mejor de cuatro pasadas, en un equipo con otra carga (los tiempos varían un
+10–20 %). 316 listas con 100.000 vectores y 158 con 25.000. Las consultas de
+e5 son los primeros 120 caracteres de fragmentos que no están en la base.
+
+| Datos | recall antes | recall ahora | µs antes | µs ahora |
+|---|---|---|---|---|
+| e5, Wikipedia en inglés, 100.000 | 0,940 | 0,961 | 737 | 348 |
+| e5, Wikipedia en español, 100.000 | 0,925 | 0,970 | 801 | 369 |
+| e5, Wikipedia en japonés, 100.000 | 0,953 | 0,981 | 627 | 356 |
+| e5, títulos de arXiv, 100.000 | 0,913 | 0,955 | 624 | 371 |
+| e5, Rust, 100.000 | 0,894 | 0,953 | 742 | 386 |
+| e5, Python/C/JS, 100.000 | 0,845 | 0,962 | 753 | 375 |
+| e5, Wikipedia en español, 25.000 | 0,898 | 0,960 | 290 | 161 |
+| e5, Python/C/JS, 25.000 | 0,772 | 0,955 | 264 | 177 |
+| instructor-xl, arXiv, 100.000 | 0,952 | 0,967 | 289 | 325 |
+| instructor-xl, arXiv, 25.000 | 0,929 | 0,964 | 123 | 122 |
+| MiniLM, DBpedia (D = 384), 100.000 | 0,947 | 0,955 | 125 | 119 |
+| D = 1536, 25.000 | 0,976 | 0,989 | 138 | 234 |
+
+A D = 1536 el valor por defecto recorre más listas de las que necesita; con
+36, como antes, da 0,984 en ~130–185 µs.
 
 **Pregunta abierta para griu**: si preferís que el paso de plano a IVF sea
 automático al cruzar `ivf_threshold` dentro del `commit`, es poco código.
