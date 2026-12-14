@@ -78,6 +78,22 @@ fn split_after_search() -> (usize, usize) {
     (hot, pages)
 }
 
+/// Los int8 y los códigos que carga el índice en RAM no se quedan además en
+/// la caché de páginas: tras la primera búsqueda solo están las internas del
+/// árbol y las de META y los aciertos.
+#[test]
+fn the_in_ram_index_is_not_cached_twice() {
+    let c = Collection::create(Box::new(MemStorage::new()), CollectionOpts::new("m", DIM as u32, Metric::Cosine)).unwrap();
+    let vs = vectors(7, 5000);
+    let chunks: Vec<Chunk<'_>> = vs.iter().map(|v| Chunk { embedding: v, text: "", span: (0, 0) }).collect();
+    c.insert(&SourceRef { uri: "doc", content_hash: [0; 32], indexed_at: 0 }, &chunks).unwrap();
+    c.drop_caches();
+    ids(&c, &query(0));
+    let (hot, pages) = (c.hot_bytes(), c.ram_bytes() - c.hot_bytes());
+    assert!(hot > 5000 * DIM, "los int8 están en el índice: {hot}");
+    assert!(pages * 4 < hot, "{pages} bytes de páginas junto a {hot} de índice");
+}
+
 /// `n` bases ya consultadas con `query(1)` y unidas después, en orden, a
 /// `budget`: la primera es la menos reciente. Unirse no desaloja nada.
 fn warm_bases<const N: usize>(budget: &Budget) -> [Collection; N] {
@@ -123,10 +139,11 @@ fn the_least_recently_used_idle_base_loses_its_pages_first() {
     ids(&a, &q);
     assert_eq!((b.ram_bytes(), b.hot_bytes()), (h, h), "ahora la menos reciente es b");
     assert_eq!(c.ram_bytes(), r);
-    // Con el índice aún en RAM, a no vuelve a leer las páginas de códigos:
-    // recarga menos de lo que soltó.
+    // Con el índice aún en RAM, a recarga solo las páginas de sus aciertos:
+    // las de códigos e int8 no pasan por la caché (`tx::Bulk`), así que son
+    // justo las que soltó.
     assert_eq!(a.hot_bytes(), h);
-    assert!(a.ram_bytes() > h && a.ram_bytes() < r, "a recarga solo parte de sus páginas: {} de {r}", a.ram_bytes());
+    assert_eq!(a.ram_bytes(), r);
     assert!(budget.used() <= budget.limit());
 }
 

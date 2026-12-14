@@ -115,6 +115,31 @@ Se descarta «varias colecciones en un fichero» por tres razones:
   caché, sin el coste fijo de apertura), `Collection::drop_caches` lo
   suelta a mano, y `hot_bytes`/`drop_hot` siguen para el índice solo.
 
+- **RAM por base, revisada el 2026-12-14.** Las cifras de arriba son
+  anteriores a tres cambios:
+  - La caché de páginas crece con lo que se lee; antes reservaba al abrir los
+    huecos de sus 1.024 páginas, ~82 KiB por base.
+  - Lo que se carga en el índice en RAM (códigos, centroides e int8) ya no se
+    queda además en la caché de páginas (`tx::Bulk`): era una segunda copia de
+    los int8.
+  - Los búferes del índice se ajustan a su contenido.
+
+  Con 1.000 bases de 200 vectores a D = 384 y 5.000 consultas de Zipf s = 1
+  (`examples/rivales.rs`, modo `muchas`), el aumento de `VmRSS` es:
+
+  | | recién abiertas | tras las consultas | consultas/s |
+  |---|---|---|---|
+  | antes | 92,7 MiB | 242 MiB | ~16.700 |
+  | ahora | 13,5 MiB | 89 MiB | ~17.900 |
+  | ahora, `Budget` de 50 MiB | 12,1 MiB | 63 MiB | ~16.800 |
+  | ahora, `Budget` de 25 MiB | 12,1 MiB | 37 MiB | ~14.800 |
+  | ahora, `Budget` de 12 MiB | 12,1 MiB | 24 MiB | ~12.500 |
+
+  Una base abierta cuesta ~14 KiB y una ya consultada de 200 vectores,
+  ~103 KiB más, de los que ~78 son los int8. La primera búsqueda tras un
+  commit vuelve a leer los int8 del fichero en vez de la caché: con 200
+  vectores, de ~183 a ~211 µs; con 25.000 o más no se nota.
+
 Lo que kioku sí ofrece es **buscar en varias a la vez** (§7).
 
 ## 4. Cuantización

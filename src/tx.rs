@@ -16,7 +16,7 @@ use crate::freelist::Freelist;
 use crate::header::{Geometry, FORMAT_MAJOR, MAX_PAGE_SIZE, MIN_PAGE_SIZE, FLAG_ENCRYPTED};
 use crate::index::{index_key, primary_of, IndexDef, CATALOG_NS, INDEX_NS_BASE, OWNED_TAG};
 use crate::meta::{Meta, MetaSlot};
-use crate::page::ValidPage;
+use crate::page::{PageType, ValidPage};
 use crate::pager::Pager;
 use crate::{Error, PageNo, Result, Storage, TxnId};
 
@@ -1564,6 +1564,63 @@ impl PageSource for ReadTxn<'_> {
 
     fn max_pages(&self) -> PageNo {
         self.meta.n_pages
+    }
+}
+
+/// Una lectura que carga en RAM, ya decodificado, todo lo que recorre
+/// (`collection::hot`). Sus hojas y páginas de overflow no entran en la caché
+/// de páginas, donde serían una segunda copia que nadie vuelve a pedir
+/// mientras dure la primera. Las internas sí: las comparten los demás
+/// descensos.
+///
+/// Un cursor vuelve a pedir su hoja en cada paso, así que las últimas hojas
+/// se guardan aquí mientras dura la carga: una por cursor a la vez, y la
+/// región recorre dos (LISTS y REGION).
+pub(crate) struct Bulk<'a, 'db> {
+    txn: &'a ReadTxn<'db>,
+    leaves: core::cell::RefCell<[Option<(PageNo, ValidPage)>; 2]>,
+}
+
+impl<'a, 'db> Bulk<'a, 'db> {
+    pub(crate) fn new(txn: &'a ReadTxn<'db>) -> Self {
+        Self { txn, leaves: Default::default() }
+    }
+
+    /// Bytes del fichero según la instantánea: techo de lo que se puede
+    /// cargar de él.
+    pub(crate) fn file_bytes(&self) -> u64 {
+        u64::from(self.txn.meta.n_pages) * u64::from(self.txn.db.pager.page_size)
+    }
+
+    pub(crate) fn get(&self, ns: u8, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        crate::tree::get(self, self.txn.meta.root, &scoped(ns, key))
+    }
+
+    pub(crate) fn scan(&self, ns: u8, from: &[u8], to: &[u8]) -> Result<crate::tree::Cursor<'_, Self>> {
+        crate::tree::Cursor::new(self, self.txn.meta.root, ns, from, to)
+    }
+}
+
+impl PageSource for Bulk<'_, '_> {
+    fn read_page(&self, page: PageNo) -> Result<ValidPage> {
+        let mut leaves = self.leaves.borrow_mut();
+        if let Some(i) = leaves.iter().position(|l| l.as_ref().is_some_and(|(n, _)| *n == page)) {
+            // La más reciente, delante: la otra es la que se echa.
+            leaves[..=i].rotate_right(1);
+            if let Some((_, p)) = &leaves[0] {
+                return Ok(p.clone());
+            }
+        }
+        let p = self.txn.db.pager.read_keeping(page, |p| p.page().page_type() == PageType::Internal)?;
+        if p.page().page_type() == PageType::Leaf {
+            leaves.rotate_right(1);
+            leaves[0] = Some((page, p.clone()));
+        }
+        Ok(p)
+    }
+
+    fn max_pages(&self) -> PageNo {
+        self.txn.max_pages()
     }
 }
 

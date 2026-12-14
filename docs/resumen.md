@@ -129,16 +129,20 @@ con 316, ~355.
   RAM frente a 104–127 MiB; con el re-rank en RAM son ~39 MiB más (sin
   volver a medir). Ocupa 607 bytes de disco por vector frente a 1.566–2.359. sqlite-vec es búsqueda exacta: recall 1,0,
   pero 18 consultas/s.
-- **1.000 bases de 200 vectores:** kioku es el más rápido, con 11.810
-  consultas/s, 5 veces sqlite-vec y 10 veces LanceDB. Es también el que más
-  RAM usa: 185 MiB frente a 81 MiB de LanceDB, medido sin `Budget`.
+- **1.000 bases de 200 vectores** (2026-12-14): ~20.000 consultas/s frente
+  a 950–2.800 de sqlite-vec y 720–1.010 de LanceDB. Recién abiertas ocupa
+  13,5 MiB, el que menos. Tras las consultas, 89 MiB frente a 58–61 de
+  LanceDB y 140 de sqlite-vec; con un `Budget` de 25 MiB, 37 MiB a ~14.800
+  consultas/s.
 - **Construcción:** es lo único en que pierde en una base grande: 14 s frente
   a 1–9 s.
 
-**RAM por base:** abrir una base cuesta ~94 KiB fijos. Lo demás es el índice
-en RAM, que ahora incluye los int8 del re-rank (`dim + 12` bytes por
-vector), y la caché de páginas. El `Budget` suelta primero las páginas de las
-bases ociosas y luego su índice, en orden LRU.
+**RAM por base:** abrir una base cuesta ~14 KiB (eran ~94 hasta el
+2026-12-14). Lo demás es el índice en RAM, que incluye los int8 del re-rank
+(`dim + 12` bytes por vector), y la caché de páginas, que crece con lo que se
+lee y no guarda una segunda copia de lo que ya está en el índice. El `Budget`
+suelta primero las páginas de las bases ociosas y luego su índice, en orden
+LRU.
 
 ## Límites conocidos y pendientes
 
@@ -150,7 +154,7 @@ bases ociosas y luego su índice, en orden LRU.
   consultas/s (`diseno-vectorial.md` §5.5).
 - **Sin medir tras §15:** la RAM en el escenario de 1.000 bases, D = 768 y
   la primera búsqueda tras un commit (carga VECS entero).
-- **RAM con muchas bases abiertas:** los ~94 KiB fijos por base no los
+- **RAM con muchas bases abiertas:** los ~14 KiB fijos por base no los
   acota el `Budget`.
 - **Sin medir:** varios hilos con datos reales, caché fría, D=768 con datos
   reales, recall en el escenario de muchas bases.

@@ -60,7 +60,8 @@ type PageMap = HashMap<PageNo, u32, BuildHasherDefault<PageHasher>>;
 /// Lectura y escritura de páginas con una caché de tamaño fijo.
 ///
 /// El presupuesto es en páginas, no en bytes, y no crece nunca: es la garantía
-/// de RAM constante por base abierta. Con `cache_pages = 0` cada lectura va al
+/// de RAM acotada por base abierta. Es un techo, no una reserva: la caché
+/// ocupa lo que se ha leído. Con `cache_pages = 0` cada lectura va al
 /// medio de almacenamiento y se delega el cacheo al sistema operativo.
 pub struct Pager {
     storage: Box<dyn Storage>,
@@ -76,7 +77,7 @@ pub struct Pager {
     /// copiado aquí para que una lectura no tome el `RwLock` de la
     /// geometría: con varios hilos leyendo a la vez, hasta un cerrojo de
     /// lectura hace rebotar su línea de caché entre núcleos.
-    page_size: u32,
+    pub(crate) page_size: u32,
     /// La caché, partida en [`Shards`]. En `Arc` para que [`PageCache`] la
     /// alcance desde fuera del `Db`: el presupuesto de RAM entre bases
     /// (`collection::budget`) vacía la caché de una base ociosa sin pasar
@@ -335,6 +336,15 @@ impl Pager {
     /// que hay que evitar no es "validar demasiado pronto", es "no
     /// invalidar", y de eso no se ha tocado nada.
     pub fn read(&self, page_no: PageNo) -> Result<ValidPage> {
+        self.read_keeping(page_no, |_| true)
+    }
+
+    /// Como [`read`](Self::read), pero una página leída del medio solo entra
+    /// en la caché si `keep` dice que sí. Un acierto sirve igual. Es para
+    /// quien recorre páginas una vez y se queda con su contenido
+    /// decodificado (`tx::Bulk`): guardarlas además aquí sería tenerlo dos
+    /// veces en RAM.
+    pub fn read_keeping(&self, page_no: PageNo, keep: impl FnOnce(&ValidPage) -> bool) -> Result<ValidPage> {
         let shard = self.cache.of(page_no);
         shard.reads.fetch_add(1, Ordering::Relaxed);
         // Lo pendiente manda sobre el medio y sobre la caché: es la versión
@@ -375,7 +385,9 @@ impl Pager {
         // en la caché — así que no ocupa sitio ni se le vuelve a preguntar.
         let page = ValidPage::parse(bytes, page_no)?;
 
-        shard.lock().fill(page_no, seen, page.clone());
+        if keep(&page) {
+            shard.lock().fill(page_no, seen, page.clone());
+        }
         Ok(page)
     }
 
@@ -720,7 +732,7 @@ impl PageCache {
     /// Bytes de página retenidos: un hueco por página, incluidos los
     /// liberados por una invalidación, que conservan la suya hasta que otro
     /// relleno la pise (ver `Cache::release`). No cuenta el mapa ni la
-    /// lista de huecos, reservados al abrir y fijos.
+    /// lista de huecos, que crecen con ellas: menos de 150 bytes por página.
     pub(crate) fn bytes(&self) -> usize {
         self.cache.shards.iter().map(|s| s.lock().slots.len()).sum::<usize>() * self.page_size
     }
@@ -841,15 +853,17 @@ impl Shard {
 
 impl Cache {
     fn new(budget: usize) -> Self {
-        // El presupuesto se reserva entero de una vez: ni el mapa ni los
-        // huecos crecen después, y la RAM de la caché queda fijada al abrir.
+        // Ni el mapa ni los huecos se reservan aquí: crecen con las páginas
+        // que entran, hasta `budget`. Reservarlos enteros costaba ~82 KiB
+        // por base abierta con el presupuesto de las colecciones (1.024
+        // páginas), aunque la base tuviera cuarenta o nadie la leyera.
         // Un presupuesto que no cabe en un índice de 32 bits (`NIL` incluido)
         // se recorta: 2^32 - 1 páginas es más RAM de la que puede tener la
         // máquina.
         let budget = budget.min(NIL as usize);
         Self {
-            map: PageMap::with_capacity_and_hasher(budget, Default::default()),
-            slots: Vec::with_capacity(budget),
+            map: PageMap::default(),
+            slots: Vec::new(),
             free: Vec::new(),
             head: NIL,
             tail: NIL,
@@ -960,8 +974,8 @@ impl Cache {
     }
 
     /// Vacía la caché y suelta las páginas, también las de los huecos
-    /// liberados. Conserva la capacidad reservada al abrir, que es parte del
-    /// coste fijo por base y no crece.
+    /// liberados, y la memoria del mapa y de los huecos: una base vaciada
+    /// queda como recién abierta.
     ///
     /// No sube `epoch`: vaciar no deja viejo ningún relleno en curso. Una
     /// página que un lector leyó del medio antes de esto sigue siendo la
@@ -969,9 +983,9 @@ impl Cache {
     /// comprueba con el `epoch` que vio al fallar. Las dos invariantes de
     /// `Cache` se cumplen trivialmente con el mapa vacío.
     fn clear(&mut self) {
-        self.map.clear();
-        self.slots.clear();
-        self.free.clear();
+        self.map = PageMap::default();
+        self.slots = Vec::new();
+        self.free = Vec::new();
         self.head = NIL;
         self.tail = NIL;
     }
@@ -1041,6 +1055,38 @@ mod tests {
             page_size: 512, format_major: FORMAT_MAJOR, format_minor: 0, flags: 0,
             db_id: [0; 16], created_unix: 0, meta_a_page: 1, meta_b_page: 8,
         }
+    }
+
+    /// El presupuesto es un techo, no una reserva: abrir no reserva nada, y
+    /// vaciar devuelve lo que creció.
+    #[test]
+    fn the_cache_reserves_nothing_until_pages_come_in() {
+        let reserved = |p: &Pager| p.cache.shards.iter().map(|s| { let c = s.lock(); c.map.capacity() + c.slots.capacity() }).sum::<usize>();
+        let p = pager(1024);
+        assert_eq!(reserved(&p), 0);
+        for n in 3..40 {
+            p.write(n, &marked_page(n)).unwrap();
+            p.read(n).unwrap();
+        }
+        let used = reserved(&p);
+        assert!(used > 0 && used < 1024, "{used}");
+        p.page_cache().clear();
+        assert_eq!(reserved(&p), 0);
+    }
+
+    /// Una página que `keep` rechaza se sirve igual y no entra; una que ya
+    /// estaba sigue siendo un acierto.
+    #[test]
+    fn a_rejected_page_is_served_but_not_cached() {
+        let p = pager(8);
+        p.write(3, &marked_page(3)).unwrap();
+        assert_eq!(p.read_keeping(3, |_| false).unwrap().bytes(), marked_page(3));
+        assert_eq!(p.page_cache().bytes(), 0);
+        p.read(3).unwrap();
+        let held = p.page_cache().bytes();
+        assert!(held > 0);
+        p.read_keeping(3, |_| false).unwrap();
+        assert_eq!(p.page_cache().bytes(), held);
     }
 
     fn pager(cache_pages: usize) -> Pager {

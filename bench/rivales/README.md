@@ -82,7 +82,21 @@ del sistema operativo.
 | sqlite-vec | 2.307 | 368 | 67,4 | 139,8 | 1.539,1 | 18,3 |
 | lancedb | 1.158 | 789 | 31,5 | 81,4 | 294,9 | 1,6 |
 
+Repetido el 2026-12-14 en el mismo equipo, tras reducir la RAM por base
+(`docs/diseno-vectorial.md` §3). Dos pasadas de cada motor:
+
+| motor | consultas/s | p50 (µs) | RAM al abrir (MiB) | RAM tras buscar (MiB) |
+|---|---|---|---|---|
+| kioku | 20.150–20.410 | 28 | 13,5 | 89,3 |
+| sqlite-vec | 950–2.830 | 333–342 | 67,4 | 139,7 |
+| lancedb | 720–1.010 | 943–977 | 22,4–24,5 | 58,0–61,2 |
+
+Con un `Budget` de 25 MiB, kioku se queda en 36,9 MiB a ~14.800 consultas/s.
+
 ## Lectura
+
+Lo que sigue se escribió con las tablas del 2026-12-06; lo de la RAM con
+muchas bases ya no vale.
 
 **Una base.**
 - **Velocidad:** kioku gana a igual `nprobe` y a igual recall: 2,6–3 veces

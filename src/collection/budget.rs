@@ -19,11 +19,10 @@
 //!
 //! La base sigue abierta, y su siguiente búsqueda solo paga volver a leer
 //! lo que se soltó. El orden sale de lo que cuesta recargar cada cosa:
-//! las páginas son sobre todo vectores int8 del re-rank, que una búsqueda
-//! vuelve a traer de pocas en pocas, mientras que rehacer el índice de una
-//! lista obliga a recorrer todos sus códigos. Medido con 1.000 bases de
-//! 2.000 vectores a D = 384 (`examples/medidas.rs`, modo `muchas`), la
-//! caché es el 84 % de lo retenido y el índice el 16 %.
+//! las páginas son las de los textos y fuentes de los aciertos, que una
+//! búsqueda vuelve a traer de pocas en pocas, mientras que rehacer el índice
+//! obliga a recorrer todos los códigos y los int8. Lo que carga el índice no
+//! se queda además en la caché (`tx::Bulk`).
 //!
 //! Se suelta por bases enteras y no por entradas sueltas porque griu busca
 //! en pocas bases por pregunta y deja el resto ociosas: soltar las ociosas

@@ -31,7 +31,7 @@ use wide::bytemuck::cast;
 use wide::f32x8;
 use crate::profile::{self, Clock, Count, Phase};
 use crate::quant::{int8::Int8, Metric};
-use crate::tx::ReadTxn;
+use crate::tx::{Bulk, ReadTxn};
 use crate::{Error, Result};
 
 /// ε₀ de la cota usada para podar candidatos. Con 3 la cota se cumple en
@@ -148,7 +148,7 @@ fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize, code_bits: u8, vecs: Op
         Ok(l) => (l.to_be_bytes().to_vec(), l.checked_add(1).map_or_else(|| upper(2), |n| n.to_be_bytes().to_vec())),
         Err(_) => (Vec::new(), upper(10)),
     };
-    r.scan(NS_CODES, &from, &to)?.for_each(|key, val| {
+    Bulk::new(r).scan(NS_CODES, &from, &to)?.for_each(|key, val| {
         let (_, id) = parse_code_key(key)?;
         let code = if code_bits > 1 {
             let (code, f) = exrabitq::parse(val, dim, code_bits, &mut list.ext)?;
@@ -173,6 +173,13 @@ fn load_list(r: &ReadTxn<'_>, seg: &Segment, dim: usize, code_bits: u8, vecs: Op
         pack_block(&codes, stride, &mut list.blocks);
         list.factors.push(BlockFactors::new(fs));
     }
+    // Se queda en RAM mientras viva la instantánea: sin lo que sobró al
+    // crecer, hasta el doble.
+    list.ids.shrink_to_fit();
+    list.slots.shrink_to_fit();
+    list.blocks.shrink_to_fit();
+    list.factors.shrink_to_fit();
+    list.ext.shrink_to_fit();
     Ok(list)
 }
 
@@ -186,8 +193,11 @@ impl Collection {
         if count.saturating_mul(len as u64) > self.rerank_ram_max() {
             return Ok(None);
         }
-        let (mut ids, mut data) = (Vec::new(), Vec::new());
-        self.store.for_each(r, 0, |id, v| {
+        // `count` es un dato del fichero: solo orienta la reserva, que ya
+        // está acotada por `rerank_ram_max` y por lo que cabe en él.
+        let n = usize::try_from(count.min(Bulk::new(r).file_bytes() / len.max(1) as u64)).unwrap_or(0);
+        let (mut ids, mut data) = (Vec::with_capacity(n), Vec::with_capacity(n * len));
+        self.store.for_each(&Bulk::new(r), 0, |id, v| {
             ids.push(id);
             data.extend_from_slice(v);
             Ok(())
@@ -344,7 +354,7 @@ impl Collection {
             segments.push(Segment { key: hot::FLAT, query: None, add: 0.0, tilt: 0.0 });
         } else {
             let cs = self.hot.centroids(r.txn_id(), || {
-                Centroids::from_cursor(r.scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)
+                Centroids::from_cursor(Bulk::new(r).scan(NS_CENTROIDS, &[], &upper(2))?, qv.len(), nlist)
             })?;
             let nprobe = nprobe.unwrap_or_else(|| default_nprobe(nlist, self.info.dim)).clamp(1, nlist);
             // Cada lista elegida con su `⟨c, q⟩`.

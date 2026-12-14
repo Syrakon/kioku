@@ -57,6 +57,10 @@
   - La consulta se centra en cada lista cuando eso acorta la cota.
   - `ivf::default_nprobe` desde D = 768 pasa de `⌈2·nlist/9⌉` a, como
     mínimo, `⌈nlist/5⌉ + 16`.
+- **RAM por base abierta:** de ~94 a ~14 KiB recién abierta, y a menos de la
+  mitad tras buscar en bases pequeñas. La caché de páginas ya no se reserva al
+  abrir, y lo que se carga en el índice en RAM no se guarda también en ella.
+  Ver `docs/diseno-vectorial.md` §3.
 - `Info` pierde `code_bits`, que `train` puede cambiar con la base abierta:
   se lee con `Collection::code_bits`.
 

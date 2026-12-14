@@ -35,7 +35,7 @@ use std::vec::Vec;
 
 use super::records::*;
 use crate::tree::Cursor;
-use crate::tx::{PageSource, ReadTxn, WriteTxn};
+use crate::tx::{Bulk, PageSource, ReadTxn, WriteTxn};
 use crate::{Error, Result};
 
 /// Escala de un int8 borrado.
@@ -54,6 +54,15 @@ impl Snap for ReadTxn<'_> {
     }
     fn scan(&self, ns: u8, from: &[u8], to: &[u8]) -> Result<Cursor<'_, Self>> {
         ReadTxn::scan(self, ns, from, to)
+    }
+}
+
+impl Snap for Bulk<'_, '_> {
+    fn get(&self, ns: u8, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Bulk::get(self, ns, key)
+    }
+    fn scan(&self, ns: u8, from: &[u8], to: &[u8]) -> Result<Cursor<'_, Self>> {
+        Bulk::scan(self, ns, from, to)
     }
 }
 
