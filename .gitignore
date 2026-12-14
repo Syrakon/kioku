@@ -5,3 +5,4 @@ docs/superpowers/
 
 # Entorno de uv del benchmark contra rivales.
 bench/rivales/.venv/
+bench/rivales/__pycache__/

@@ -127,6 +127,134 @@ del IVF sobre estos datos y no de la cuantización de kioku: recorriendo las
 arriba son de antes del cambio. Más detalle en la fase 5 de
 `docs/diseno-vectorial.md`.
 
+## FAISS, USearch y Qdrant, a igual recall
+
+`indices.py` y `comparar.py`, medido el 2026-12-14 en el mismo equipo, con FAISS
+1.16.1, USearch 2.26.6 y Qdrant 1.20.3.
+
+```text
+cd bench/rivales
+QDRANT_BIN=<binario> uv run python comparar.py <trabajo> <datos>...
+```
+
+- **Cómo se compara.** De cada motor se barre el parámetro que cambia recall por
+  velocidad, y la tabla da las consultas por segundo con recall@10 de 0,95 y
+  0,98, interpoladas entre los dos puntos vecinos.
+- **Un hilo por consulta**, fijado a un núcleo. La construcción usa todos los
+  que cada motor sepa usar.
+- **FAISS y USearch reciben las 1.000 consultas en una llamada**, así que no
+  pagan Python por consulta. kioku las recibe de una en una y lee además la
+  procedencia de cada acierto.
+- **Qdrant es un servidor**: cada consulta paga un viaje por gRPC y Python, que
+  es buena parte de su tiempo. Su cifra no mide solo el índice.
+- **Grafos**: M = 16 y `efConstruction` = 256 en todos. IVF: √n listas.
+- **RAM**: la máxima tras consultar. FAISS y USearch cargan el índice entero.
+- `kioku-ivf` y `kioku-grafo` fuerzan el índice. Por defecto kioku usa IVF por
+  debajo de 200.000 vectores y el grafo desde ahí.
+
+#### DBpedia con MiniLM, D = 384, 100,000 vectores
+
+| motor | q/s a 0,95 | q/s a 0,98 | recall máximo | RAM (MiB) | disco (MiB) | construcción (s) |
+|---|---|---|---|---|---|---|
+| kioku-ivf | 10166 | 5990 | 0,994 | 48 | 52 | 6 |
+| kioku-grafo | 6972 | 3558 | 0,985 | 39 | 78 | 6 |
+| faiss-ivf-rabitq | 3522 | 1645 | 0,991 | 82 | 43 | 1 |
+| faiss-ivf-pqfs | 9629 | 4520 | 0,992 | 85 | 47 | 1 |
+| faiss-hnsw | 7030 | 4108 | 0,996 | 162 | 160 | 18 |
+| faiss-hnsw-sq8 | 9348 | 4385 | 0,989 | 53 | 50 | 7 |
+| usearch-f32 | 2958 | 1589 | 0,996 | 175 | 161 | 17 |
+| usearch-i8 | no llega | no llega | 0,939 | 65 | 51 | 4 |
+| qdrant | 2137 | 1807 | 0,996 | 235 | 354 | 15 |
+
+#### arXiv con instructor-xl, D = 768, 100,000 vectores
+
+| motor | q/s a 0,95 | q/s a 0,98 | recall máximo | RAM (MiB) | disco (MiB) | construcción (s) |
+|---|---|---|---|---|---|---|
+| kioku-ivf | 5369 | 3371 | 0,992 | 90 | 98 | 10 |
+| kioku-grafo | 4968 | 3120 | 0,990 | 64 | 144 | 13 |
+| faiss-ivf-rabitq | 2389 | 1179 | 0,992 | 124 | 85 | 2 |
+| faiss-ivf-pqfs | 4491 | 2402 | 0,992 | 116 | 94 | 2 |
+| faiss-hnsw | 5031 | 2923 | 0,998 | 309 | 307 | 50 |
+| faiss-hnsw-sq8 | 5887 | 2686 | 0,990 | 89 | 87 | 14 |
+| usearch-f32 | 1996 | 1145 | 0,997 | 321 | 307 | 47 |
+| usearch-i8 | no llega | no llega | 0,899 | 101 | 87 | 9 |
+| qdrant | 1905 | 1624 | 0,999 | 303 | 537 | 25 |
+
+#### Wikipedia en español con multilingual-e5-base, D = 768, 100,000 vectores
+
+| motor | q/s a 0,95 | q/s a 0,98 | recall máximo | RAM (MiB) | disco (MiB) | construcción (s) |
+|---|---|---|---|---|---|---|
+| kioku-ivf | 4572 | 2266 | 0,987 | 92 | 98 | 10 |
+| kioku-grafo | 1481 | no llega | 0,954 | 64 | 144 | 13 |
+| faiss-ivf-rabitq | 1572 | 759 | 0,985 | 124 | 85 | 2 |
+| faiss-ivf-pqfs | 3020 | 1525 | 0,985 | 116 | 94 | 4 |
+| faiss-hnsw | 2544 | 1408 | 0,996 | 309 | 307 | 49 |
+| faiss-hnsw-sq8 | 2638 | 958 | 0,982 | 89 | 87 | 13 |
+| usearch-f32 | 1033 | 566 | 0,993 | 321 | 307 | 42 |
+| usearch-i8 | no llega | no llega | 0,797 | 101 | 87 | 8 |
+| qdrant | 1507 | 1130 | 0,996 | 296 | 537 | 26 |
+
+#### Código Python, C y JS con multilingual-e5-base, D = 768, 100,000 vectores
+
+| motor | q/s a 0,95 | q/s a 0,98 | recall máximo | RAM (MiB) | disco (MiB) | construcción (s) |
+|---|---|---|---|---|---|---|
+| kioku-ivf | 3695 | 1980 | 0,986 | 93 | 98 | 11 |
+| kioku-grafo | no llega | no llega | 0,935 | 64 | 144 | 11 |
+| faiss-ivf-rabitq | 1055 | 514 | 0,980 | 124 | 85 | 2 |
+| faiss-ivf-pqfs | 1802 | no llega | 0,977 | 116 | 94 | 2 |
+| faiss-hnsw | 1487 | no llega | 0,972 | 309 | 307 | 41 |
+| faiss-hnsw-sq8 | 1310 | no llega | 0,961 | 89 | 87 | 11 |
+| usearch-f32 | 590 | no llega | 0,973 | 321 | 307 | 43 |
+| usearch-i8 | no llega | no llega | 0,749 | 101 | 87 | 9 |
+| qdrant | 755 | 475 | 0,982 | 574 | 1008 | 20 |
+
+#### DBpedia con MiniLM, D = 384, 980,300 vectores
+
+| motor | q/s a 0,95 | q/s a 0,98 | recall máximo | RAM (MiB) | disco (MiB) | construcción (s) |
+|---|---|---|---|---|---|---|
+| kioku-ivf | 1770 | 870 | 0,987 | 187 | 552 | 177 |
+| kioku-grafo | 4852 | 2916 | 0,988 | 349 | 773 | 98 |
+| faiss-ivf-rabitq | 1588 | 556 | 0,983 | 463 | 421 | 13 |
+| faiss-ivf-pqfs | 2963 | 1037 | 0,984 | 497 | 459 | 11 |
+| faiss-hnsw | 5554 | 2673 | 0,995 | 1574 | 1571 | 292 |
+| faiss-hnsw-sq8 | 5726 | 2087 | 0,987 | 497 | 494 | 131 |
+| usearch-f32 | 2136 | 1085 | 0,995 | 1668 | 1575 | 306 |
+| usearch-i8 | no llega | no llega | 0,939 | 592 | 498 | 106 |
+| qdrant | 1868 | 1461 | 0,996 | 709 | 2048 | 207 |
+
+#### arXiv con instructor-xl, D = 768, 1,000,000 de vectores
+
+| motor | q/s a 0,95 | q/s a 0,98 | recall máximo | RAM (MiB) | disco (MiB) | construcción (s) |
+|---|---|---|---|---|---|---|
+| kioku-ivf | 740 | 383 | 0,984 | 330 | 1076 | 334 |
+| kioku-grafo | 3029 | 1833 | 0,987 | 602 | 1439 | 204 |
+| faiss-ivf-rabitq | 749 | 290 | 0,981 | 886 | 844 | 26 |
+| faiss-ivf-pqfs | 956 | 398 | 0,981 | 953 | 929 | 27 |
+| faiss-hnsw | 3979 | 2063 | 0,996 | 3070 | 3067 | 744 |
+| faiss-hnsw-sq8 | 4489 | 1456 | 0,985 | 873 | 870 | 218 |
+| usearch-f32 | 1578 | 810 | 0,995 | 3168 | 3071 | 720 |
+| usearch-i8 | no llega | no llega | 0,895 | 972 | 874 | 191 |
+| qdrant | 1690 | 1341 | 0,998 | 1151 | 3914 | 445 |
+
+**Lectura**
+
+- **Con 100.000 vectores, el IVF de kioku es el más rápido** en siete de las ocho
+  comparaciones. La otra, a 0,95 con instructor-xl, la gana el HNSW con SQ8 de
+  FAISS por un 10 %. Con e5 da entre 1,5 y 3,9 veces las consultas del mejor
+  rival.
+- **Con un millón gana FAISS a 0,95**: su HNSW con SQ8 da un 18 % más que el
+  grafo de kioku a D = 384 y un 48 % más a D = 768. A 0,98, kioku va un 9 % por
+  delante a D = 384 y un 11 % por detrás del HNSW en float32 a D = 768, con una
+  quinta parte de su RAM.
+- **RAM**: a un millón, el grafo de kioku usa un 30 % menos que el HNSW con SQ8.
+- **El grafo de kioku falla con e5**: con 100.000 vectores y el `ef` por defecto
+  (128) da recall 0,85 en Wikipedia y 0,81 en código, y con 512 no pasa de 0,954
+  y 0,935. Se ha medido forzándolo; por defecto ese tamaño usa IVF, pero desde
+  200.000 vectores kioku lo elegiría.
+- **Construcción**: kioku tarda más que los IVF de FAISS (10 s frente a 2–4 con
+  100.000 vectores a D = 768; 334 frente a 26 con un millón). Su grafo
+  tarda lo mismo o menos que los HNSW de FAISS.
+
 ## Límites de la comparación
 
 - **Python:** los rivales se llaman desde Python, lo que suma una sobrecarga

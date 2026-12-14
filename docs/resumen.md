@@ -137,6 +137,12 @@ con 316, ~355.
 - **Construcción:** es lo único en que pierde en una base grande: 14 s frente
   a 1–9 s.
 
+**Frente a FAISS, USearch y Qdrant**, a igual recall y con un hilo
+(2026-12-14, `bench/rivales/README.md`): con 100.000 vectores el IVF de kioku es
+el más rápido en siete de ocho comparaciones. Con un millón y recall 0,95, el
+HNSW con SQ8 de FAISS da un 18 % más a D = 384 y un 48 % más a D = 768, con más
+RAM.
+
 **RAM por base:** abrir una base cuesta ~14 KiB (eran ~94 hasta el
 2026-12-14). Lo demás es el índice en RAM, que incluye los int8 del re-rank
 (`dim + 12` bytes por vector), y la caché de páginas, que crece con lo que se
@@ -154,6 +160,8 @@ LRU.
   consultas/s (`diseno-vectorial.md` §5.5).
 - **Sin medir tras §15:** la RAM en el escenario de 1.000 bases, D = 768 y
   la primera búsqueda tras un commit (carga VECS entero).
+- **El grafo con e5:** con `ef` 128 da recall@10 de 0,81–0,85 (medido con
+  100.000 vectores, forzándolo). Es el índice por defecto desde 200.000.
 - **RAM con muchas bases abiertas:** los ~14 KiB fijos por base no los
   acota el `Budget`.
 - **Sin medir:** varios hilos con datos reales, caché fría, D=768 con datos
