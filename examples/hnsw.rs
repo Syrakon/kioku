@@ -102,9 +102,9 @@ fn run() -> R<()> {
     let codes = if std::env::var_os("HNSW_BITS").is_some() {
         let nc = std::env::var("HNSW_NC").ok().and_then(|s| s.parse().ok()).unwrap_or(256);
         let t = Instant::now();
-        let c = Codes::build(&vecs, pdim, nc, 7, threads).map_err(|e| format!("{e:?}"))?;
+        let c = Codes::build(&vecs, pdim, Metric::Cosine, nc, 7, threads).map_err(|e| format!("{e:?}"))?;
         eprintln!("códigos: {nc} centroides en {:.1} s", t.elapsed().as_secs_f64());
-        println!("{{\"codes_mib\": {:.1}}}", c.bytes() as f64 / 1048576.0);
+        println!("{{\"codes_mib\": {:.1}, \"concentration\": {:.3}}}", c.bytes() as f64 / 1048576.0, c.concentration());
         Some(c)
     } else {
         None

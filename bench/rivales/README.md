@@ -249,8 +249,10 @@ QDRANT_BIN=<binario> uv run python comparar.py <trabajo> <datos>...
 - **RAM**: a un millón, el grafo de kioku usa un 30 % menos que el HNSW con SQ8.
 - **El grafo de kioku falla con e5**: con 100.000 vectores y el `ef` por defecto
   (128) da recall 0,85 en Wikipedia y 0,81 en código, y con 512 no pasa de 0,954
-  y 0,935. Se ha medido forzándolo; por defecto ese tamaño usa IVF, pero desde
-  200.000 vectores kioku lo elegiría.
+  y 0,935. Se ha medido forzándolo. Estas tablas son anteriores al arreglo
+  (consulta centrada y entrada por los centroides): con 600.000 vectores e5 y
+  `ef` 128, el recall pasa de 0,61 a 0,79, frente a 0,77 del HNSW en float32 de
+  FAISS. Para esos modelos kioku usa ahora el IVF hasta un millón de vectores.
 - **Construcción**: kioku tarda más que los IVF de FAISS (10 s frente a 2–4 con
   100.000 vectores a D = 768; 334 frente a 26 con un millón). Su grafo
   tarda lo mismo o menos que los HNSW de FAISS.

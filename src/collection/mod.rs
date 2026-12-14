@@ -179,7 +179,8 @@ pub struct SearchOpts {
     pub nprobe: Option<u32>,
     /// Anchura de la búsqueda en el grafo HNSW: cuántos candidatos se
     /// mantienen al recorrerlo y se puntúan luego con el int8. `None`:
-    /// [`graph::DEFAULT_EF`]. Nunca menos que `k`. Sin efecto sin grafo.
+    /// [`graph::DEFAULT_EF`], o [`graph::CONCENTRATED_EF`] si los vectores
+    /// están muy concentrados en una dirección (e5). Nunca menos que `k`. Sin efecto sin grafo.
     pub ef: Option<u32>,
 }
 

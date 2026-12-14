@@ -160,8 +160,11 @@ LRU.
   consultas/s (`diseno-vectorial.md` §5.5).
 - **Sin medir tras §15:** la RAM en el escenario de 1.000 bases, D = 768 y
   la primera búsqueda tras un commit (carga VECS entero).
-- **El grafo con e5:** con `ef` 128 da recall@10 de 0,81–0,85 (medido con
-  100.000 vectores, forzándolo). Es el índice por defecto desde 200.000.
+- **e5 por encima de 200.000 vectores:** el HNSW va mal con sus consultas (el
+  de FAISS también), así que kioku sigue con el IVF hasta un millón y, con
+  grafo, usa `ef` 1.024. Con 600.000 vectores: IVF, recall@10 0,984 a ~370
+  consultas/s (0,968 a ~670 con `nprobe` 80); grafo, 0,958 a 410–530. Sin medir por encima
+  (`diseno-vectorial.md` §16).
 - **RAM con muchas bases abiertas:** los ~14 KiB fijos por base no los
   acota el `Budget`.
 - **Sin medir:** varios hilos con datos reales, caché fría, D=768 con datos

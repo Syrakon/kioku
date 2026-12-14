@@ -26,18 +26,21 @@ use std::vec::Vec;
 
 use super::ivf::{kmeans, Centroids, MAX_NLIST};
 use super::records::*;
-use super::graph::GRAPH_THRESHOLD;
+use super::graph::{self, CONCENTRATED_GRAPH_THRESHOLD, GRAPH_THRESHOLD};
 use super::hnsw::Params;
 use super::region::Store;
 use super::{meta_code_bits, meta_u32, meta_u64, Collection, M_CODE_BITS, M_COUNT, M_NLIST, M_N_AT_LAST_TRAIN, M_SCHEMA, EXT_SCHEMA};
 use crate::quant::rng::SplitMix64;
 use crate::quant::{self, exrabitq, int8};
+use crate::tx::WriteTxn;
 use crate::{Error, Result};
 
 /// Qué índice construye [`Collection::train`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
-    /// Grafo desde [`GRAPH_THRESHOLD`] vectores; IVF por debajo.
+    /// Grafo desde [`GRAPH_THRESHOLD`] vectores, o desde
+    /// [`CONCENTRATED_GRAPH_THRESHOLD`] si están muy concentrados en una
+    /// dirección (e5); IVF por debajo.
     Auto,
     Ivf,
     /// Grafo HNSW (`graph.rs`).
@@ -95,6 +98,29 @@ pub struct TrainReport {
 }
 
 impl Collection {
+    /// `‖media‖² / media de ‖v‖²` de los vectores, sobre ~20.000 de ellos
+    /// repartidos por igual: lo que estima `hnsw::Codes::concentration`.
+    fn concentration(&self, tx: &WriteTxn<'_>, count: u64) -> Result<f32> {
+        let n = self.padded();
+        let step = (count / 20_000).max(1);
+        let (mut sum, mut buf) = (vec![0.0f64; n], vec![0.0f32; n]);
+        let (mut seen, mut used, mut norms) = (0u64, 0u64, 0.0f64);
+        self.store.for_each(tx, 0, |_, bytes| {
+            if seen.is_multiple_of(step) {
+                int8::Int8::parse(bytes, n)?.decode(&mut buf)?;
+                for (s, &x) in sum.iter_mut().zip(&buf) {
+                    *s += f64::from(x);
+                }
+                norms += quant::norm_sq_f64(&buf);
+                used += 1;
+            }
+            seen += 1;
+            Ok(())
+        })?;
+        let mean = sum.iter().map(|x| x * x).sum::<f64>() / used.max(1) as f64;
+        Ok(if norms > 0.0 { (mean / norms) as f32 } else { 0.0 })
+    }
+
     /// Entrena (o reentrena) el índice IVF, o construye el grafo, según
     /// `opts.index`. Necesita los vectores int8: `TrainNeedsVectors` si la
     /// colección está vacía o no guarda re-rank.
@@ -111,6 +137,9 @@ impl Collection {
             return Err(Error::TrainNeedsVectors);
         }
         let graph = match opts.index {
+            IndexKind::Auto if (GRAPH_THRESHOLD..CONCENTRATED_GRAPH_THRESHOLD).contains(&count) => {
+                count >= graph::threshold(self.concentration(&tx, count)?)
+            }
             IndexKind::Auto => count >= GRAPH_THRESHOLD,
             IndexKind::Ivf => false,
             IndexKind::Graph => true,
@@ -224,5 +253,47 @@ impl Collection {
             largest_list: sizes.iter().copied().max().unwrap_or(0),
             code_bits: bits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Chunk, CollectionOpts, SourceRef};
+    use super::*;
+    use crate::quant::Metric;
+    use crate::storage::MemStorage;
+
+    /// La concentración medida al entrenar, la que estiman los códigos del
+    /// grafo y la de los datos coinciden, y deciden el umbral.
+    #[test]
+    fn concentration_matches_the_data_and_the_codes() {
+        let (n, dim) = (3000, 64);
+        // Con `v = (b, ruido)` normalizado, la media es casi solo el eje.
+        for (bias, lo, hi) in [(0.0f32, 0.0, 0.05), (1.0, 0.45, 0.55), (3.0, 0.85, 0.95)] {
+            let mut r = SplitMix64::new(5);
+            let vs: Vec<Vec<f32>> = (0..n)
+                .map(|_| {
+                    let mut v: Vec<f32> = (0..dim).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).collect();
+                    let norm = quant::norm_sq_f64(&v).sqrt() as f32;
+                    v.iter_mut().for_each(|x| *x /= norm);
+                    v[0] += bias;
+                    v
+                })
+                .collect();
+            for metric in [Metric::Cosine, Metric::Dot, Metric::L2] {
+                let c = Collection::create(Box::new(MemStorage::new()), CollectionOpts::new("m", dim as u32, metric)).unwrap();
+                let chunks: Vec<Chunk<'_>> = vs.iter().map(|v| Chunk { embedding: v, text: "", span: (0, 0) }).collect();
+                c.insert(&SourceRef { uri: "a", content_hash: [0; 32], indexed_at: 0 }, &chunks).unwrap();
+                let tx = c.db.begin_write().unwrap();
+                let got = c.concentration(&tx, n as u64).unwrap();
+                assert!((lo..hi).contains(&got), "{metric:?} {bias}: {got}");
+                let mut data = Vec::new();
+                c.store.for_each(&tx, 0, |_, b| { data.extend_from_slice(b); Ok(()) }).unwrap();
+                let codes = super::super::hnsw::Codes::build(&data, dim, metric, 16, 1, 2).unwrap();
+                assert!((codes.concentration() - got).abs() < 0.03, "{metric:?} {bias}: {} y {got}", codes.concentration());
+                let want = if bias > 2.0 { CONCENTRATED_GRAPH_THRESHOLD } else { GRAPH_THRESHOLD };
+                assert_eq!(graph::threshold(got), want);
+            }
+        }
     }
 }

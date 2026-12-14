@@ -1254,7 +1254,8 @@ Las palancas del IVF (más listas, k-means más largo, `nprobe` adaptativo,
 precarga) no movían esa cifra. Un grafo sí.
 
 **Qué es.** `train` con `IndexKind::Graph`, o con `Auto` desde
-`GRAPH_THRESHOLD` (200.000) vectores, construye un HNSW (`hnsw.rs`) sobre los
+`GRAPH_THRESHOLD` (200.000) vectores (un millón con modelos como e5, ver
+«Datos en un cono»), construye un HNSW (`hnsw.rs`) sobre los
 int8 de VECS, con M = 16 y `ef_construction` = 256, en paralelo, con un
 cerrojo por nodo. La construcción navega con distancias int8 × i16
 (`Int8::dot_i16`, `vpmaddwd`). Al congelarlo, una pasada hace alcanzable desde la entrada a todo nodo. La
@@ -1269,6 +1270,19 @@ Cada nodo es un registro alineado de `D/8 + 16` bytes:
 frente a las siete del int8. Con un único centro (la media), los datos
 agrupados de `tests/graph.rs` daban recall 0,6 con `ef` = 128: el error de
 la estimación crece con la norma del residuo.
+
+Con producto escalar y coseno el último campo no es `‖v‖²`, que no usan,
+sino `⟨r, u⟩`, con `u` la media de los centroides normalizada. La consulta se
+parte en `α·u`, con `α = ⟨q, u⟩`, y el resto, y solo el resto se estima con
+los bits: `⟨r, q⟩ = ⟨r, q − α·u⟩ + α·⟨r, u⟩`. Es lo mismo que hace el IVF por
+lista (§5.5), aquí con una sola dirección. El grafo empieza entonces por
+`KHG2`. Los anteriores, `KHG1`, se siguen leyendo sin centrar, y en L2 se
+siguen escribiendo. Un binario anterior da `CorruptRecord` con `KHG2`.
+
+**Por dónde se entra.** Por el nodo al que llevan los niveles altos y por los
+representantes de los 32 centroides más cercanos a la consulta (`ENTRIES`).
+El representante es el nodo de menor escala de la lista, que es el de menor
+residuo. Se calculan al cargar; no se guardan.
 
 **Cómo se puntúa.** Los `ef` mejores por estimación (por defecto 128,
 `SearchOpts::ef`) pasan por dos filtros:
@@ -1336,6 +1350,33 @@ La RSS actual: ~187 MiB de 4 bits, ~75 de aristas, ~61 de códigos, ~8 de
 ids y ~48 del proceso. Con el int8 en RAM se llegaba a ~5.200–5.500
 consultas/s: los 4 bits cambian un 25 % de velocidad por un 37 % de RAM.
 
+**Datos en un cono.** Con e5 las consultas no se parecen a los vectores, y
+el recorrido acaba a menudo en la zona equivocada: con 600.000 vectores
+`multilingual-e5-base` (D = 768, seis tipos de texto y código mezclados) y
+`ef` 64, 255 de 1.000 consultas no acertaban ninguno de sus diez vecinos. No
+es por los códigos: navegar con el int8 exacto da casi lo mismo, y el HNSW de
+FAISS en float32 también falla. Recall@10 con `ef` 128 / 512:
+
+| | 128 | 512 |
+|---|---|---|
+| antes | 0,608 | 0,865 |
+| consulta centrada | 0,713 | 0,902 |
+| y 32 entradas (el actual) | 0,788 | 0,923 |
+| FAISS HNSW en float32, M = 16 | 0,766 | 0,913 |
+
+Lo que falta se paga con `ef`. `Codes::concentration` mide
+`‖media‖² / media de ‖v‖²`: 0,04 con MiniLM, 0,56 con instructor-xl y
+0,71–0,85 con e5. Desde 0,65:
+- El `ef` por defecto es 1.024 (`CONCENTRATED_EF`): recall 0,958 a 410–530
+  consultas/s con esos 600.000 vectores.
+- `IndexKind::Auto` sigue con el IVF hasta un millón de vectores
+  (`CONCENTRATED_GRAPH_THRESHOLD`): con los mismos datos da 0,968 a ~670
+  (`nprobe` 80) y, con el `nprobe` por defecto, 0,984 a ~370. Desde ahí, grafo, porque el coste del IVF crece con el número de vectores. Ese
+  millón es una extrapolación: no hay medidas de e5 por encima de 600.000.
+
+Sin cono el recall y la velocidad no cambian de forma apreciable: a 1M, con
+`ef` 128, 0,959 → 0,957 a D = 384 y 0,955 → 0,955 a D = 768.
+
 **Lo que más rindió**, medido con el prototipo (`examples/hnsw.rs`):
 - Distancias en enteros, con la consulta cuantizada a `i16`: +35 %.
 - Precargar solo unos pocos vecinos por delante (`Scorer::AHEAD`: 4 con
@@ -1343,7 +1384,8 @@ consultas/s: los 4 bits cambian un 25 % de velocidad por un 37 % de RAM.
   Pedirlos todos desborda los búferes de fallos de la caché.
 
 M = 32 da ~10 % más a igual recall con el doble de aristas. 1.024
-centroides en vez de 256 no mejora el recall y tarda 10× más en codificar.
+centroides en vez de 256 no mejora el recall con MiniLM (con e5, de 0,77 a
+0,80 con `ef` 128) y tarda 10× más en codificar.
 
 **Pendiente.** Cada lectura del árbol cuesta ~3,6 µs y hay ~27 por
 consulta (int8 y aciertos): abaratar `get` es lo que más subiría las

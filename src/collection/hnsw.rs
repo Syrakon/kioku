@@ -210,10 +210,30 @@ impl Scorer for Exact<'_, '_> {
 /// `[bits D/8][unos u32][escala f32][centroide u32][‖v‖² f32]` (LE), con
 /// relleno hasta un múltiplo de 64. A D = 384 es exactamente una línea de
 /// caché: puntuar un nodo es un solo fallo.
+///
+/// # Consulta centrada
+///
+/// El error de la estimación de `⟨r, q⟩` crece también con la norma de la
+/// consulta. Con producto escalar y coseno, que no usan `‖v‖²`, su campo
+/// guarda `⟨r, u⟩`, con `u` el eje de los datos ([`axis`]). Como
+/// `⟨r, q⟩ = ⟨r, q − α·u⟩ + α·⟨r, u⟩` con `α = ⟨q, u⟩`, solo se estima la
+/// parte de la consulta perpendicular al eje. Con los modelos que concentran
+/// los vectores en un cono (e5) esa parte mide ~0,5 en vez de 1, y el
+/// recorrido se equivoca la mitad.
 pub struct Codes {
     dim: usize,
+    /// El eje `u`, si los registros llevan `⟨r, u⟩` en vez de `‖v‖²`.
+    axis: Option<Vec<f32>>,
     /// `nc × dim`.
     centroids: Vec<f32>,
+    /// `‖c‖²` de cada centroide.
+    cnorm: Vec<f32>,
+    /// El representante de cada centroide, por donde entra la búsqueda: el
+    /// nodo de su lista más cercano a él, o [`NONE`] si está vacía. Sale de
+    /// los registros, así que no se guarda.
+    reps: Vec<u32>,
+    /// Ver [`concentration`](Self::concentration).
+    concentration: f32,
     n: usize,
     stride: usize,
     /// Registros desde `base`, que es donde `buf` queda alineado a 64.
@@ -221,10 +241,28 @@ pub struct Codes {
     base: usize,
 }
 
+/// El eje de los datos: la media de los centroides, con norma 1. Sale de
+/// ellos, así que no se guarda. `None` si la media es nula.
+fn axis(centroids: &[f32], dim: usize) -> Option<Vec<f32>> {
+    let mut sum = std::vec![0.0f64; dim];
+    for c in centroids.chunks_exact(dim) {
+        for (s, &x) in sum.iter_mut().zip(c) {
+            *s += f64::from(x);
+        }
+    }
+    let norm = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
+    (norm.is_finite() && norm > 0.0).then(|| sum.iter().map(|x| (x / norm) as f32).collect())
+}
+
 /// Bytes de un registro sin relleno.
 fn record_len(dim: usize) -> usize {
     dim / 8 + 16
 }
+
+/// Representantes de centroides por los que entra cada búsqueda, además del
+/// nodo al que llevan los niveles altos. Con 600.000 vectores e5 y `ef` 128,
+/// el recall@10 pasa de 0,69 a 0,77; con más entradas apenas mejora.
+const ENTRIES: usize = 32;
 
 /// Centroides por defecto para `n` nodos: `√n`, entre 1 y 256. Cada
 /// consulta calcula su producto con todos (~10 µs con 256 a D = 384).
@@ -237,7 +275,7 @@ impl Codes {
         let stride = record_len(dim).div_ceil(64) * 64;
         let buf = std::vec![0u8; n * stride + 64];
         let base = buf.as_ptr().align_offset(64).min(64);
-        Self { dim, centroids: Vec::new(), n, stride, buf, base }
+        Self { dim, axis: None, centroids: Vec::new(), cnorm: Vec::new(), reps: Vec::new(), concentration: 0.0, n, stride, buf, base }
     }
 
     fn rec(&self, i: u32) -> Option<&[u8]> {
@@ -247,8 +285,8 @@ impl Codes {
 
     /// Codifica los registros int8 de `data` (dimensión `dim`, múltiplo de
     /// 64 y ya rotada) respecto a `nc` centroides de k-means sobre una
-    /// muestra, con `threads` hilos.
-    pub fn build(data: &[u8], dim: usize, nc: usize, seed: u64, threads: usize) -> Result<Self> {
+    /// muestra, con `threads` hilos. Con una métrica que no sea L2, centrados.
+    pub fn build(data: &[u8], dim: usize, metric: Metric, nc: usize, seed: u64, threads: usize) -> Result<Self> {
         let len = int8::encoded_len(dim);
         if dim == 0 || !dim.is_multiple_of(64) || !data.len().is_multiple_of(len) {
             return Err(Error::CodeLength { expected: len as u32, found: data.len() as u32 });
@@ -263,7 +301,9 @@ impl Codes {
         let sample: Vec<Vec<u8>> = (0..want).filter_map(|j| data.get(j * n / want * len..(j * n / want + 1) * len).map(<[u8]>::to_vec)).collect();
         let raw = super::ivf::kmeans(&sample, dim, nc.max(1).min(u16::MAX as usize), 10, seed)?;
         let cs = super::ivf::Centroids::from_f32(dim, raw.clone());
+        codes.axis = if metric == Metric::L2 { None } else { axis(&raw, dim) };
         codes.centroids = raw;
+        let axis = codes.axis.as_deref();
         let (stride, rl) = (codes.stride, record_len(dim));
         let region = &mut codes.buf[codes.base..codes.base + n * stride];
         let per = n.div_ceil(threads.max(1));
@@ -281,9 +321,12 @@ impl Codes {
                             return;
                         }
                         let l = cs.nearest(&v);
-                        let vnorm = crate::quant::dot(&v, &v);
+                        let mut extra = crate::quant::dot(&v, &v);
                         for (x, &c) in v.iter_mut().zip(cs.get(usize::from(l))) {
                             *x -= c;
+                        }
+                        if let Some(u) = axis {
+                            extra = crate::quant::dot(&v, u);
                         }
                         let code = rabitq::encode_rotated(&v, crate::quant::norm_sq_f64(&v).sqrt());
                         let f = match Code::parse(&code, dim) {
@@ -299,15 +342,23 @@ impl Codes {
                         tail[..4].copy_from_slice(&f.ones().to_le_bytes());
                         tail[4..8].copy_from_slice(&f.scale().to_le_bytes());
                         tail[8..12].copy_from_slice(&u32::from(l).to_le_bytes());
-                        tail[12..16].copy_from_slice(&vnorm.to_le_bytes());
+                        tail[12..16].copy_from_slice(&extra.to_le_bytes());
                     }
                 });
             }
         });
         match failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(e) => Err(e),
-            None => Ok(codes),
+            None => {
+                codes.summarize();
+                Ok(codes)
+            }
         }
+    }
+
+    /// Si los registros llevan `⟨r, u⟩` (ver [`Codes`]).
+    pub fn centered(&self) -> bool {
+        self.axis.is_some()
     }
 
     /// RAM que ocupan.
@@ -345,7 +396,9 @@ impl Codes {
     }
 
     /// Lee lo que escribe [`to_bytes`](Self::to_bytes), para dimensión `dim`.
-    pub fn from_bytes(b: &[u8], dim: usize) -> Result<Self> {
+    /// `centered` dice si el último campo de cada registro es `⟨r, u⟩`: quien
+    /// los guarda lo anota fuera.
+    pub fn from_bytes(b: &[u8], dim: usize, centered: bool) -> Result<Self> {
         let bad = Error::CorruptRecord { ns: super::records::NS_GRAPH };
         let (head, rest) = b.split_at_checked(12).ok_or(bad)?;
         let (w, _) = head.as_chunks::<4>();
@@ -357,6 +410,9 @@ impl Codes {
         let (centroids, recs) = rest.split_at(nc * dim * 4);
         let mut codes = Self::alloc(dim, n);
         codes.centroids = centroids.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        if centered {
+            codes.axis = Some(axis(&codes.centroids, dim).ok_or(bad)?);
+        }
         for (i, rec) in recs.chunks_exact(rl).enumerate() {
             let list = u32::from_le_bytes([rec[dim / 8 + 8], rec[dim / 8 + 9], rec[dim / 8 + 10], rec[dim / 8 + 11]]);
             if list as usize >= nc {
@@ -365,7 +421,61 @@ impl Codes {
             let at = codes.base + i * codes.stride;
             codes.buf[at..at + rl].copy_from_slice(rec);
         }
+        codes.summarize();
         Ok(codes)
+    }
+
+    /// Rellena lo que sale de los centroides y los registros: `cnorm`, `reps`
+    /// y `concentration`. La escala de un código es `‖r‖` entre el coseno de
+    /// `r` con sus signos, que vale casi siempre ~√(2/π): la menor escala de
+    /// una lista es la del nodo más cercano al centroide.
+    fn summarize(&mut self) {
+        let dim = self.dim.max(1);
+        self.cnorm = self.centroids.chunks_exact(dim).map(|c| crate::quant::dot(c, c)).collect();
+        let mut best = std::vec![(f32::INFINITY, NONE); self.nc()];
+        let mut size = std::vec![0u32; self.nc()];
+        let mut norms = 0.0f64;
+        for i in 0..self.n as u32 {
+            let Some((w, _)) = self.rec(i).and_then(|r| r.get(self.dim / 8..record_len(self.dim))).map(<[u8]>::as_chunks::<4>) else { continue };
+            let [_, scale, list, _] = w else { continue };
+            let (scale, l) = (f32::from_le_bytes(*scale), u32::from_le_bytes(*list) as usize);
+            if let (Some(b), Some(s), Some(&c)) = (best.get_mut(l), size.get_mut(l), self.cnorm.get(l)) {
+                if scale < b.0 {
+                    *b = (scale, i);
+                }
+                *s += 1;
+                norms += f64::from(c) + f64::from(scale).powi(2) * std::f64::consts::FRAC_2_PI;
+            }
+        }
+        self.reps = best.into_iter().map(|b| b.1).collect();
+        let mut sum = std::vec![0.0f64; dim];
+        for (c, &s) in self.centroids.chunks_exact(dim).zip(&size) {
+            for (a, &x) in sum.iter_mut().zip(c) {
+                *a += f64::from(s) * f64::from(x);
+            }
+        }
+        let mean = sum.iter().map(|x| x * x).sum::<f64>() / (self.n.max(1) as f64);
+        self.concentration = if norms > 0.0 { (mean / norms) as f32 } else { 0.0 };
+    }
+
+    /// Cuánto se concentran los vectores alrededor de su media, de 0 a 1:
+    /// `‖media‖² / media de ‖v‖²`, estimado con los centroides y los códigos.
+    /// Con MiniLM sale ~0,04; con e5, que los mete en un cono, 0,7–0,85.
+    pub fn concentration(&self) -> f32 {
+        self.concentration
+    }
+
+    /// Los representantes de los `m` centroides más cercanos a la consulta,
+    /// con `cq` = `⟨c, q⟩` de cada uno.
+    fn entries(&self, cq: &[f32], l2: bool, m: usize) -> Vec<u32> {
+        let near = |(&ip, &n): (&f32, &f32)| if l2 { 2.0 * ip - n } else { ip };
+        let mut order: Vec<(f32, u32)> = cq.iter().zip(&self.cnorm).map(near).zip(self.reps.iter().copied()).filter(|e| e.1 != NONE).collect();
+        let by = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+        if m < order.len() {
+            order.select_nth_unstable_by(m, by);
+            order.truncate(m);
+        }
+        order.into_iter().map(|e| e.1).collect()
     }
 }
 
@@ -378,6 +488,8 @@ struct Bits<'a> {
     /// `‖q‖²`, para L2.
     qn: f32,
     l2: bool,
+    /// `⟨q, u⟩` si los códigos están centrados, y 0 si no.
+    alpha: f32,
 }
 
 impl Scorer for Bits<'_> {
@@ -392,10 +504,11 @@ impl Scorer for Bits<'_> {
         let Some(rec) = self.codes.rec(i) else { return f32::NEG_INFINITY };
         let (bits, tail) = rec.split_at(d8);
         let (w, _) = tail.as_chunks::<4>();
-        let [ones, scale, list, vnorm] = [w[0], w[1], w[2], w[3]];
+        let [ones, scale, list, extra] = [w[0], w[1], w[2], w[3]];
         let est = self.q.estimate_parts(bits, u32::from_le_bytes(ones), f32::from_le_bytes(scale));
         let ip = self.cq.get(u32::from_le_bytes(list) as usize).copied().unwrap_or(0.0) + est;
-        if self.l2 { -(f32::from_le_bytes(vnorm) + self.qn - 2.0 * ip).max(0.0) } else { ip }
+        let extra = f32::from_le_bytes(extra);
+        if self.l2 { -(extra + self.qn - 2.0 * ip).max(0.0) } else { ip + self.alpha * extra }
     }
 
     fn prefetch(&self, i: u32) {
@@ -841,9 +954,17 @@ impl Hnsw {
             return Vec::new();
         }
         let l2 = self.metric == Metric::L2;
-        let rq = rabitq::Query::from_rotated(q.to_vec(), crate::quant::norm_sq_f64(q));
+        let mut rest = q.to_vec();
+        let alpha = codes.axis.as_ref().map_or(0.0, |u| crate::quant::dot_fast(u, q));
+        if let Some(u) = &codes.axis {
+            for (x, &a) in rest.iter_mut().zip(u) {
+                *x -= alpha * a;
+            }
+        }
+        let norm = crate::quant::norm_sq_f64(&rest);
+        let rq = rabitq::Query::from_rotated(rest, norm);
         let cq: Vec<f32> = codes.centroids.chunks_exact(codes.dim.max(1)).map(|c| crate::quant::dot_fast(c, q)).collect();
-        let sc = Bits { codes, q: &rq, cq: &cq, qn: crate::quant::dot(q, q), l2 };
+        let sc = Bits { codes, q: &rq, cq: &cq, qn: crate::quant::dot(q, q), l2, alpha };
         let mut cur = (self.entry, sc.score(self.entry));
         let mut buf = Vec::new();
         for l in (1..=self.top).rev() {
@@ -853,7 +974,11 @@ impl Hnsw {
                 }
             });
         }
-        search_layer(&sc, st, &[cur], ef, |n, out| self.base.get(n, out))
+        // Con un solo punto de entrada, las consultas que no se parecen a los
+        // vectores (las de e5) acaban a menudo en la zona equivocada.
+        let mut entries = std::vec![cur];
+        entries.extend(codes.entries(&cq, l2, ENTRIES).into_iter().map(|i| (i, sc.score(i))));
+        search_layer(&sc, st, &entries, ef, |n, out| self.base.get(n, out))
     }
 
     /// Serializa el grafo, todo en little endian:
@@ -1042,12 +1167,90 @@ mod tests {
         let (n, dim) = (2000, 64);
         let d = data(n, dim);
         let g = Hnsw::build(&d, dim, Metric::Dot, &Params { m: 8, ef_construction: 64, ..Params::default() }, 4).unwrap();
-        let codes = Codes::build(&d, dim, 16, 1, 4).unwrap();
+        let codes = Codes::build(&d, dim, Metric::Cosine, 16, 1, 4).unwrap();
         let mut st = Scratch::new(n);
         let q: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.37).sin()).collect();
         let got = g.walk(&codes, &q, n, &mut st);
         assert_eq!(got.len(), n);
         assert!(got.iter().all(|(_, s)| s.is_finite()));
+    }
+
+    /// Con datos en un cono, centrar la consulta baja el error de la
+    /// estimación, que sigue sin sesgo: la media del error es casi nula.
+    #[test]
+    fn centering_the_query_shrinks_the_error() {
+        let (n, dim) = (2000, 128);
+        let len = int8::encoded_len(dim);
+        let mut r = SplitMix64::new(11);
+        let mut cone = |noise: f32| -> Vec<f32> {
+            let mut v: Vec<f32> = (0..dim).map(|_| ((r.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * noise).collect();
+            // Normas distintas: así `⟨r, u⟩` varía de un vector a otro.
+            v[3] += 0.8 + 0.4 * (r.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            v
+        };
+        let d: Vec<u8> = (0..n).flat_map(|_| int8::encode(&cone(0.15), dim).unwrap()).collect();
+        let q = cone(0.1);
+        // Aristas de L2, que conectan todos los nodos; con producto escalar,
+        // los de menos norma no son vecinos de nadie.
+        let g = Hnsw::build(&d, dim, Metric::L2, &Params { m: 8, ef_construction: 64, ..Params::default() }, 4).unwrap();
+        let g = Hnsw { metric: Metric::Dot, ..g };
+        let mut st = Scratch::new(n);
+        // (media, desviación típica) del error.
+        let mut error = |metric| {
+            let codes = Codes::build(&d, dim, metric, 4, 1, 4).unwrap();
+            let e: Vec<f64> = g
+                .walk(&codes, &q, n, &mut st)
+                .into_iter()
+                .map(|(i, s)| f64::from(s - Int8::parse(&d[i as usize * len..(i as usize + 1) * len], dim).unwrap().dot(&q)))
+                .collect();
+            assert_eq!(e.len(), n);
+            let mean = e.iter().sum::<f64>() / n as f64;
+            (mean.abs(), (e.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64).sqrt())
+        };
+        let (centered, plain) = (error(Metric::Cosine), error(Metric::L2));
+        assert!(centered.1 < 0.6 * plain.1, "{centered:?} y {plain:?}");
+        assert!(centered.0 < 0.2 * centered.1, "{centered:?}");
+    }
+
+    /// Cada representante es el nodo de su lista más cercano al centroide,
+    /// salvo el error del código, y la búsqueda entra por los de los
+    /// centroides más cercanos a la consulta aunque no haya ninguna arista.
+    #[test]
+    fn the_search_enters_through_the_nearest_centroids() {
+        let (n, dim, nc) = (2000, 64, 50);
+        let d = data(n, dim);
+        let codes = Codes::build(&d, dim, Metric::Dot, nc, 1, 4).unwrap();
+        let vec = |i: usize| {
+            let mut v = vec![0.0f32; dim];
+            Int8::parse(&d[i * int8::encoded_len(dim)..(i + 1) * int8::encoded_len(dim)], dim).unwrap().decode(&mut v).unwrap();
+            v
+        };
+        let dist = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>();
+        let list = |i: u32| u32::from_le_bytes(codes.rec(i).unwrap()[dim / 8 + 8..dim / 8 + 12].try_into().unwrap()) as usize;
+        assert_eq!(codes.reps.len(), nc);
+        for (l, (&rep, c)) in codes.reps.iter().zip(codes.centroids.chunks_exact(dim)).enumerate() {
+            let mut ds: Vec<f32> = (0..n as u32).filter(|&i| list(i) == l).map(|i| dist(&vec(i as usize), c)).collect();
+            assert_eq!(rep == NONE, ds.is_empty());
+            if rep != NONE {
+                assert_eq!(list(rep), l);
+                ds.sort_unstable_by(f32::total_cmp);
+                assert!(dist(&vec(rep as usize), c) <= ds[ds.len() / 4], "lista {l}");
+            }
+        }
+        let loose = |metric| Hnsw { metric, m0: 4, entry: 0, top: 0, base: Links::pack(&vec![NONE; n * 4], 4), upper: HashMap::new(), norms: Vec::new() };
+        let q = vec(17);
+        for metric in [Metric::Dot, Metric::L2] {
+            let codes = Codes::build(&d, dim, metric, nc, 1, 4).unwrap();
+            let near = |c: &[f32]| if metric == Metric::L2 { -dist(c, &q) } else { crate::quant::dot(c, &q) };
+            let mut want: Vec<(f32, u32)> = codes.centroids.chunks_exact(dim).map(near).zip(codes.reps.iter().copied()).filter(|x| x.1 != NONE).collect();
+            want.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            let mut want: Vec<u32> = want.into_iter().take(ENTRIES).map(|x| x.1).chain([0]).collect();
+            want.sort_unstable();
+            want.dedup();
+            let mut got: Vec<u32> = loose(metric).walk(&codes, &q, 100, &mut Scratch::new(n)).into_iter().map(|x| x.0).collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "{metric:?}");
+        }
     }
 
     /// Las listas empaquetadas devuelven los mismos vecinos que las

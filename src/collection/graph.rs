@@ -52,15 +52,43 @@ use crate::{Error, Result};
 /// más recall.
 pub const DEFAULT_EF: u32 = 128;
 
+/// `ef` por defecto cuando los vectores están metidos en un cono, como los
+/// de e5. Con ellos el HNSW necesita recorrer mucho más: 600.000 vectores
+/// `multilingual-e5-base` dan recall@10 de 0,77 con 128 y 0,95 con este.
+pub const CONCENTRATED_EF: u32 = 1024;
+
+/// Desde qué [`Codes::concentration`] se usan [`CONCENTRATED_EF`] y
+/// [`CONCENTRATED_GRAPH_THRESHOLD`]. Medido:
+/// MiniLM 0,04, un modelo de 768 al que le basta [`DEFAULT_EF`] 0,56, y e5 de
+/// 0,71 a 0,85.
+const CONCENTRATED: f32 = 0.65;
+
 /// A partir de aquí, `train` con [`IndexKind::Auto`](super::IndexKind)
 /// construye el grafo en vez de IVF. Por debajo, el IVF ya pasa de
 /// 2.500 consultas/s por hilo con recall 0,95.
 pub const GRAPH_THRESHOLD: u64 = 200_000;
 
+/// Lo mismo que [`GRAPH_THRESHOLD`] con vectores concentrados, como los de
+/// e5: ahí el grafo necesita [`CONCENTRATED_EF`] y el IVF tarda más en
+/// quedarse atrás. Con 600.000 vectores, el IVF da recall@10 de 0,968 a ~670
+/// consultas/s (`nprobe` 80) y el grafo 0,958 a 410–530.
+pub const CONCENTRATED_GRAPH_THRESHOLD: u64 = 1_000_000;
+
+/// Desde cuántos vectores construye el grafo `IndexKind::Auto`, según su
+/// concentración ([`Codes::concentration`]).
+pub(crate) fn threshold(concentration: f32) -> u64 {
+    if concentration >= CONCENTRATED { CONCENTRATED_GRAPH_THRESHOLD } else { GRAPH_THRESHOLD }
+}
+
 /// Bytes por trozo de NS_GRAPH.
 const CHUNK: usize = 1 << 18;
 
 const MAGIC: &[u8; 4] = b"KHG1";
+/// Como [`MAGIC`], con los códigos centrados en el eje de los datos
+/// (`hnsw::Codes`): los de producto escalar y coseno. Los grafos anteriores
+/// llevan el otro y se siguen leyendo; una versión anterior a este da
+/// `CorruptRecord` hasta que se reentrene.
+const MAGIC_CENTERED: &[u8; 4] = b"KHG2";
 
 /// Clave de META con la descripción del grafo vigente. Sin ella, no hay
 /// grafo.
@@ -143,7 +171,7 @@ impl Graph {
     fn build(data: &[u8], ids: Vec<u64>, dim: usize, metric: Metric, p: &Params) -> Result<Self> {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let n = data.len() / int8::encoded_len(dim);
-        let codes = Codes::build(data, dim, default_centroids(n), p.seed, threads)?;
+        let codes = Codes::build(data, dim, metric, default_centroids(n), p.seed, threads)?;
         let hnsw = Hnsw::build(data, dim, metric, p, threads)?;
         let mut fine = Vec::with_capacity(n * int4::encoded_len(dim));
         for rec in data.chunks_exact(int8::encoded_len(dim)) {
@@ -167,7 +195,7 @@ impl Graph {
         let codes = self.codes.to_bytes();
         let hnsw = self.hnsw.to_bytes();
         let mut out = Vec::with_capacity(4 + 4 + self.ids.len() * 8 + 24 + codes.len() + hnsw.len() + self.fine.len());
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(if self.codes.centered() { MAGIC_CENTERED } else { MAGIC });
         out.extend_from_slice(&(self.ids.len() as u32).to_le_bytes());
         for id in &self.ids {
             out.extend_from_slice(&id.to_le_bytes());
@@ -183,7 +211,11 @@ impl Graph {
 
     fn from_bytes(b: &[u8], dim: usize) -> Result<Self> {
         let bad = Error::CorruptRecord { ns: NS_GRAPH };
-        let rest = b.strip_prefix(MAGIC).ok_or(bad)?;
+        let (rest, centered) = match (b.strip_prefix(MAGIC), b.strip_prefix(MAGIC_CENTERED)) {
+            (Some(rest), _) => (rest, false),
+            (_, Some(rest)) => (rest, true),
+            _ => return Err(bad),
+        };
         let (n, rest) = rest.split_first_chunk::<4>().ok_or(bad)?;
         let n = u32::from_le_bytes(*n) as usize;
         let (ids, rest) = rest.split_at_checked(n.checked_mul(8).ok_or(bad)?).ok_or(bad)?;
@@ -208,7 +240,7 @@ impl Graph {
         if fine.chunks_exact(int4::encoded_len(dim)).any(|f| Int4::parse(f, dim).is_err()) {
             return Err(bad);
         }
-        let codes = Codes::from_bytes(&codes, dim)?;
+        let codes = Codes::from_bytes(&codes, dim, centered)?;
         let hnsw = Hnsw::from_bytes(&hnsw)?;
         if codes.len() != n || hnsw.len() != n {
             return Err(bad);
@@ -225,6 +257,11 @@ impl Graph {
         st.evals = 0;
         self.pool.lock().unwrap_or_else(PoisonError::into_inner).push(st);
         out
+    }
+
+    /// El `ef` si la búsqueda no lo dice.
+    fn default_ef(&self) -> u32 {
+        if self.codes.concentration() >= CONCENTRATED { CONCENTRATED_EF } else { DEFAULT_EF }
     }
 
     /// El vector en 4 bits del nodo `node`.
@@ -308,7 +345,7 @@ impl Collection {
         let g = self.hot.graph(m.generation, || load(r, m, dim))?;
         clk.lap(Phase::Cursor);
         let k = opts.k;
-        let ef = opts.ef.map_or(DEFAULT_EF as usize, |e| e as usize).max(k);
+        let ef = (opts.ef.unwrap_or_else(|| g.default_ef()) as usize).max(k);
         let found = g.walk(qv, ef);
         clk.lap(Phase::Estimate);
 
@@ -415,5 +452,70 @@ impl TopK {
 
     fn into_sorted(self) -> Vec<(u64, f32)> {
         self.items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::rng::SplitMix64;
+
+    /// Vectores alrededor de un eje, con `bias` de él.
+    fn graph(metric: Metric, bias: f32) -> (Graph, usize) {
+        let (n, dim) = (600, 64);
+        let mut r = SplitMix64::new(3);
+        let mut data = Vec::new();
+        for _ in 0..n {
+            let mut v: Vec<f32> = (0..dim).map(|_| ((r.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4).collect();
+            v[0] += bias;
+            data.extend(int8::encode(&v, dim).unwrap());
+        }
+        (Graph::build(&data, (0..n as u64).collect(), dim, metric, &Params { m: 8, ef_construction: 64, ..Params::default() }).unwrap(), dim)
+    }
+
+    /// Ida y vuelta: el mismo recorrido, con la marca que toca por métrica.
+    #[test]
+    fn a_stored_graph_walks_the_same() {
+        for (metric, magic) in [(Metric::Cosine, MAGIC_CENTERED), (Metric::Dot, MAGIC_CENTERED), (Metric::L2, MAGIC)] {
+            let (g, dim) = graph(metric, 1.0);
+            let bytes = g.to_bytes();
+            assert!(bytes.starts_with(magic), "{metric:?}");
+            let back = Graph::from_bytes(&bytes, dim).unwrap();
+            let q: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.37).sin()).collect();
+            assert_eq!(g.walk(&q, 50), back.walk(&q, 50), "{metric:?}");
+        }
+    }
+
+    /// Un grafo anterior lleva `‖v‖²` en vez de `⟨r, u⟩` y la marca `KHG1`:
+    /// se lee sin centrar, y las estimaciones salen bien.
+    #[test]
+    fn a_graph_from_before_centering_is_still_read() {
+        let (l2, dim) = graph(Metric::L2, 1.0);
+        // Los códigos de L2 son los de antes; el grafo, el de coseno.
+        let old = Graph { codes: l2.codes, ..graph(Metric::Cosine, 1.0).0 };
+        let bytes = old.to_bytes();
+        assert!(bytes.starts_with(b"KHG1"));
+        let back = Graph::from_bytes(&bytes, dim).unwrap();
+        assert!(!back.codes.centered());
+        let q: Vec<f32> = (0..dim).map(|i| if i == 0 { 1.0 } else { (i as f32 * 0.37).sin() * 0.1 }).collect();
+        for (node, est) in back.walk(&q, 600) {
+            let exact = Int4::parse(back.fine(node).unwrap(), dim).unwrap();
+            let mut qi = Vec::new();
+            let qs = int8::quantize_query(&q, &mut qi);
+            let sum: i32 = qi.iter().map(|&x| i32::from(x)).sum();
+            let dot = (exact.dot_i16_biased(&qi) - 8 * sum) as f32 * exact.scale * qs;
+            assert!((dot - est).abs() < 0.25, "{node}: {dot} y {est}");
+        }
+        let mut bad = bytes;
+        bad[3] = b'9';
+        assert_eq!(Graph::from_bytes(&bad, dim).err(), Some(Error::CorruptRecord { ns: NS_GRAPH }));
+    }
+
+    #[test]
+    fn concentrated_vectors_get_a_wider_search() {
+        for metric in [Metric::Cosine, Metric::L2] {
+            assert_eq!(graph(metric, 0.0).0.default_ef(), DEFAULT_EF);
+            assert_eq!(graph(metric, 3.0).0.default_ef(), CONCENTRATED_EF);
+        }
     }
 }

@@ -47,6 +47,15 @@
 
 ### Cambiado
 
+- **Bases grandes con modelos como e5.** El grafo, que se elegía solo desde
+  200.000 vectores, daba recall@10 de 0,61 con 600.000. Ahora centra la
+  consulta en el eje de los datos y entra también por los 32 centroides más
+  cercanos (0,79 con el mismo `ef`, más que el HNSW de FAISS). Si los
+  vectores están muy concentrados en una dirección, `IndexKind::Auto` sigue
+  con el IVF hasta `CONCENTRATED_GRAPH_THRESHOLD` (un millón; 0,984 en esos
+  datos) y el grafo usa `ef` 1.024 por defecto (`CONCENTRATED_EF`; 0,958). Los
+  grafos ya guardados se leen y ganan las entradas sin reentrenar; los nuevos
+  de coseno y producto escalar (`KHG2`) no los leen los binarios anteriores.
 - **Recall con modelos que concentran los vectores**, como la familia e5. Con
   `multilingual-e5-base`, el recall@10 por defecto sube de 0,84–0,95 a
   0,95–0,98 con 100.000 vectores, y el tiempo por consulta baja a algo más de
