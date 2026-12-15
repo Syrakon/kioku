@@ -15,6 +15,8 @@
 //! `bench/rivales/correr.py`.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -57,6 +59,45 @@ fn fvecs(path: &Path) -> R<(usize, Vec<Vec<f32>>)> {
     Ok((dim, words.chunks_exact(dim).map(|r| r.iter().map(|w| f32::from_le_bytes(*w)).collect()).collect()))
 }
 
+/// Un fvecs leído por tandas, sin cargarlo entero: a 1M y 3.072D son
+/// 12,3 GB, y `fvecs` llega a tener en RAM tres copias.
+struct FvecsStream {
+    r: BufReader<File>,
+    dim: usize,
+    name: String,
+}
+
+impl FvecsStream {
+    fn open(path: &Path) -> R<Self> {
+        let name = path.display().to_string();
+        let mut r = BufReader::with_capacity(1 << 20, File::open(path).map_err(io(&name))?);
+        let mut head = [0u8; 4];
+        r.read_exact(&mut head).map_err(io(&name))?;
+        let dim = usize::try_from(i32::from_le_bytes(head)).map_err(io("dimensión"))?;
+        if dim == 0 {
+            return Err(format!("{name}: dimensión 0"));
+        }
+        r.seek(SeekFrom::Start(0)).map_err(io(&name))?;
+        Ok(Self { r, dim, name })
+    }
+
+    /// Hasta `n` filas; vacío al final del fichero.
+    fn batch(&mut self, n: usize) -> R<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(n);
+        let mut row = vec![0u8; self.dim * 4];
+        while out.len() < n && !self.r.fill_buf().map_err(io(&self.name))?.is_empty() {
+            let mut head = [0u8; 4];
+            self.r.read_exact(&mut head).map_err(io(&self.name))?;
+            if usize::try_from(i32::from_le_bytes(head)).ok() != Some(self.dim) {
+                return Err(format!("{}: fila {} con otra dimensión", self.name, out.len()));
+            }
+            self.r.read_exact(&mut row).map_err(io(&self.name))?;
+            out.push(row.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect());
+        }
+        Ok(out)
+    }
+}
+
 fn ivecs(path: &Path) -> R<(usize, Vec<Vec<i32>>)> {
     let (dim, words) = read_vecs(path)?;
     Ok((dim, words.chunks_exact(dim).map(|r| r.iter().map(|w| i32::from_le_bytes(*w)).collect()).collect()))
@@ -85,10 +126,10 @@ fn engine(dim: usize, sync: Sync) -> Options {
     Options { page_size: required_page_size(dim as u32), sync, cache_pages: DEFAULT_CACHE_PAGES, ..Options::default() }
 }
 
-/// Crea una colección con `rows` en fuentes de 1.000 fragmentos sin texto,
-/// y devuelve sus ids en el orden de `rows`. Sin fsync por transacción: los
-/// otros dos motores cargan también en bloque.
-fn fill(path: &Path, dim: usize, rows: &[Vec<f32>]) -> R<(Collection, Vec<u64>)> {
+/// Crea una colección con las filas de `batches`, cada tanda en una fuente
+/// sin texto, y devuelve sus ids en el orden de las filas. Sin fsync por
+/// transacción: los otros dos motores cargan también en bloque.
+fn fill<B: AsRef<[Vec<f32>]>>(path: &Path, dim: usize, batches: impl IntoIterator<Item = R<B>>) -> R<(Collection, Vec<u64>)> {
     if path.exists() {
         std::fs::remove_file(path).map_err(io("remove_file"))?;
     }
@@ -106,9 +147,10 @@ fn fill(path: &Path, dim: usize, rows: &[Vec<f32>]) -> R<(Collection, Vec<u64>)>
         opts.code_bits = b.parse().map_err(io("KIOKU_BITS"))?;
     }
     let c = Collection::create_with(Box::new(storage), opts, engine(dim, Sync::Never)).map_err(kk)?;
-    let mut ids = Vec::with_capacity(rows.len());
-    for (s, batch) in rows.chunks(1000).enumerate() {
-        let chunks: Vec<Chunk<'_>> = batch.iter().map(|v| Chunk { embedding: v, text: "", span: (0, 0) }).collect();
+    let mut ids = Vec::new();
+    for (s, batch) in batches.into_iter().enumerate() {
+        let batch = batch?;
+        let chunks: Vec<Chunk<'_>> = batch.as_ref().iter().map(|v| Chunk { embedding: v, text: "", span: (0, 0) }).collect();
         let uri = format!("doc{s}");
         ids.extend(c.insert(&SourceRef { uri: &uri, content_hash: [0; 32], indexed_at: 0 }, &chunks).map_err(kk)?);
     }
@@ -130,9 +172,14 @@ fn una_path(work: &Path) -> PathBuf {
 }
 
 fn build_una(data: &Path, work: &Path) -> R<String> {
-    let (dim, rows) = fvecs(&data.join("una_base.fvecs"))?;
+    let mut base = FvecsStream::open(&data.join("una_base.fvecs"))?;
+    let dim = base.dim;
     let t = Instant::now();
-    let (c, ids) = fill(&una_path(work), dim, &rows)?;
+    let batches = std::iter::from_fn(|| match base.batch(1000) {
+        Ok(b) if b.is_empty() => None,
+        r => Some(r),
+    });
+    let (c, ids) = fill(&una_path(work), dim, batches)?;
     // `KIOKU_INDEX`: `ivf` o `graph` fuerzan el índice; sin ella, `Auto`.
     let index = match std::env::var("KIOKU_INDEX").as_deref() {
         Ok("ivf") => IndexKind::Ivf,
@@ -150,7 +197,7 @@ fn build_una(data: &Path, work: &Path) -> R<String> {
     Ok(format!(
         "{{\"build_s\": {:.3}, \"disk_bytes\": {disk}, \"vectors\": {}, \"nlist\": {}, \"index\": \"{:?}\", \"code_bits\": {}}}",
         build.as_secs_f64(),
-        rows.len(),
+        ids.len(),
         report.nlist,
         report.index,
         report.code_bits
@@ -234,7 +281,7 @@ fn build_muchas(data: &Path, work: &Path) -> R<String> {
     std::fs::create_dir_all(work.join("muchas")).map_err(io("create_dir"))?;
     let t = Instant::now();
     for (i, base) in rows.chunks(MUCHAS_N).enumerate() {
-        fill(&muchas_path(work, i), dim, base)?;
+        fill(&muchas_path(work, i), dim, base.chunks(1000).map(Ok))?;
     }
     let build = t.elapsed();
     let disk = dir_bytes(&work.join("muchas"))?;
