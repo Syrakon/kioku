@@ -518,6 +518,29 @@ impl Scorer for Bits<'_> {
     }
 }
 
+/// Con la puntuación que da quien llama ([`Hnsw::walk_with`]).
+struct Given<F, P> {
+    n: usize,
+    f: F,
+    p: P,
+}
+
+impl<F: Fn(u32) -> f32, P: Fn(u32)> Scorer for Given<F, P> {
+    const AHEAD: usize = 8;
+
+    fn n(&self) -> usize {
+        self.n
+    }
+
+    fn score(&self, i: u32) -> f32 {
+        (self.f)(i)
+    }
+
+    fn prefetch(&self, i: u32) {
+        (self.p)(i);
+    }
+}
+
 /// Búsqueda en un nivel desde `entries` con anchura `ef`: los mejores nodos
 /// encontrados, de mayor a menor puntuación. `links` escribe en el búfer los
 /// vecinos de un nodo en este nivel.
@@ -981,6 +1004,31 @@ impl Hnsw {
         search_layer(&sc, st, &entries, ef, |n, out| self.base.get(n, out))
     }
 
+    /// Como [`walk`](Self::walk), pero puntuando cada nodo con `score` (mayor
+    /// es mejor), por ejemplo con un código distinto del de 1 bit. `prefetch`
+    /// pide a la caché lo que leerá `score`, y `entries` son puntos de
+    /// entrada al nivel 0 además del que deja el descenso por los niveles
+    /// altos. Devuelve los `ef` mejores nodos con su puntuación, de mayor a
+    /// menor.
+    pub fn walk_with(&self, score: impl Fn(u32) -> f32, prefetch: impl Fn(u32), entries: &[u32], ef: usize, st: &mut Scratch) -> Vec<(u32, f32)> {
+        if self.is_empty() || ef == 0 {
+            return Vec::new();
+        }
+        let sc = Given { n: self.len(), f: score, p: prefetch };
+        let mut cur = (self.entry, sc.score(self.entry));
+        let mut buf = Vec::new();
+        for l in (1..=self.top).rev() {
+            cur = greedy(&sc, cur, &mut buf, |n, out| {
+                if let Some(list) = self.upper.get(&n).and_then(|ls| ls.get(l - 1)) {
+                    out.extend_from_slice(list);
+                }
+            });
+        }
+        let mut all = std::vec![cur];
+        all.extend(entries.iter().filter(|&&i| (i as usize) < self.len()).map(|&i| (i, sc.score(i))));
+        search_layer(&sc, st, &all, ef, |n, out| self.base.get(n, out))
+    }
+
     /// Serializa el grafo, todo en little endian:
     /// - `[métrica u8][m0 u32][entry u32][top u32][n u32][bits u32]`;
     /// - el nivel 0, los `n` huecos empaquetados como en RAM, sin los 8
@@ -1158,6 +1206,31 @@ mod tests {
                 hits += got.iter().filter(|x| want.contains(x)).count();
             }
             assert!(hits as f64 / 500.0 >= 0.95, "{metric:?}: recall {}", hits as f64 / 500.0);
+        }
+    }
+
+    /// Puntuando con el int8 exacto, `walk_with` encuentra lo mismo que
+    /// `search`, y las entradas de más se usan: con `ef` = 1 desde un nodo
+    /// dado, ese nodo se puntúa y cuenta.
+    #[test]
+    fn walk_with_matches_search_with_the_same_score() {
+        let (n, dim, k) = (3000, 32, 10);
+        let d = data(n, dim);
+        let len = int8::encoded_len(dim);
+        let g = Hnsw::build(&d, dim, Metric::Dot, &Params { m: 8, ef_construction: 64, ..Params::default() }, 4).unwrap();
+        let mut st = Scratch::new(n);
+        let mut r = SplitMix64::new(5);
+        for _ in 0..20 {
+            let q: Vec<f32> = (0..dim).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).collect();
+            let score = |i: u32| Int8::parse(&d[i as usize * len..(i as usize + 1) * len], dim).unwrap().dot(&q);
+            let mut got: Vec<u32> = g.walk_with(score, |_| {}, &[], 128, &mut st).into_iter().take(k).map(|x| x.0).collect();
+            let mut want: Vec<u32> = g.search(&d, dim, &q, k, 128, &mut st).into_iter().map(|x| x.0).collect();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want);
+            let best = brute(&d, dim, &q, 1, Metric::Dot)[0];
+            let one = g.walk_with(score, |_| {}, &[best], 1, &mut st);
+            assert_eq!(one.first().map(|x| x.0), Some(best));
         }
     }
 
